@@ -43,6 +43,7 @@ export function AgentModelPicker({ agentId, request, initialProtocol = "", disab
       const result = await api(agentModelsPath(agentId), { ...JSON.parse(requestKey), protocol, refresh });
       if (current !== ticket.current) return;
       setList(result);
+      setError(result.error || "");
       if (!touchedRef.current) setSelection(selectionFrom(result));
     } catch (e) {
       if (current === ticket.current) setError(e.message);

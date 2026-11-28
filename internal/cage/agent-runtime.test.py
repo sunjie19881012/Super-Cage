@@ -2358,9 +2358,11 @@ class AgentModelListTests(unittest.TestCase):
         self.assertEqual(len([p for p, _ in self.mock.hits if p == "/v1/models"]), 4)
 
     def test_draft_lists_anthropic_and_gemini_with_their_headers(self):
+        # an Anthropic-compatible gateway serves under .../anthropic; the root's /v1/models answers
         anthropic = json.loads(self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key,
-                                                            "env_var": "ANTHROPIC_API_KEY", "base_url": self.base}).stdout)
+                                                            "env_var": "OPENAI_API_KEY", "base_url": self.base + "/anthropic"}).stdout)
         self.assertEqual(anthropic["protocol"], "anthropic")
+        self.assertEqual(anthropic["list_url"], self.base + "/v1/models")
         self.assertEqual([r["id"] for r in anthropic["rows"]], ["claude-sonnet-4-5", "claude-haiku-4-5"])
         self.assertEqual(anthropic["rows"][1]["context"], 200000)
         self.assertEqual(anthropic["rows"][1]["output"], 64000)
@@ -2433,11 +2435,16 @@ class AgentModelListTests(unittest.TestCase):
         self.run_rt("set-api-key", {"spec": self.PI, "account_id": account_id, "api_key": "sk-rotated-5678",
                                     "env_var": "OPENROUTER_API_KEY", "base_url": self.base + "/v1", "model": "vendor-pro"})
         self.assertEqual(len(json.loads((config / "models.json").read_text())["providers"]["cage"]["models"]), 3)
+        # a gateway is OpenAI-compatible unless its address says Anthropic, whatever the variable
+        self.run_rt("update-api-key-meta", {"spec": self.PI, "account_id": account_id, "env_var": "ANTHROPIC_API_KEY",
+                                            "base_url": self.base + "/v1", "model": "vendor-pro"})
+        cage = json.loads((config / "models.json").read_text())["providers"]["cage"]
+        self.assertEqual((cage["api"], cage["baseUrl"], cage["apiKey"]), ("openai-completions", self.base + "/v1", "$ANTHROPIC_API_KEY"))
         # an Anthropic gateway: the SDK adds /v1 itself
         self.run_rt("update-api-key-meta", {"spec": self.PI, "account_id": account_id, "env_var": "ANTHROPIC_API_KEY",
-                                            "base_url": self.base + "/v1", "model": "big-out"})
+                                            "base_url": self.base + "/anthropic/v1", "model": "big-out"})
         cage = json.loads((config / "models.json").read_text())["providers"]["cage"]
-        self.assertEqual((cage["api"], cage["baseUrl"], cage["apiKey"]), ("anthropic-messages", self.base, "$ANTHROPIC_API_KEY"))
+        self.assertEqual((cage["api"], cage["baseUrl"], cage["apiKey"]), ("anthropic-messages", self.base + "/anthropic", "$ANTHROPIC_API_KEY"))
         self.assertEqual(json.loads((config / "settings.json").read_text())["defaultModel"], "big-out")
         bad = self.run_rt("update-api-key-meta", {"spec": self.PI, "account_id": account_id, "model": "not-picked"}, check=False)
         self.assertIn("默认模型必须是已选的模型之一", bad.stderr)
@@ -2465,6 +2472,28 @@ class AgentModelListTests(unittest.TestCase):
         self.assertIn("不是有效的 JSON", broken.stderr)
         self.assertEqual((config / "models.json").read_text(), "{ not json")
         self.assertEqual(json.loads((self.profile(self.PI, account_id) / "credentials.json").read_text())["models"], [])
+
+    def test_a_gateway_without_a_list_keeps_the_models_typed_by_hand(self):
+        account_id = "e" * 24
+        typed = [{"id": "house-coder", "name": "house-coder"}, {"id": "house-chat", "name": "house-chat"}]
+        self.account(self.PI, account_id, "OPENAI_API_KEY", self.base + "/nolist/v1", models=typed, model="house-chat",
+                     protocol="anthropic")
+        listed = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id}).stdout)
+        self.assertEqual(listed["rows"], [])
+        self.assertIn("HTTP 404", listed["error"])
+        self.assertEqual([m["id"] for m in listed["picks"]], ["house-coder", "house-chat"])
+        self.assertEqual((listed["model"], listed["protocol"]), ("house-chat", "anthropic"))
+        self.assertFalse((self.profile(self.PI, account_id) / "models-cache.json").exists())
+        # 自动 again: the saved protocol goes and the address decides
+        applied = json.loads(self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id,
+                                                           "models": typed, "model": "house-chat", "protocol": ""}).stdout)
+        self.assertEqual(applied["protocol"], "")
+        cage = json.loads((self.profile(self.PI, account_id) / "config/models.json").read_text())["providers"]["cage"]
+        self.assertEqual(cage["api"], "openai-completions")
+        # a draft has nothing to keep: its failure is an error
+        draft = self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key, "env_var": "OPENAI_API_KEY",
+                                            "base_url": self.base + "/nolist/v1"}, check=False)
+        self.assertNotEqual(draft.returncode, 0)
 
     def test_codex_config_and_opencode_json(self):
         account_id = "c" * 24
@@ -2497,13 +2526,13 @@ class AgentModelListTests(unittest.TestCase):
         self.assertIn('[projects."/work"]', text)
 
         oc_id = "d" * 24
-        self.account(self.OPENCODE, oc_id, "ANTHROPIC_API_KEY", self.base)
+        self.account(self.OPENCODE, oc_id, "ANTHROPIC_API_KEY", self.base + "/anthropic")
         self.run_rt("apply-models", {"spec": self.OPENCODE, "account_id": oc_id, "models": picks, "model": "vendor-pro"})
         oc = json.loads((self.profile(self.OPENCODE, oc_id) / "config/opencode.json").read_text())
         self.assertEqual(oc["model"], "cage/vendor-pro")
         provider = oc["provider"]["cage"]
         self.assertEqual(provider["npm"], "@ai-sdk/anthropic")
-        self.assertEqual(provider["options"], {"baseURL": self.base + "/v1", "apiKey": "{env:ANTHROPIC_API_KEY}"})
+        self.assertEqual(provider["options"], {"baseURL": self.base + "/anthropic/v1", "apiKey": "{env:ANTHROPIC_API_KEY}"})
         self.assertEqual(provider["models"]["vendor-pro"], {"name": "Vendor Pro",
                                                              "modalities": {"input": ["text", "image"], "output": ["text"]},
                                                              "limit": {"context": 262144, "output": 32768}, "reasoning": True})

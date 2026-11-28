@@ -215,6 +215,18 @@ func TestAgentAPIKeyModelsEndToEnd(t *testing.T) {
 			t.Errorf("%s: %d %s", body, w.Code, w.Body.String())
 		}
 	}
+	// a gateway with no list of its own: the models typed by hand stay listed, with why
+	w = post("/api/agent-clis/pi/accounts", `{"action":"add_api_key","label":"House","api_key":"`+key+`","env_var":"OPENAI_API_KEY","base_url":"`+vendor.URL+`/nolist/v1","model":"house-coder","models":[{"id":"house-coder"}]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("add a gateway without a list: %d %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &roster); err != nil || len(roster.Accounts) != 2 {
+		t.Fatalf("roster: %v %s", err, w.Body.String())
+	}
+	house := modelsOf(post("/api/agent-clis/pi/models", `{"account_id":"`+roster.Accounts[1].ID+`"}`))
+	if house.Error == "" || len(house.Models) != 1 || house.Models[0].ID != "house-coder" || !house.Models[0].Unlisted || len(house.Selected) != 1 {
+		t.Fatalf("a gateway without a list: %+v", house)
+	}
 	if w := post("/api/agent-clis/pi/models", `{"api_key":"sk-wrong","env_var":"OPENAI_API_KEY","base_url":"`+vendor.URL+`/v1"}`); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "HTTP 401") {
 		t.Fatalf("refused key: %d %s", w.Code, w.Body.String())
 	}

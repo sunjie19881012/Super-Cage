@@ -95,6 +95,9 @@ type agentModelList struct {
 	Cached       bool         `json:"cached"`
 	FetchMS      int64        `json:"fetch_ms"`
 	Bytes        int64        `json:"bytes"`
+	// Error is why a saved account's list could not be had; its picks are
+	// still in Models (unlisted), so a gateway with no list keeps them.
+	Error string `json:"error,omitempty"`
 }
 
 func resolvedAgentModel(id, name string, up modellimits.Upstream) agentModel {
@@ -242,6 +245,7 @@ func (s *Server) listAgentModels(parent context.Context, spec agentcatalog.Agent
 		Cached    bool               `json:"cached"`
 		FetchMS   int64              `json:"fetch_ms"`
 		Bytes     int64              `json:"bytes"`
+		Error     string             `json:"error"`
 	}
 	if err := s.runAgentRuntime(ctx, "list-models", payload, &out); err != nil {
 		return agentModelList{}, err
@@ -249,6 +253,7 @@ func (s *Server) listAgentModels(parent context.Context, spec agentcatalog.Agent
 	list := agentModelList{
 		Models: make([]agentModel, 0, len(out.Rows)+len(out.Picks)), Selected: []string{}, DefaultModel: out.Model,
 		Protocol: out.Protocol, ListURL: out.ListURL, FetchedAt: out.FetchedAt, Cached: out.Cached, FetchMS: out.FetchMS, Bytes: out.Bytes,
+		Error: out.Error,
 	}
 	listed := map[string]bool{}
 	for _, row := range out.Rows {

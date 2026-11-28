@@ -1583,13 +1583,20 @@ class _SameHostRedirects(urllib.request.HTTPRedirectHandler):
 
 
 def _model_protocol(env_var, base_url, requested=""):
+    """The list format: as the user chose; else what the gateway's address
+    says (Anthropic-compatible gateways serve under .../anthropic, the paths
+    magpie strips; Gemini's under /v1beta), a gateway being OpenAI-compatible
+    otherwise; with no gateway, the vendor the key's variable names."""
     if requested in MODEL_PROTOCOLS:
         return requested
-    host = (urlparse(base_url).hostname or "").lower() if base_url else ""
-    if host == "api.anthropic.com" or host.endswith(".anthropic.com"):
-        return "anthropic"
-    if host == "generativelanguage.googleapis.com":
-        return "gemini"
+    if base_url:
+        parsed = urlparse(base_url)
+        host, path = (parsed.hostname or "").lower(), parsed.path.rstrip("/").lower()
+        if host == "api.anthropic.com" or host.endswith(".anthropic.com") or path.endswith("/anthropic") or "/anthropic/" in path + "/":
+            return "anthropic"
+        if host == "generativelanguage.googleapis.com" or path.endswith("/v1beta"):
+            return "gemini"
+        return "openai"
     return MODEL_PROTOCOL_BY_ENV.get(env_var, "openai")
 
 
@@ -1898,7 +1905,12 @@ def list_models(payload):
             env_var = candidates[0] if candidates else ""
         base_url = _validate_base_url(payload.get("base_url"))
     protocol = _model_protocol(env_var, base_url, requested)
-    base = _model_base(protocol, env_var, base_url)
+    try:
+        base = _model_base(protocol, env_var, base_url)
+    except _ModelListError as error:
+        if cache_path is None:
+            raise
+        return _saved_picks_without_list(picks, default_model, protocol, error)
     _validate_base_url(base)
     fingerprint = _models_cache_key(protocol, base, key)
     if cache_path is not None and not payload.get("refresh"):
@@ -1907,7 +1919,13 @@ def list_models(payload):
             return {**{k: cached.get(k) for k in ("rows", "list_url", "fetched_at", "fetch_ms", "bytes")},
                     "protocol": protocol, "cached": True, "picks": picks, "model": default_model}
     started = time.monotonic()
-    list_url, rows, size = fetch_model_rows(protocol, base, key)
+    try:
+        list_url, rows, size = fetch_model_rows(protocol, base, key)
+    except _ModelListError as error:
+        if cache_path is None:
+            raise
+        # a gateway with no list of its own: the models picked by hand stay
+        return _saved_picks_without_list(picks, default_model, protocol, error)
     record = {"key": fingerprint, "rows": rows, "list_url": list_url, "fetched_at": int(time.time()),
               "fetch_ms": int((time.monotonic() - started) * 1000), "bytes": size}
     if cache_path is not None and cache_path.parent.is_dir():
@@ -1917,6 +1935,11 @@ def list_models(payload):
                 atomic_write_json(cache_path, record, mode=0o600)
     return {**{k: record[k] for k in ("rows", "list_url", "fetched_at", "fetch_ms", "bytes")},
             "protocol": protocol, "cached": False, "picks": picks, "model": default_model}
+
+
+def _saved_picks_without_list(picks, default_model, protocol, error):
+    return {"rows": [], "list_url": "", "fetched_at": 0, "fetch_ms": 0, "bytes": 0, "protocol": protocol,
+            "cached": False, "picks": picks, "model": default_model, "error": str(error)}
 
 
 def _model_picks(raw):
@@ -2210,7 +2233,7 @@ def apply_models(payload):
     default = _validate_model(payload.get("model"))
     if picks and default not in [m["id"] for m in picks]:
         raise ValueError("默认模型必须是已选的模型之一")
-    requested = str(payload.get("protocol") or "")
+    requested = payload.get("protocol")
     base = profile_root(spec["id"], account_id)
     with _profile_lock(base):
         cred_path = base / "credentials.json"
@@ -2223,6 +2246,8 @@ def apply_models(payload):
             updated["model"] = default
         if requested in MODEL_PROTOCOLS:
             updated["protocol"] = requested
+        elif requested is not None:
+            updated.pop("protocol", None)  # 自动: infer it again
         files = native_model_files(spec, account_id, updated)
         updated["native_default"] = default if picks else ""
         updated["updated_at"] = int(time.time())
