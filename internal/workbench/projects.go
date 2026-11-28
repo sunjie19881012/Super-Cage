@@ -374,12 +374,16 @@ func projectGitScript(guestPath string) string {
 	return `command -v git >/dev/null 2>&1 || exit 0
 f=` + shellescape.Quote(projectGitConfig) + `; k=` + shellescape.Quote("includeIf.gitdir:"+pattern.String()+".path") + `
 if [ "$(cat "$f" 2>/dev/null)" != "$(printf '[core]\n\tcheckStat = minimal')" ]; then
-  sudo mkdir -p "${f%/*}" && printf '[core]\n\tcheckStat = minimal\n' | sudo tee "$f" >/dev/null || exit 0
+  printf '[core]\n\tcheckStat = minimal\n' | sudo sh -c 'umask 022 && mkdir -p "${1%/*}" && cat >"$1"' sh "$f" || exit 0
 fi
+# Git stops at a config file it cannot read, in every repository if it is
+# the system one. sudo keeps a strict umask of the user's, so set one that
+# leaves new files readable, and include only a file this user can read.
+[ -r "$f" ] || exit 0
 # Projects that connect at once take turns at the config's lock.
 for i in 1 2 3 4 5; do
   [ "$(git config --system --get "$k")" = "$f" ] && exit 0
-  sudo git config --system "$k" "$f" && exit 0
+  sudo sh -c 'umask 022 && git config --system "$1" "$2"' sh "$k" "$f" && exit 0
   sleep 0.2
 done`
 }

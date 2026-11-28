@@ -41,14 +41,18 @@ func TestProjectGitScriptLimitsMinimalStatChecksToTheShare(t *testing.T) {
 		git(dir, "init", "-q")
 	}
 	script := strings.ReplaceAll(projectGitScript(shared+"/"), shellescape.Quote(projectGitConfig), shellescape.Quote(config))
-	// A second connection finds everything in place.
-	for range 2 {
-		cmd := exec.Command("bash", "--noprofile", "--norc", "-c", "sudo() { \"$@\"; }\n"+script)
+	run := func(script string) {
+		t.Helper()
+		// A strict umask, as sudo passes on the user's.
+		cmd := exec.Command("bash", "--noprofile", "--norc", "-c", "umask 077; sudo() { \"$@\"; }\n"+script)
 		cmd.Env = env
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("script failed: %v %s", err, out)
 		}
 	}
+	// A second connection finds everything in place.
+	run(script)
+	run(script)
 	if got := git(shared, "config", "--get", "core.checkStat"); got != "minimal" {
 		t.Fatalf("shared repository: core.checkStat = %q", got)
 	}
@@ -57,6 +61,24 @@ func TestProjectGitScriptLimitsMinimalStatChecksToTheShare(t *testing.T) {
 	}
 	if data, err := os.ReadFile(system); err != nil || strings.Count(string(data), "includeIf") != 1 {
 		t.Fatalf("system config: %q %v", data, err)
+	}
+	// Git stops at a config file it cannot read.
+	for _, path := range []string{system, config} {
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o644 {
+			t.Fatalf("%s is not readable by everyone: %v %v", path, info.Mode(), err)
+		}
+	}
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(config, 0); err != nil {
+			t.Fatal(err)
+		}
+		run(strings.ReplaceAll(projectGitScript(other), shellescape.Quote(projectGitConfig), shellescape.Quote(config)))
+		if got := git(other, "config", "--get", "core.checkStat"); got != "" {
+			t.Fatalf("an unreadable config was included: core.checkStat = %q", got)
+		}
+		if data, _ := os.ReadFile(system); strings.Count(string(data), "includeIf") != 1 {
+			t.Fatalf("an unreadable config was included: %q", data)
+		}
 	}
 	if projectGitScript("/a\nb") != "" {
 		t.Fatal("a path Git cannot store got a script")
