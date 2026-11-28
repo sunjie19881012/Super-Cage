@@ -2647,6 +2647,11 @@ class LocalPackageAndProviderLoginTests(unittest.TestCase):
         self.assertFalse(any(call[-1].endswith("@latest") for call in self.npm_calls()))
         self.assertEqual(self.installed_text(), "local-pi 1.7.0")
 
+        for channel in ({"id": "path", "kind": "existing", "label": "PATH"}, {"id": "s", "kind": "script", "label": "脚本", "script_url": "https://pi.dev/install.sh"}):
+            refused = self.run_rt("install", {"spec": PI_SPEC, "channel": channel, "restore": True}, check=False)
+            self.assertIn("只能从 npm 官方源", refused.stderr.decode())
+            self.assertTrue((self.packages / "pinned.json").exists())
+
         # The registry carries the same version number and npm keeps an equal
         # version: restore still ends on the registry's program, by content.
         env = {**self.env, "FAKE_REGISTRY_VERSION": "1.7.0", "FAKE_NPM_KEEP_SAME": "1"}

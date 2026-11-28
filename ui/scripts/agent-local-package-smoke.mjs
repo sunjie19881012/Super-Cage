@@ -65,6 +65,8 @@ const { browser, page, state, errors } = await createWorkbench({
   },
 });
 page.setDefaultTimeout(10000);
+// The fixture's mock audio stream raises a format toast; keep it out of the shots.
+await page.addStyleTag({ content: ".toast { display: none !important; }" });
 const settingsPage = async () => {
   await page.getByRole("button", { name: "设置", exact: true }).click();
   await page.getByRole("navigation", { name: "设置分组" }).getByRole("button", { name: "Agent CLI", exact: true }).click();

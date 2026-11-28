@@ -779,6 +779,11 @@ func (s *Server) installAgentHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if in.Restore {
+			// The pin is an npm install; only the npm channel replaces it.
+			if ch.Kind != "npm" {
+				http.Error(w, "恢复官方源只能从 npm 官方源安装", http.StatusBadRequest)
+				return
+			}
 			extra["restore"] = true
 		}
 	}

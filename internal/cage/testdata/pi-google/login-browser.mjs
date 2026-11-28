@@ -21,7 +21,12 @@ const profile = mkdtempSync(join(tmpdir(), "cage-login-browser-"));
 const chromium = spawn(chrome, [
   "--headless", "--remote-debugging-port=0", "--user-data-dir=" + profile, "--no-first-run", "--no-default-browser-check",
   "--host-resolver-rules=MAP accounts.google.com 127.0.0.1:" + mockPort + ", MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-  "--ignore-certificate-errors", "about:blank",
+  "--ignore-certificate-errors",
+  // The mock answers on loopback; Chromium treats it as the public address
+  // accounts.google.com has, so the redirect to pi's loopback callback goes
+  // from a public page to a local one, as in the guest.
+  "--ip-address-space-overrides=127.0.0.1:" + mockPort + "=public",
+  "about:blank",
 ], { stdio: "ignore" });
 const stop = () => { chromium.kill(); try { rmSync(profile, { recursive: true, force: true }); } catch {} process.exit(0); };
 process.on("SIGTERM", stop);

@@ -1333,6 +1333,9 @@ def install_agent(payload):
     kind = channel.get("kind")
     restore = bool(payload.get("restore"))
     pin = read_pin(spec.get("id", "")) if CLI_ID_RE.match(spec.get("id", "")) else None
+    if restore and kind != "npm":
+        # The pin is an npm install: only the npm channel replaces it.
+        raise ValueError("恢复官方源只能从 npm 官方源安装")
     if pin and kind not in ("npm-local", "existing") and not restore:
         raise ValueError(f"{spec.get('name', '')} 已钉住本地安装包 {pin['sha256'][:8]}，不会自动换回官方源。"
                          "要换回，请点「恢复官方源」。")

@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -284,6 +285,11 @@ func TestAgentLocalPackagePinsUntilRestore(t *testing.T) {
 	if w := request(s, "POST", "/api/agent-clis/install", s.origin, `{"agent_id":"pi","channel":"npm-official"}`, true); w.Code != 409 || !strings.Contains(w.Body.String(), "已钉住本地安装包 "+sum[:8]) {
 		t.Fatalf("npm over a pin: %d %s", w.Code, w.Body.String())
 	}
+	for _, body := range []string{`{"agent_id":"pi","channel":"official-script","restore":true}`} {
+		if w := request(s, "POST", "/api/agent-clis/install", s.origin, body, true); w.Code != 400 || !strings.Contains(w.Body.String(), "npm 官方源") {
+			t.Fatalf("restore through another channel: %d %s", w.Code, w.Body.String())
+		}
+	}
 	// cage agent upgrade sends channel local-package: the same file again.
 	before := len(g.npmCalls(t))
 	if w := request(s, "POST", "/api/agent-clis/install", s.origin, `{"agent_id":"pi","channel":"local-package"}`, true); w.Code != 200 {
@@ -355,6 +361,56 @@ func TestAgentLoginModeFollowsTheProbe(t *testing.T) {
 	}
 	if got := s.agentProviderLogins(pi); len(got) != 0 {
 		t.Fatalf("offered without the capability: %+v", got)
+	}
+}
+
+// The login terminal checks the mode before anything reaches the guest: a
+// mode the catalog does not list is refused, and 重新登录 of a Google
+// account takes the account's own sign-in, which the installed pi must
+// still report.
+func TestAgentLoginTerminalChecksTheLoginMode(t *testing.T) {
+	s := testServer(t)
+	marker := filepath.Join(s.profile, "state", "lima", cage.InstanceName(s.profile, s.environmentDir()), "cage-running.json")
+	if err := writePrivate(marker, map[string]int{"pid": os.Getpid()}); err != nil {
+		t.Fatal(err)
+	}
+	s.ready = true
+	var mu sync.Mutex
+	var guest []string
+	s.agentCLIs.runtimeHook = func(_ context.Context, subcmd string, _, _ any) error {
+		mu.Lock()
+		defer mu.Unlock()
+		guest = append(guest, subcmd)
+		return nil
+	}
+	id := strings.Repeat("c", 24)
+	s.agentCLIs.mu.Lock()
+	s.agentCLIs.probeAt = time.Now()
+	s.agentCLIs.probeCache = agentProbeSnapshot{Agents: map[string]agentRuntimeState{"pi": {Installed: true}}}
+	err := s.saveAgentPoolsLocked(map[string]*agentAccountPool{"pi": {Accounts: []agentAccount{
+		{ID: id, Label: "Google 账号", Source: "managed", AuthMode: "oauth", Enabled: true, Status: "signed_out", ProviderLogin: "google-ai-plan"},
+	}}})
+	s.agentCLIs.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.createTerminal(terminalRequest{Kind: "agent-login", AgentID: "pi", LoginMode: "anthropic"}); err == nil || !strings.Contains(err.Error(), "不支持这种登录方式") {
+		t.Fatalf("unknown mode: %v", err)
+	}
+	if _, err := s.createTerminal(terminalRequest{Kind: "agent-login", AgentID: "pi", LoginMode: "google-ai-plan"}); err == nil || !strings.Contains(err.Error(), "Google 官方登录") {
+		t.Fatalf("a mode the installed pi did not report: %v", err)
+	}
+	if _, err := s.createTerminal(terminalRequest{Kind: "agent-login", AgentID: "pi", AccountID: id}); err == nil || !strings.Contains(err.Error(), "Google 官方登录") {
+		t.Fatalf("重新登录 did not take the account's sign-in: %v", err)
+	}
+	// Only seat reads (and the pool save's shim sync) reach the guest:
+	// nothing is prepared or started for the refused logins.
+	mu.Lock()
+	defer mu.Unlock()
+	for _, subcmd := range guest {
+		if subcmd != "plain-launches" && subcmd != "sync-auto-shims" {
+			t.Fatalf("a refused login ran %q in the guest (all: %v)", subcmd, guest)
+		}
 	}
 }
 
