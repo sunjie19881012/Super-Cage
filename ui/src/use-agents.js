@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api } from "./api";
+import { api, uploadFile } from "./api";
+import { agentPackagePath } from "./agent-accounts-state.mjs";
 
 // Manages the universal Agent CLI catalog, guest installation state,
 // prerequisites, and per-agent terminal configuration without background polling.
@@ -48,8 +49,13 @@ export function useAgents({ vmRunning = false, ready = false, job = null } = {})
     }
   }, [job, refresh]);
 
-  const install = useCallback(async (agentId, channel) => {
-    return await api("/agent-clis/install", { agent_id: agentId, channel });
+  // restore: install from the official channel and drop a pinned local package.
+  const install = useCallback(async (agentId, channel, { restore = false } = {}) => {
+    return await api("/agent-clis/install", { agent_id: agentId, channel, ...(restore ? { restore: true } : {}) });
+  }, []);
+
+  const installPackage = useCallback(async (agentId, file, { onProgress } = {}) => {
+    return await uploadFile(agentPackagePath(agentId, file.name), file, { onProgress });
   }, []);
 
   const uninstall = useCallback(async (agentId, channel = "") => {
@@ -107,6 +113,7 @@ export function useAgents({ vmRunning = false, ready = false, job = null } = {})
     error,
     refresh,
     install,
+    installPackage,
     uninstall,
     saveConfig,
     saveCustom,

@@ -24,6 +24,7 @@ export function operationName(path = "", method = "GET") {
   if (path.startsWith("/projects")) return "连接项目目录";
   if (path.startsWith("/account")) return "处理账户操作";
   if (path.startsWith("/agent-clis/install")) return "安装 Agent CLI";
+  if (path.startsWith("/agent-clis/") && path.includes("/package")) return "安装本地安装包";
   if (path.startsWith("/agent-clis/uninstall")) return "卸载 Agent CLI";
   if (path.startsWith("/agent-clis/custom")) return method === "DELETE" ? "删除自定义 Agent" : "保存自定义 Agent";
   if (path.startsWith("/agent-clis/config")) return "保存 Agent 配置";

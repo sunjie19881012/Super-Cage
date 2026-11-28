@@ -2537,5 +2537,272 @@ class AgentModelListTests(unittest.TestCase):
                                                              "modalities": {"input": ["text", "image"], "output": ["text"]},
                                                              "limit": {"context": 262144, "output": 32768}, "reasoning": True})
 
+
+FIXTURES = Path(__file__).with_name("testdata") / "pi-google"
+PI_PACKAGE = "@earendil-works/pi-coding-agent"
+PI_SPEC = {
+    "id": "pi", "name": "Pi Agent", "short_name": "Pi", "binary": "pi", "version_args": ["--version"],
+    "channels": [{"id": "npm-official", "kind": "npm", "label": "npm 官方源", "package": PI_PACKAGE, "recommended": True}],
+    "isolation": {"mode": "env_dir", "env_var": "PI_CODING_AGENT_DIR", "default_config_paths": ["~/.pi/agent"]},
+    "auth": {
+        "methods": ["oauth", "api_key"], "credential_files": ["auth.json", "credentials.json"],
+        "oauth_domains": ["pi.dev", "auth.openai.com", "claude.ai", "accounts.google.com", "github.com"],
+        "provider_logins": [{"id": "google-ai-plan", "label": "Google 官方登录", "plan": "Google AI Ultra",
+                             "args": ["auth", "login", "google-ai-plan"],
+                             "probe": ["auth", "check", "--provider", "google-ai-plan", "--json", "--no-refresh"]}],
+    },
+}
+LOCAL_CHANNEL = {"id": "local-package", "kind": "npm-local", "label": "本地包", "package": PI_PACKAGE}
+
+
+def make_pack(name=PI_PACKAGE, version="1.7.0", text="local-pi", entry="dist/cli.js", extra=None):
+    """An npm pack file: everything under package/, the CLI linked through bin."""
+    import io
+    import tarfile
+    buf = io.BytesIO()
+    files = [("package.json", json.dumps({"name": name, "version": version, "bin": {"pi": entry}}).encode(), 0o644),
+             (entry, f"#!/bin/sh\necho {text} {version}\n".encode(), 0o755)]
+    files += [(rel, data.encode(), 0o644) for rel, data in (extra or {}).items()]
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for rel, data, mode in files:
+            info = tarfile.TarInfo("package/" + rel)
+            info.size, info.mode = len(data), mode
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def install_fake_npm(bin_dir):
+    """The shared fake npm (testdata), run by this Python."""
+    source = (FIXTURES / "fake-npm.py").read_text().split("\n", 1)[1]
+    npm = Path(bin_dir) / "npm"
+    npm.write_text(f"#!{sys.executable}\n" + source)
+    npm.chmod(0o755)
+
+
+class LocalPackageAndProviderLoginTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.bin = self.home / ".local/bin"
+        self.bin.mkdir(parents=True)
+        self.env = {**os.environ, "HOME": str(self.home), "PATH": f"{self.bin}:{os.environ.get('PATH', '')}"}
+        self.packages = self.home / ".local/share/cage/agent-packages/pi"
+
+    def run_rt(self, subcmd, payload=None, args=(), data=None, check=True, env=None):
+        res = subprocess.run([sys.executable, "-I", str(RUNTIME), subcmd, *args],
+                             input=data if data is not None else json.dumps(payload or {}).encode(),
+                             capture_output=True, env=env or self.env, timeout=60)
+        if check and res.returncode != 0:
+            self.fail(f"{subcmd} failed ({res.returncode}): {res.stdout.decode()} {res.stderr.decode()}")
+        return res
+
+    def fake_npm(self):
+        install_fake_npm(self.bin)
+
+    def npm_calls(self):
+        path = self.home / "npm.log"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def stage(self, data):
+        res = self.run_rt("stage-package", args=("pi", PI_PACKAGE, "pi"), data=data)
+        return json.loads(res.stdout)
+
+    def installed_text(self):
+        return subprocess.run([self.bin / "pi"], capture_output=True, text=True, env=self.env).stdout.strip()
+
+    def test_stage_package_checks_the_file_and_names_it_by_sha256(self):
+        data = make_pack()
+        staged = self.stage(data)
+        self.assertEqual(staged["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual((staged["name"], staged["version"], staged["size"]), (PI_PACKAGE, "1.7.0", len(data)))
+        path = self.packages / f"{staged['sha256']}.tgz"
+        self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.packages.stat().st_mode), 0o700)
+        for bad, reason in ((make_pack(name="left-pad"), "不是 @earendil-works/pi-coding-agent"),
+                            (b"not a gzip file", "npm pack"),
+                            (make_pack(entry="../escape.js"), "入口")):
+            res = self.run_rt("stage-package", args=("pi", PI_PACKAGE, "pi"), data=bad, check=False)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn(reason, res.stderr.decode())
+        self.assertEqual(sorted(p.name for p in self.packages.iterdir()), [path.name])
+
+    def test_local_package_pins_and_only_restore_returns_to_npm(self):
+        self.fake_npm()
+        data = make_pack()
+        sha = self.stage(data)["sha256"]
+        self.run_rt("install", {"spec": PI_SPEC, "channel": LOCAL_CHANNEL, "local": {"sha256": sha}})
+        self.assertEqual(self.installed_text(), "local-pi 1.7.0")
+        pin = json.loads((self.packages / "pinned.json").read_text())
+        self.assertEqual((pin["sha256"], pin["version"], pin["entry"]), (sha, "1.7.0", "dist/cli.js"))
+        self.assertIn(str(self.packages / f"{sha}.tgz"), self.npm_calls()[-1])
+        self.assertIn("--registry=https://registry.npmjs.org", self.npm_calls()[-1])
+        probe = json.loads(self.run_rt("probe-all", {"specs": [PI_SPEC], "force": True}, env={**self.env, "FAKE_PI_PROVIDERS": ""}).stdout)
+        self.assertEqual((probe["agents"]["pi"]["pinned_sha256"], probe["agents"]["pi"]["pinned_version"]), (sha, "1.7.0"))
+
+        refused = self.run_rt("install", {"spec": PI_SPEC, "channel": PI_SPEC["channels"][0]}, check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(f"已钉住本地安装包 {sha[:8]}", refused.stderr.decode())
+        self.assertFalse(any(call[-1].endswith("@latest") for call in self.npm_calls()))
+        self.assertEqual(self.installed_text(), "local-pi 1.7.0")
+
+        # The registry carries the same version number and npm keeps an equal
+        # version: restore still ends on the registry's program, by content.
+        env = {**self.env, "FAKE_REGISTRY_VERSION": "1.7.0", "FAKE_NPM_KEEP_SAME": "1"}
+        self.run_rt("install", {"spec": PI_SPEC, "channel": PI_SPEC["channels"][0], "restore": True}, env=env)
+        self.assertEqual(self.installed_text(), "registry-pi 1.7.0")
+        self.assertEqual([call[0] for call in self.npm_calls()[-3:]], ["install", "uninstall", "install"])
+        self.assertFalse((self.packages / "pinned.json").exists())
+        self.assertEqual(list(self.packages.glob("*.tgz")), [])
+        probe = json.loads(self.run_rt("probe-all", {"specs": [PI_SPEC], "force": True}, env={**self.env, "FAKE_PI_PROVIDERS": ""}).stdout)
+        self.assertNotIn("pinned_sha256", probe["agents"]["pi"])
+
+    def test_local_package_replaces_an_equal_version_by_content_and_keeps_one_file(self):
+        self.fake_npm()
+        env = {**self.env, "FAKE_REGISTRY_VERSION": "1.7.0", "FAKE_NPM_KEEP_SAME": "1"}
+        self.run_rt("install", {"spec": PI_SPEC, "channel": PI_SPEC["channels"][0]}, env=env)
+        self.assertEqual(self.installed_text(), "registry-pi 1.7.0")
+        first = self.stage(make_pack(text="first-local"))["sha256"]
+        sha = self.stage(make_pack(text="second-local"))["sha256"]
+        self.run_rt("install", {"spec": PI_SPEC, "channel": LOCAL_CHANNEL, "local": {"sha256": sha}}, env=env)
+        self.assertEqual(self.installed_text(), "second-local 1.7.0")
+        self.assertEqual([call[0] for call in self.npm_calls()[-3:]], ["install", "uninstall", "install"])
+        self.assertEqual(sorted(p.name for p in self.packages.glob("*.tgz")), [f"{sha}.tgz"])
+        self.assertNotEqual(first, sha)
+        # A changed file is refused before npm runs.
+        (self.packages / f"{sha}.tgz").write_bytes(make_pack(text="tampered"))
+        res = self.run_rt("install", {"spec": PI_SPEC, "channel": LOCAL_CHANNEL, "local": {"sha256": sha}}, check=False)
+        self.assertIn("sha256 不符", res.stderr.decode())
+        # Uninstalling the pinned package clears the pin.
+        self.run_rt("uninstall", {"spec": PI_SPEC, "channel": LOCAL_CHANNEL})
+        self.assertFalse((self.packages / "pinned.json").exists())
+        self.assertFalse((self.bin / "pi").exists())
+
+    def test_content_check_covers_every_file_not_only_the_entry(self):
+        # pi's gray build shares its CLI entry with the registry's 1.7.0 and
+        # differs in other files: both directions must still swap the program.
+        self.fake_npm()
+        env = {**self.env, "FAKE_REGISTRY_VERSION": "1.7.0", "FAKE_NPM_KEEP_SAME": "1"}
+        self.run_rt("install", {"spec": PI_SPEC, "channel": PI_SPEC["channels"][0]}, env=env)
+        gray = make_pack(text="registry-pi", extra={"dist/google-ai-plan.js": "export const plan = 1\n"})
+        sha = self.stage(gray)["sha256"]
+        self.run_rt("install", {"spec": PI_SPEC, "channel": LOCAL_CHANNEL, "local": {"sha256": sha}}, env=env)
+        installed = self.home / ".local/lib/node_modules" / PI_PACKAGE
+        self.assertTrue((installed / "dist/google-ai-plan.js").is_file())
+        self.assertEqual([call[0] for call in self.npm_calls()[-3:]], ["install", "uninstall", "install"])
+        pin = json.loads((self.packages / "pinned.json").read_text())
+        self.assertEqual((pin["files"], len(pin["content_sha256"])), (2, 64))
+        self.run_rt("install", {"spec": PI_SPEC, "channel": PI_SPEC["channels"][0], "restore": True}, env=env)
+        self.assertFalse((installed / "dist/google-ai-plan.js").exists())
+        self.assertFalse((self.packages / "pinned.json").exists())
+
+    def test_restore_succeeds_when_the_registry_ships_the_same_files(self):
+        # A pack file equal to the registry's copy: restore installs it from
+        # the registry and drops the pin rather than refusing forever.
+        self.fake_npm()
+        env = {**self.env, "FAKE_REGISTRY_VERSION": "1.7.0", "FAKE_NPM_KEEP_SAME": "1"}
+        sha = self.stage(make_pack(text="registry-pi"))["sha256"]
+        self.run_rt("install", {"spec": PI_SPEC, "channel": LOCAL_CHANNEL, "local": {"sha256": sha}}, env=env)
+        self.run_rt("install", {"spec": PI_SPEC, "channel": PI_SPEC["channels"][0], "restore": True}, env=env)
+        self.assertFalse((self.packages / "pinned.json").exists())
+        self.assertEqual(self.installed_text(), "registry-pi 1.7.0")
+
+    def fake_pi(self):
+        pi = self.bin / "pi"
+        shutil.copy(FIXTURES / "fake-pi.py", pi)
+        pi.chmod(0o755)
+        return pi
+
+    def test_provider_login_probe_is_by_capability_and_cached_per_binary(self):
+        pi = self.fake_pi()
+        log = self.home / "pi.log"
+        env = {**self.env, "FAKE_PI_LOG": str(log)}
+        probe = lambda force, extra=None: json.loads(self.run_rt("probe-all", {"specs": [PI_SPEC], "force": force}, env={**env, **(extra or {})}).stdout)["agents"]["pi"]
+        self.assertEqual(probe(False)["logins"], "google-ai-plan")
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["dir_entries"], [])
+        self.assertNotIn(".local/share/cage/agent-accounts", calls[0]["dir"])
+        self.assertFalse(Path(calls[0]["dir"]).exists())
+        self.assertEqual(probe(False)["logins"], "google-ai-plan")
+        self.assertEqual(len(log.read_text().splitlines()), 1, "a warm probe runs no CLI")
+        self.assertNotIn("logins", probe(True, {"FAKE_PI_PROVIDERS": "anthropic"}), "provider_not_found")
+        self.assertNotIn("logins", probe(True, {"FAKE_PI_INVALID": "1"}), "invalid_state proves nothing")
+        self.assertEqual(probe(True)["logins"], "google-ai-plan")
+        count = len(log.read_text().splitlines())
+        time.sleep(0.01)
+        pi.write_text(pi.read_text() + "\n# another build\n")
+        probe(False)
+        self.assertEqual(len(log.read_text().splitlines()), count + 1, "a changed binary is probed again")
+
+    def test_pi_snapshot_names_the_provider_login_without_tokens(self):
+        account = "a" * 24
+        config = self.home / ".local/share/cage/agent-accounts/pi" / account / "config"
+        config.mkdir(parents=True)
+        (config / "auth.json").write_text(json.dumps({"google-ai-plan": {"type": "oauth", "access": "ya29.secret-access", "refresh": "1//secret-refresh", "expires": 1, "dpopKey": {"d": "secret-d"}}}))
+        out = self.run_rt("snapshot", {"spec": PI_SPEC, "account_id": account}).stdout.decode()
+        snap = json.loads(out)
+        self.assertEqual((snap["logged_in"], snap["auth_mode"], snap["provider"], snap["provider_login"], snap["plan"]),
+                         (True, "oauth", "google-ai-plan", "google-ai-plan", "Google AI Ultra"))
+        for secret in ("ya29", "secret-refresh", "secret-d"):
+            self.assertNotIn(secret, out)
+
+    def test_google_login_runs_pis_own_sign_in_through_the_login_browser(self):
+        self.fake_pi()
+        events = self.home / "google.jsonl"
+        mock = subprocess.Popen([sys.executable, str(FIXTURES / "mock-google.py"), "--events", str(events)],
+                                stdout=subprocess.PIPE, text=True)
+        self.addCleanup(mock.wait)
+        self.addCleanup(mock.kill)
+        self.addCleanup(mock.stdout.close)
+        port = json.loads(mock.stdout.readline())["http"]
+        opened = self.home / "opened.json"
+        # The guest's xdg-open is cage-open: it sends the address to the login
+        # browser with the login id and allowed hosts. Here it records them and
+        # plays the browser: the consent page redirects to pi's loopback.
+        browser = self.bin / "xdg-open"
+        browser.write_text(f"""#!{sys.executable}
+import json, os, sys, urllib.request, urllib.error
+class Stay(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+opener = urllib.request.build_opener(Stay)
+try:
+    opener.open(sys.argv[1], timeout=10)
+    location = ""
+except urllib.error.HTTPError as reply:
+    location = reply.headers.get("Location", "")
+status = urllib.request.urlopen(location, timeout=10).status
+json.dump({{"login": os.environ.get("CAGE_CLAUDE_LOGIN", ""), "hosts": os.environ.get("CAGE_LOGIN_ALLOWED_HOSTS", ""),
+           "url": sys.argv[1], "callback": location, "status": status}}, open({str(opened)!r}, "w"))
+""")
+        browser.chmod(0o755)
+        account = "b" * 24
+        env = {**self.env, "FAKE_PI_LOG": str(self.home / "pi.log"),
+               "FAKE_GOOGLE_AUTHORIZE_URL": f"http://127.0.0.1:{port}/o/oauth2/v2/auth",
+               "FAKE_GOOGLE_TOKEN_URL": f"http://127.0.0.1:{port}/token"}
+        res = self.run_rt("login", {"spec": PI_SPEC, "account_id": account, "login_mode": "google-ai-plan"}, env=env)
+        self.assertIn("Logged in to Google AI Ultra plan", res.stdout.decode())
+        seen = json.loads(opened.read_text())
+        self.assertEqual(seen["login"], account)
+        self.assertIn("accounts.google.com", seen["hosts"].split(","))
+        self.assertTrue(seen["callback"].startswith("http://127.0.0.1:"), seen["callback"])
+        self.assertIn("/oauth2callback?", seen["callback"])
+        self.assertEqual(seen["status"], 200)
+        self.assertEqual([e["event"] for e in map(json.loads, events.read_text().splitlines()) if e["ok"]], ["authorize", "token"])
+        calls = [json.loads(line) for line in (self.home / "pi.log").read_text().splitlines()]
+        profile = self.home / ".local/share/cage/agent-accounts/pi" / account
+        self.assertEqual(calls[0]["dir"], str(profile / "config"))
+        auth = profile / "config/auth.json"
+        self.assertEqual(stat.S_IMODE(auth.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((profile / "config").stat().st_mode), 0o700)
+        self.assertFalse((self.home / ".pi/agent/auth.json").exists(), "the default profile stays untouched")
+        snap = json.loads(self.run_rt("snapshot", {"spec": PI_SPEC, "account_id": account}).stdout)
+        self.assertEqual((snap["logged_in"], snap["provider_login"]), (True, "google-ai-plan"))
+        # Another mode still starts the CLI's plain login.
+        other = self.run_rt("login", {"spec": PI_SPEC, "account_id": "c" * 24, "login_mode": "oauth"}, env=env, check=False)
+        self.assertIn("unsupported arguments", other.stderr.decode())
+
 if __name__ == "__main__":
     unittest.main()

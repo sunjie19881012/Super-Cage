@@ -205,6 +205,29 @@
   margin-bottom: 0;
 }
 
+.agent-source {
+  display: grid;
+  gap: 8px;
+}
+
+.agent-source-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-source-label {
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+
+.agent-source-progress {
+  font-size: 0.78rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
 .agent-presets {
   display: flex;
   flex-wrap: wrap;

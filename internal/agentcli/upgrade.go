@@ -20,8 +20,9 @@ func selectUpgrade(data json.RawMessage, id string, in io.Reader, menu io.Writer
 		Agents     []struct {
 			Spec    agentcatalog.AgentSpec `json:"spec"`
 			Runtime struct {
-				Installed bool   `json:"installed"`
-				Version   string `json:"version"`
+				Installed    bool   `json:"installed"`
+				Version      string `json:"version"`
+				PinnedSHA256 string `json:"pinned_sha256"`
 			} `json:"runtime"`
 			Config struct {
 				Preferred string `json:"preferred_channel"`
@@ -41,6 +42,14 @@ func selectUpgrade(data json.RawMessage, id string, in io.Reader, menu io.Writer
 	var choices []choice
 	for _, item := range catalog.Agents {
 		if !item.Runtime.Installed {
+			continue
+		}
+		if pinned := item.Runtime.PinnedSHA256; pinned != "" {
+			// A pinned local package is reinstalled as it is, never swapped for npm latest.
+			choices = append(choices, choice{item.Spec.ID, agentcatalog.LocalPackageChannel})
+			if id == "" {
+				fmt.Fprintf(menu, "%d. %s (%s) %s · 本地包 %.8s\n", len(choices), item.Spec.Name, item.Spec.ID, item.Runtime.Version, pinned)
+			}
 			continue
 		}
 		channel, ok := item.Spec.FindChannel(item.Config.Preferred)

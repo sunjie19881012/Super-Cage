@@ -20,7 +20,7 @@ import { api } from "./api";
 import { AgentIcon } from "./agent-icon";
 import { InlineSelect } from "./inline-select";
 import { LaunchAccountPolicy, launchModeLabel } from "./launch-account-policy";
-import { agentAccountsPath, createAgentAccountsSequencer } from "./agent-accounts-state.mjs";
+import { agentAccountsPath, agentReloginMode, createAgentAccountsSequencer } from "./agent-accounts-state.mjs";
 import { projectName } from "./workspace-state.mjs";
 import { useWindowVisibility } from "./window-visibility";
 import "./agent-accounts.css";
@@ -427,7 +427,7 @@ function AgentAccountCard({
             </button>
           )}
           {!isAPIKey && account.source !== "default" && account.status === "signed_out" && (
-            <button type="button" className="quiet-button" disabled={busy} onClick={() => onStartLogin?.(spec.id, account.id, "")}>
+            <button type="button" className="quiet-button" disabled={busy} onClick={() => onStartLogin?.(spec.id, account.id, agentReloginMode(account))}>
               <LogIn size={14} />
               重新登录
             </button>
@@ -657,6 +657,13 @@ export function AgentAccountsPanel({
             设备码登录
           </button>
         )}
+        {/* Provider sign-ins the installed CLI reported (pi's Google AI Ultra plan). */}
+        {(state.logins || []).map((login) => (
+          <button key={login.id} type="button" disabled={!running || busy} onClick={() => onStartLogin?.(spec.id, "", login.id)}>
+            <LogIn size={15} />
+            {login.label}
+          </button>
+        ))}
         {methods.includes("api_key") && (
           <button type="button" aria-expanded={showAPIKeyForm} disabled={!running || busy} onClick={() => setShowAPIKeyForm((v) => !v)}>
             <KeyRound size={15} />

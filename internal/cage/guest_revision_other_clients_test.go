@@ -15,15 +15,15 @@ import (
 // and, through them, every script the start script embeds (guest.go).
 
 // guestRevisionAtOtherClientsBase is guestRevision() at the last intentional
-// guest component update (API key accounts' model lists and the models they
-// write into each CLI's config, after authorization navigation feedback,
-// hidden-target favicons and launch-scoped Magpie routing; shipped via
-// 更新环境组件).
+// guest component update (local npm pack files pinned per Agent CLI and the
+// CLIs' own provider sign-ins such as pi's Google AI Ultra plan, after API key
+// accounts' model lists, authorization navigation feedback, hidden-target
+// favicons and launch-scoped Magpie routing; shipped via 更新环境组件).
 // If this fails you changed a hashed input: either undo it, or, if the change
 // is a product decision that is meant to ship with 更新环境组件, set the new
 // value here in the same commit and say so in the message. Work on 其他客户端
 // never does.
-const guestRevisionAtOtherClientsBase = "b2169e541b9d16724c45aa7bba51f0dd4f81bf2f485aeadab3f67b9fac364181"
+const guestRevisionAtOtherClientsBase = "aac67760210609d90ab73af2ad81b382c8d6a50bd79e0a272abb9c1c6c6d5e19"
 
 func TestGuestRevisionIsPinnedForOtherClients(t *testing.T) {
 	if got := guestRevision(); got != guestRevisionAtOtherClientsBase {

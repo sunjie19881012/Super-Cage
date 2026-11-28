@@ -446,6 +446,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/codex-accounts", s.mutateCodexAccounts)
 	mux.HandleFunc("GET /api/agent-clis", s.listAgents)
 	mux.HandleFunc("POST /api/agent-clis/install", s.installAgentHTTP)
+	mux.HandleFunc("POST /api/agent-clis/{id}/package", s.installAgentPackageHTTP)
 	mux.HandleFunc("POST /api/agent-clis/uninstall", s.uninstallAgentHTTP)
 	mux.HandleFunc("POST /api/agent-clis/config", s.updateAgentConfigHTTP)
 	mux.HandleFunc("POST /api/agent-clis/custom", s.saveCustomAgentHTTP)

@@ -74,5 +74,43 @@ ln -s ../lib/node_modules/@openai/codex/bin/codex.js "$prefix/bin/codex"
             install.assert_not_called()
 
 
+class PinnedUpgradeTests(unittest.TestCase):
+    """cage-agent upgrade in the guest reinstalls a pinned local package, never npm latest."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        env = mock.patch.dict(os.environ, {"HOME": str(self.home), "PATH": f"{self.home / '.local/bin'}:{os.environ['PATH']}"})
+        env.start()
+        self.addCleanup(env.stop)
+        load = lambda name, path: importlib.util.spec_from_file_location(name, path)
+        module = load("guest_runtime_pinned", SOURCE)
+        self.rt = importlib.util.module_from_spec(module)
+        module.loader.exec_module(self.rt)
+        fixtures = load("runtime_tests", SOURCE.with_name("agent-runtime.test.py"))
+        self.fx = importlib.util.module_from_spec(fixtures)
+        fixtures.loader.exec_module(self.fx)
+        (self.home / ".local/bin").mkdir(parents=True)
+        self.fx.install_fake_npm(self.home / ".local/bin")
+
+    def test_pinned_agent_upgrades_from_its_local_package(self):
+        data = self.fx.make_pack(text="pinned-pi")
+        staged = self.rt.stage_package("pi", self.fx.PI_PACKAGE, "pi", io.BytesIO(data))
+        self.rt.install_agent({"spec": self.fx.PI_SPEC, "channel": self.fx.LOCAL_CHANNEL, "local": {"sha256": staged["sha256"]}})
+        log = self.home / "npm.log"
+        before = len(log.read_text().splitlines())
+        with mock.patch("builtins.input", return_value="1"), contextlib.redirect_stdout(io.StringIO()) as menu:
+            self.assertEqual(self.rt.upgrade_agent([], [self.fx.PI_SPEC]), 0)
+        self.assertIn(f"本地包 · {staged['sha256'][:8]}", menu.getvalue())
+        calls = [json.loads(line) for line in log.read_text().splitlines()[before:]]
+        installs = [call for call in calls if call[0] == "install"]
+        self.assertEqual(len(installs), 1)
+        self.assertTrue(installs[0][-1].endswith(f"{staged['sha256']}.tgz"), installs[0])
+        self.assertFalse(any(call[-1].endswith("@latest") for call in calls))
+        out = subprocess.check_output([self.home / ".local/bin/pi"], text=True).strip()
+        self.assertEqual(out, "pinned-pi 1.7.0")
+
+
 if __name__ == "__main__":
     unittest.main()

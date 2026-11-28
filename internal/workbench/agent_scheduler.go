@@ -80,6 +80,9 @@ type agentAccount struct {
 	LastAllocatedAt     int64        `json:"last_allocated_at,omitempty"`
 	Quota               *claudeQuota `json:"quota,omitempty"`
 	CheckedAt           int64        `json:"checked_at,omitempty"`
+	// ProviderLogin is the CLI's provider sign-in that wrote the account's
+	// credential (google-ai-plan); 重新登录 starts it again.
+	ProviderLogin string `json:"provider_login,omitempty"`
 }
 
 func (a agentAccount) guestID() string {
@@ -342,6 +345,19 @@ func cloneAgentPool(p *agentAccountPool) agentAccountPool {
 		cp.Scheduling.ProjectPins = maps.Clone(p.Scheduling.ProjectPins)
 	}
 	return cp
+}
+
+// unusedLabel is base, or base with the first free number after it.
+func (p agentAccountPool) unusedLabel(base string) string {
+	taken := map[string]bool{}
+	for _, a := range p.Accounts {
+		taken[a.Label] = true
+	}
+	label := base
+	for n := 2; taken[label]; n++ {
+		label = fmt.Sprintf("%s %d", base, n)
+	}
+	return label
 }
 
 func (p agentAccountPool) find(id string) *agentAccount {

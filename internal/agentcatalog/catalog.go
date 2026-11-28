@@ -52,6 +52,52 @@ type AuthSpec struct {
 	StripEnvOnOAuth []string `json:"strip_env_on_oauth,omitempty"`
 	CredentialFiles []string `json:"credential_files,omitempty"`
 	LoginHint       string   `json:"login_hint,omitempty"`
+	// ProviderLogins are sign-ins the CLI performs itself for one provider
+	// (built-in specs only; a custom spec's are dropped on save).
+	ProviderLogins []ProviderLogin `json:"provider_logins,omitempty"`
+}
+
+// ProviderLogin is one provider sign-in that the CLI runs itself, such as
+// "pi auth login google-ai-plan": the CLI's own client, its own browser
+// redirect and its own credential file in the account's directory. Cage only
+// starts it in the isolated login terminal. It is offered when the installed
+// CLI answers Probe positively (by capability, never by version number): the
+// probe runs once per installed binary in an empty directory and prints a JSON
+// line whose reason "credentials_not_configured" (or status "ready") means the
+// provider exists.
+type ProviderLogin struct {
+	ID           string   `json:"id"`            // the CLI's provider id; also the terminal's login_mode
+	Label        string   `json:"label"`         // the button
+	AccountLabel string   `json:"account_label"` // a new account's name when the credential names nobody
+	Plan         string   `json:"plan"`          // the account card's plan badge
+	Args         []string `json:"args"`
+	Probe        []string `json:"probe"`
+}
+
+// LocalPackageChannel names a reinstall from the npm pack file pinned in the
+// guest (agent-runtime pinned.json). It is no entry of Channels: a pinned
+// agent keeps it until 恢复官方源.
+const LocalPackageChannel = "local-package"
+
+// FindProviderLogin returns the provider sign-in named id.
+func (a AuthSpec) FindProviderLogin(id string) (ProviderLogin, bool) {
+	for _, login := range a.ProviderLogins {
+		if login.ID == id {
+			return login, true
+		}
+	}
+	return ProviderLogin{}, false
+}
+
+// NPMChannel returns the spec's npm channel: the package a local npm pack
+// file must carry.
+func (s AgentSpec) NPMChannel() (InstallChannel, bool) {
+	for _, ch := range s.Channels {
+		if ch.Kind == "npm" {
+			return ch, true
+		}
+	}
+	return InstallChannel{}, false
 }
 
 // TerminalSpec defines agent-specific terminal ergonomics and defaults.
@@ -158,6 +204,14 @@ func (s AgentSpec) Clone() AgentSpec {
 	out.Auth.APIKeyEnvVars = slices.Clone(s.Auth.APIKeyEnvVars)
 	out.Auth.StripEnvOnOAuth = slices.Clone(s.Auth.StripEnvOnOAuth)
 	out.Auth.CredentialFiles = slices.Clone(s.Auth.CredentialFiles)
+	if s.Auth.ProviderLogins != nil {
+		out.Auth.ProviderLogins = make([]ProviderLogin, len(s.Auth.ProviderLogins))
+		for i, login := range s.Auth.ProviderLogins {
+			login.Args = slices.Clone(login.Args)
+			login.Probe = slices.Clone(login.Probe)
+			out.Auth.ProviderLogins[i] = login
+		}
+	}
 	out.Terminal.PresetFlags = slices.Clone(s.Terminal.PresetFlags)
 	if s.Terminal.EnvDefaults != nil {
 		out.Terminal.EnvDefaults = make(map[string]string, len(s.Terminal.EnvDefaults))
@@ -332,6 +386,8 @@ func ValidateCustomSpec(in AgentSpec) (AgentSpec, error) {
 	spec.Binary = strings.TrimSpace(spec.Binary)
 	spec.DefaultLaunchCommand = strings.TrimSpace(spec.DefaultLaunchCommand)
 	spec.BuiltIn = false
+	// Provider sign-ins run commands Cage reviewed; a custom spec has none.
+	spec.Auth.ProviderLogins = nil
 
 	if !agentIDPattern.MatchString(spec.ID) || reservedAgentIDs[spec.ID] || IsBuiltIn(spec.ID) {
 		return spec, errors.New("自定义 Agent ID 须为 2-32 位小写字母/数字/连字符，且不能与内置或保留名称冲突")
@@ -1367,6 +1423,16 @@ var builtInCatalog = []AgentSpec{
 			APIKeyEnvVars:   []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"},
 			CredentialFiles: []string{"auth.json", "credentials.json"},
 			LoginHint:       "支持 OAuth 订阅授权与多供应商 API Key 独立多账号调度。",
+			// pi's own Google Desktop-app client, loopback redirect, PKCE and
+			// DPoP: Cage starts the command and never sees the client.
+			ProviderLogins: []ProviderLogin{{
+				ID:           "google-ai-plan",
+				Label:        "Google 官方登录",
+				AccountLabel: "Google 账号",
+				Plan:         "Google AI Ultra",
+				Args:         []string{"auth", "login", "google-ai-plan"},
+				Probe:        []string{"auth", "check", "--provider", "google-ai-plan", "--json", "--no-refresh"},
+			}},
 		},
 		Terminal: TerminalSpec{
 			ImagePasteShortcut: true,

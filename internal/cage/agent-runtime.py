@@ -103,6 +103,13 @@ SHELL_SHIMS_MARKER_START = "# >>> super-cage-auto-shims >>>"
 SHELL_SHIMS_MARKER_END = "# <<< super-cage-auto-shims <<<"
 CACHE_DIR = HOME / ".cache/cage"
 PROBE_CACHE_FILE = CACHE_DIR / "agent-probe-cache.json"
+# npm pack files chosen in 安装来源: one per agent, pinned (pinned.json) until 恢复官方源.
+PACKAGES_ROOT = HOME / ".local/share/cage/agent-packages"
+PACKAGE_MAX_BYTES = 64 << 20
+PACKAGE_JSON_MAX_BYTES = 1 << 20
+PACKAGE_FILES_MAX = 20000
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+PROVIDER_PROBE_TIMEOUT = 6
 OPEN_BIN = "/usr/local/libexec/cage-cli/bin/cage-open" if sys.platform == "darwin" else "/usr/local/bin/cage-open"
 
 CLI_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
@@ -879,6 +886,26 @@ def inspect_oauth_files(spec, dirs, *, include_quota=True):
             }
         return {"logged_in": False}
 
+    if agent_id == "pi":
+        # pi's auth.json maps each provider id to its credential; only the ids
+        # and their sign-in leave the guest, never a token.
+        auth = read_json(cfg / "auth.json")
+        if isinstance(auth, dict):
+            signed = sorted(
+                k for k, v in auth.items()
+                if isinstance(k, str) and CLI_ID_RE.match(k) and isinstance(v, dict) and v.get("type") == "oauth"
+                and any(isinstance(v.get(f), str) and v[f].strip() for f in ("access", "refresh"))
+            )
+            if signed:
+                out = {"logged_in": True, "auth_mode": "oauth", "provider": ", ".join(signed[:4])}
+                for login in auth_spec.get("provider_logins") or []:
+                    if isinstance(login, dict) and login.get("id") in signed:
+                        out["provider_login"] = login["id"]
+                        if isinstance(login.get("plan"), str) and login["plan"].strip():
+                            out["plan"] = login["plan"].strip()[:64]
+                        break
+                return out
+
     # Generic fallback for amp, cline, cursor, vibe, kimi, droid, pi, custom agents.
     candidate_roots = _candidate_oauth_roots(spec, dirs)
     for rel in auth_spec.get("credential_files") or []:
@@ -953,6 +980,8 @@ def probe_all(payload):
         if not binary:
             return agent_id, {"installed": False, "binary_path": "", "version": "", "default_logged_in": False}, False
         version, updated = read_cli_version(binary, spec.get("version_args"), path_str, cache, cache_lock=cache_lock)
+        logins, probed = probe_provider_logins(spec, binary, path_str, cache, cache_lock)
+        pin = read_pin(agent_id)
         default_logged = False
         if spec.get("isolation", {}).get("mode") != "claude_native":
             try:
@@ -960,12 +989,18 @@ def probe_all(payload):
                 default_logged = bool(snap.get("logged_in"))
             except Exception:
                 default_logged = False
-        return agent_id, {
+        state = {
             "installed": True,
             "binary_path": binary,
             "version": version,
             "default_logged_in": default_logged,
-        }, updated
+        }
+        if logins:
+            state["logins"] = logins
+        if pin:
+            state["pinned_sha256"] = pin["sha256"]
+            state["pinned_version"] = str(pin.get("version") or "")[:64]
+        return agent_id, state, updated or probed
 
     agents = {}
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -1054,10 +1089,253 @@ def install_codex_npm(npm, env):
                 raise
 
 
+# ---------------------------------------------------------------------------
+# Local npm pack files (安装来源 → 本地包). The host streams the file over the
+# control channel into stage-package; install verifies it again, installs it
+# with npm (dependencies from the registry) and pins it. Every Cage install
+# path (the window, cage agent upgrade, cage-agent upgrade in the guest) reads
+# the pin here, so none of them quietly goes back to npm latest.
+# ---------------------------------------------------------------------------
+
+def _package_dir(agent_id):
+    if not CLI_ID_RE.match(agent_id or ""):
+        raise ValueError("invalid agent_id")
+    return PACKAGES_ROOT / agent_id
+
+
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _sha256_or_empty(path):
+    try:
+        return _file_sha256(path)
+    except OSError:
+        return ""
+
+
+def _package_entry(manifest, binary):
+    """The file npm links as the CLI: package.json bin, a path or a map of names."""
+    bins = manifest.get("bin")
+    rel = bins if isinstance(bins, str) else bins.get(binary) if isinstance(bins, dict) else ""
+    rel = rel.strip() if isinstance(rel, str) else ""
+    while rel.startswith("./"):
+        rel = rel[2:]
+    if not rel or len(rel) > 256 or rel.startswith("/") or "\\" in rel or ".." in Path(rel).parts:
+        return ""
+    return rel
+
+
+def read_package_file(path, package, binary):
+    """Name, version, CLI entry and file digests of an npm pack file, read without unpacking it.
+
+    files maps each regular file under package/ except package.json to its
+    sha256: a build of the same version (pi's gray builds share even the CLI
+    entry with the registry's) differs from the registry's in some file."""
+    files = {}
+    try:
+        with tarfile.open(path, "r:gz") as archive:
+            info = archive.getmember("package/package.json")
+            if not info.isfile() or info.size > PACKAGE_JSON_MAX_BYTES:
+                raise ValueError
+            manifest = json.loads(archive.extractfile(info).read().decode("utf-8"))
+            if not isinstance(manifest, dict):
+                raise ValueError
+            for member in archive:
+                rel = member.name[len("package/"):] if member.name.startswith("package/") else ""
+                if not member.isfile() or not rel or rel == "package.json" or rel.startswith("/") or ".." in Path(rel).parts:
+                    continue
+                if len(files) >= PACKAGE_FILES_MAX:
+                    raise ValueError
+                digest = hashlib.sha256()
+                stream = archive.extractfile(member)
+                for chunk in iter(lambda: stream.read(1 << 20), b""):
+                    digest.update(chunk)
+                files[rel] = digest.hexdigest()
+    except (OSError, KeyError, ValueError, EOFError, tarfile.TarError, UnicodeDecodeError):
+        raise ValueError("所选文件不是 npm pack 生成的安装包（.tgz 中没有 package/package.json）") from None
+    name, version = manifest.get("name"), manifest.get("version")
+    if name != package:
+        raise ValueError(f"安装包是 {str(name)[:80]}，不是 {package}")
+    if not isinstance(version, str) or not VERSION_RE.fullmatch(version.strip()) or len(version) > 64:
+        raise ValueError("安装包的 package.json 没有有效的版本号")
+    rel = _package_entry(manifest, binary)
+    if not rel or rel not in files:
+        raise ValueError(f"安装包里没有 {binary} 的入口文件")
+    content = hashlib.sha256(json.dumps(sorted(files.items())).encode()).hexdigest()
+    return {"name": name, "version": version.strip(), "entry": rel, "files": files, "content_sha256": content}
+
+
+def _installed_matches(package, files):
+    """Whether the global npm install of package holds every file of a pack file unchanged."""
+    root = HOME / ".local/lib/node_modules" / package
+    return bool(files) and all(_sha256_or_empty(root / rel) == sha for rel, sha in files.items())
+
+
+def stage_package(agent_id, package, binary, source):
+    """Receive one npm pack file on stdin into the agent's private folder, named by its sha256."""
+    if not NPM_PKG_RE.match(package or "") or not binary or "/" in binary or len(binary) > 64:
+        raise ValueError("invalid package")
+    folder = _package_dir(agent_id)
+    os.umask(0o077)
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    digest = hashlib.sha256()
+    size = 0
+    fd, tmp = tempfile.mkstemp(prefix=".incoming-", suffix=".tgz", dir=folder)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            for chunk in iter(lambda: source.read(1 << 20), b""):
+                size += len(chunk)
+                if size > PACKAGE_MAX_BYTES:
+                    raise ValueError("安装包不能超过 64 MB")
+                digest.update(chunk)
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+        if size == 0:
+            raise ValueError("安装包是空文件")
+        info = read_package_file(tmp, package, binary)
+        sha = digest.hexdigest()
+        os.replace(tmp, folder / f"{sha}.tgz")
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    # At most the pinned file and this one stay.
+    pin = read_pin(agent_id) or {}
+    for old in folder.glob("*.tgz"):
+        if old.name not in (f"{sha}.tgz", f"{pin.get('sha256', '')}.tgz"):
+            old.unlink(missing_ok=True)
+    return {"sha256": sha, "size": size, "name": info["name"], "version": info["version"]}
+
+
+def read_pin(agent_id):
+    try:
+        pin = read_json(_package_dir(agent_id) / "pinned.json")
+    except ValueError:
+        return None
+    if isinstance(pin, dict) and SHA256_RE.match(str(pin.get("sha256", ""))):
+        return pin
+    return None
+
+
+def clear_pin(agent_id):
+    folder = _package_dir(agent_id)
+    (folder / "pinned.json").unlink(missing_ok=True)
+    for old in folder.glob("*.tgz") if folder.is_dir() else ():
+        old.unlink(missing_ok=True)
+
+
+def local_channel(spec, pin):
+    """The reinstall channel of a pinned agent: the pinned file, with the npm channel's package name."""
+    npm = next((c for c in spec.get("channels") or [] if c.get("kind") == "npm"), None)
+    if not npm:
+        raise ValueError(f"{spec.get('name', '')} 没有 npm 渠道，不能从本地包安装")
+    return {"id": "local-package", "kind": "npm-local", "label": f"本地包 · {pin['sha256'][:8]}", "package": npm.get("package", "")}
+
+
+def _npm_uninstall(npm, package, env):
+    subprocess.run([npm, "uninstall", "--prefix", str(HOME / ".local"), "--global", package],
+                   env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def install_pinned_package(spec, package, sha, npm, env):
+    folder = _package_dir(spec["id"])
+    path = folder / f"{sha}.tgz"
+    if not SHA256_RE.match(sha or "") or not path.is_file():
+        raise ValueError("本地安装包已不在环境中，请重新选择安装包或恢复官方源")
+    if _file_sha256(path) != sha:
+        raise ValueError("本地安装包校验失败（sha256 不符），请重新选择安装包")
+    info = read_package_file(path, package, spec["binary"])
+    print(f"Installing {package}@{info['version']} from local package {sha[:8]} (dependencies from the npm registry)...", flush=True)
+    for attempt in range(2):
+        res = subprocess.run(
+            [npm, "install", "--include=optional", "--registry=https://registry.npmjs.org",
+             "--prefix", str(HOME / ".local"), "--global", str(path)],
+            env=env, stdin=subprocess.DEVNULL,
+        )
+        if res.returncode != 0:
+            raise ValueError(f"npm 安装本地包失败（退出码 {res.returncode}）")
+        if _installed_matches(package, info["files"]):
+            break
+        if attempt == 0:
+            # A copy of the same version can stay in place: remove it and install once more.
+            print("The installed files differ from the package; reinstalling...", flush=True)
+            _npm_uninstall(npm, package, env)
+    else:
+        raise ValueError("安装后的程序与本地包内容不符，已停止")
+    pin = {"sha256": sha, "name": package, "version": info["version"], "entry": info["entry"],
+           "files": len(info["files"]), "content_sha256": info["content_sha256"], "installed_at": int(time.time())}
+    atomic_write_json(folder / "pinned.json", pin, mode=0o600)
+    for old in folder.glob("*.tgz"):
+        if old.name != path.name:
+            old.unlink(missing_ok=True)
+    return pin
+
+
+def probe_provider_logins(spec, binary, path_str, cache, cache_lock=None):
+    """Provider sign-ins the installed CLI reports, once per binary (fingerprint-keyed cache).
+
+    Each probe runs in an empty scratch directory given through the agent's own
+    isolation variable, so no account is read and nothing is written."""
+    logins = [entry for entry in ((spec.get("auth") or {}).get("provider_logins") or [])
+              if isinstance(entry, dict) and CLI_ID_RE.match(str(entry.get("id", "")))
+              and isinstance(entry.get("probe"), list) and entry["probe"]
+              and all(isinstance(arg, str) and arg and "\x00" not in arg and "\n" not in arg for arg in entry["probe"])]
+    iso = spec.get("isolation") or {}
+    env_var = iso.get("env_var", "") if iso.get("mode") in ("env_dir", "env_home") else ""
+    if not logins or not is_safe_env_name(env_var):
+        return "", False
+    fp = binary_fingerprint(binary)
+    key = "logins|" + fp if fp else ""
+    if key:
+        cached = _cache_get(cache, key, cache_lock)
+        if isinstance(cached, str):
+            return cached, False
+    found = []
+    with tempfile.TemporaryDirectory(prefix="cage-login-probe-") as scratch:
+        env = dict(os.environ, PATH=path_str, NO_COLOR="1")
+        env[env_var] = scratch
+        for entry in logins:
+            try:
+                res = subprocess.run([binary, *entry["probe"]], env=env, cwd=scratch, stdin=subprocess.DEVNULL,
+                                     capture_output=True, text=True, errors="replace", timeout=PROVIDER_PROBE_TIMEOUT)
+            except (OSError, subprocess.SubprocessError):
+                return "", False
+            reply = None
+            for line in (res.stdout or "").splitlines()[:20]:
+                line = line.strip()
+                if line.startswith("{"):
+                    try:
+                        reply = json.loads(line)
+                    except ValueError:
+                        reply = None
+                    if isinstance(reply, dict):
+                        break
+            if isinstance(reply, dict) and (reply.get("reason") == "credentials_not_configured" or reply.get("status") == "ready"):
+                found.append(entry["id"])
+    value = ",".join(found)
+    if key:
+        _cache_set(cache, key, value, cache_lock)
+        return value, True
+    return value, False
+
+
 def install_agent(payload):
     spec = payload["spec"]
     channel = payload["channel"]
     kind = channel.get("kind")
+    restore = bool(payload.get("restore"))
+    pin = read_pin(spec.get("id", "")) if CLI_ID_RE.match(spec.get("id", "")) else None
+    if pin and kind not in ("npm-local", "existing") and not restore:
+        raise ValueError(f"{spec.get('name', '')} 已钉住本地安装包 {pin['sha256'][:8]}，不会自动换回官方源。"
+                         "要换回，请点「恢复官方源」。")
     path_str = enriched_path()
     env = os.environ.copy()
     env["PATH"] = path_str
@@ -1073,6 +1351,16 @@ def install_agent(payload):
         binary = find_binary(spec, path_str)
         if not binary:
             raise ValueError(f"未在环境 PATH 中找到 {spec['binary']}，请先确认已安装")
+    elif kind == "npm-local":
+        pkg = channel.get("package", "")
+        if not NPM_PKG_RE.match(pkg):
+            raise ValueError("invalid npm package")
+        npm = shutil.which("npm", path=path_str)
+        if not npm:
+            raise ValueError("环境中未找到 npm，请先安装 Node.js 或同步环境工具")
+        ensure_npm_user_prefix(env)
+        sha = str((payload.get("local") or {}).get("sha256") or (pin or {}).get("sha256") or "")
+        install_pinned_package(spec, pkg, sha, npm, env)
     elif kind == "npm":
         pkg = channel.get("package", "")
         if not NPM_PKG_RE.match(pkg):
@@ -1085,12 +1373,25 @@ def install_agent(payload):
         if pkg == "@openai/codex" and spec["id"] == "codex":
             install_codex_npm(npm, env)
         else:
-            res = subprocess.run(
-                [npm, "install", "--include=optional", "--registry=https://registry.npmjs.org", "--prefix", str(HOME / ".local"), "--global", f"{pkg}@latest"],
-                env=env, stdin=subprocess.DEVNULL,
-            )
+            latest = [npm, "install", "--include=optional", "--registry=https://registry.npmjs.org", "--prefix", str(HOME / ".local"), "--global", f"{pkg}@latest"]
+            local_files = {}
+            if restore and pin and pin.get("name") == pkg:
+                try:
+                    local_files = read_package_file(_package_dir(spec["id"]) / f"{pin['sha256']}.tgz", pkg, spec["binary"])["files"]
+                except ValueError:
+                    local_files = {}
+            res = subprocess.run(latest, env=env, stdin=subprocess.DEVNULL)
             if res.returncode != 0:
                 raise ValueError(f"npm 安装 {pkg} 失败（退出码 {res.returncode}）")
+            if _installed_matches(pkg, local_files):
+                # The pinned file and the registry can carry the same version
+                # number, and npm then keeps what is installed: remove it and
+                # install the registry's copy on a clean slate.
+                print("The local package is still in place; reinstalling from the registry...", flush=True)
+                _npm_uninstall(npm, pkg, env)
+                res = subprocess.run(latest, env=env, stdin=subprocess.DEVNULL)
+                if res.returncode != 0:
+                    raise ValueError(f"npm 安装 {pkg} 失败（退出码 {res.returncode}）")
     elif kind == "uv":
         pkg = channel.get("package", "")
         if not PY_PKG_RE.match(pkg):
@@ -1149,6 +1450,10 @@ def install_agent(payload):
     else:
         raise ValueError(f"unsupported install channel kind: {kind}")
 
+    if pin and restore and kind != "npm-local":
+        clear_pin(spec["id"])
+        print(f"Unpinned the local package {pin['sha256'][:8]}; {spec.get('name', '')} follows {channel.get('label') or kind} again.", flush=True)
+
     # Invalidate probe cache and verify installation immediately.
     try:
         PROBE_CACHE_FILE.unlink(missing_ok=True)
@@ -1177,7 +1482,9 @@ def upgrade_agent(argv, catalog):
     for spec in catalog:
         channels = [c for c in spec["channels"] if c["kind"] != "existing"]
         if channels and find_binary(spec, path_str):
-            channel = next((c for c in channels if c.get("recommended")), channels[0])
+            pin = read_pin(spec["id"]) if CLI_ID_RE.match(spec.get("id", "")) else None
+            # A pinned agent reinstalls its local package: never npm latest.
+            channel = local_channel(spec, pin) if pin else next((c for c in channels if c.get("recommended")), channels[0])
             installed[spec["id"]] = (spec, channel)
     if not installed:
         raise ValueError("没有检测到可升级的 Agent CLI")
@@ -1198,7 +1505,8 @@ def upgrade_agent(argv, catalog):
     if choice not in installed:
         raise ValueError("选择的 Agent 未安装或没有可用的升级渠道")
     spec, channel = installed[choice]
-    install_agent({"spec": spec, "channel": channel})
+    local = {"sha256": read_pin(spec["id"])["sha256"]} if channel["kind"] == "npm-local" else None
+    install_agent({"spec": spec, "channel": channel, **({"local": local} if local else {})})
     return 0
 
 
@@ -1231,7 +1539,7 @@ def uninstall_agent(payload):
     env = os.environ.copy()
     env["PATH"] = path_str
 
-    if kind == "npm":
+    if kind in ("npm", "npm-local"):
         pkg = channel.get("package", "")
         if not NPM_PKG_RE.match(pkg):
             raise ValueError("invalid npm package")
@@ -1304,6 +1612,9 @@ def uninstall_agent(payload):
     elif kind not in ("", "existing"):
         raise ValueError(f"unsupported uninstall channel kind: {kind}")
 
+    pin = read_pin(spec["id"]) if kind in ("npm", "npm-local") and CLI_ID_RE.match(spec.get("id", "")) else None
+    if pin and pin.get("name") == channel.get("package"):
+        clear_pin(spec["id"])
     # Remove only the Cage-managed PATH shim; never delete user accounts or credentials.
     shim_dir = SHIMS_ROOT / spec["id"]
     if shim_dir.exists():
@@ -2603,7 +2914,19 @@ def run_login(payload):
         )
         atomic_write_text(wrapper, wrapper_content, mode=0o700)
         env["BROWSER"] = str(wrapper)
-    login_args = auth.get("device_login_args") if (login_mode == "device" and auth.get("device_login_args")) else (auth.get("login_args") or [])
+    provider = next((p for p in auth.get("provider_logins") or [] if isinstance(p, dict) and p.get("id") == login_mode), None)
+    if provider is not None:
+        # The CLI's own provider sign-in (pi auth login google-ai-plan): its
+        # client, its loopback redirect and its credential file in this
+        # account's directory. The browser opens through cage-open below.
+        login_args = provider.get("args") or []
+        if not isinstance(login_args, list) or not login_args or len(login_args) > 16 or not all(
+                isinstance(a, str) and a and len(a) <= 128 and "\x00" not in a and "\n" not in a and "\r" not in a for a in login_args):
+            raise ValueError("invalid provider login")
+    elif login_mode == "device" and auth.get("device_login_args"):
+        login_args = auth.get("device_login_args")
+    else:
+        login_args = auth.get("login_args") or []
     iso = spec.get("isolation") or {}
     cmd = [binary]
     if iso.get("mode") == "flag_dir" and iso.get("config_flag"):
@@ -7182,6 +7505,12 @@ def main(argv):
 
     if cmd == "herdr-attach":
         return herdr_attach()
+
+    if cmd == "stage-package":
+        if len(argv) != 4:
+            raise ValueError("用法: stage-package <agent> <npm 包名> <命令名>")
+        print(json.dumps(stage_package(argv[1], argv[2], argv[3], sys.stdin.buffer), ensure_ascii=False))
+        return 0
 
     if cmd == "login":
         raw_env = os.environ.pop("CAGE_CLI_LOGIN_JSON", "")

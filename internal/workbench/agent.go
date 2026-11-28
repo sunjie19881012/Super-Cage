@@ -113,7 +113,7 @@ func AgentOperations() []AgentOperation {
 	get("codex-accounts.get", "Read Codex account roster, quotas and scheduling (Linux guests)", "/api/codex-accounts")
 	post("codex-accounts.change", "Apply the same update, scheduling, select, refresh and remove actions as the Codex account panel; log in through a codex-login terminal", "/api/codex-accounts", from(codexAccountInput{}))
 	get("agent-clis.list", "List built-in and custom Agent CLIs, installation status, prerequisites and account summaries", "/api/agent-clis")
-	post("agent-clis.install", "Install or update an Agent CLI through its official channel", "/api/agent-clis/install", object(map[string]string{"agent_id": "string", "channel": "string"}))
+	post("agent-clis.install", "Install or update an Agent CLI through its official channel; channel local-package reinstalls the pinned local npm pack file, restore drops the pin after an official install", "/api/agent-clis/install", object(map[string]string{"agent_id": "string", "channel": "string", "restore": "boolean"}))
 	post("agent-clis.uninstall", "Uninstall a non-core Agent CLI package while preserving accounts and project files", "/api/agent-clis/uninstall", object(map[string]string{"agent_id": "string", "channel": "string"}))
 	post("agent-clis.config", "Update per-agent terminal launch command and ergonomic options", "/api/agent-clis/config", object(map[string]string{"agent_id": "string", "launch_command": "string", "extra_args": "string", "preferred_channel": "string", "image_paste": "boolean", "shift_enter_mode": "string", "hidden_in_menu": "boolean"}))
 	post("agent-clis.custom.save", "Register or update a custom Agent CLI specification", "/api/agent-clis/custom", from(agentcatalog.AgentSpec{}))
