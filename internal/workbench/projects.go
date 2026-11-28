@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -250,7 +251,11 @@ func (s *Server) ensureProjectShare(path string) (returned error) {
 	quoted := shellescape.Quote(guestPath(path))
 	// Stale FUSE mounts can remain after a control-service restart. Only reconnect
 	// this explicitly authorized path, without changing other projects' mounts.
-	if _, err = s.guest(ctx, "if mountpoint -q "+quoted+"; then fusermount3 -uz "+quoted+"; fi; sudo mkdir -p "+quoted+" && sudo chown \"$(id -u):$(id -g)\" "+quoted); err != nil {
+	prepare := "if mountpoint -q " + quoted + "; then fusermount3 -uz " + quoted + "; fi; sudo mkdir -p " + quoted + " && sudo chown \"$(id -u):$(id -g)\" " + quoted
+	if git := projectGitScript(guestPath(path)); git != "" {
+		prepare += " && { (" + git + ") >/dev/null 2>&1 || true; }"
+	}
+	if _, err = s.guest(ctx, prepare); err != nil {
 		return errors.New("无法在 Super Cage 中准备项目目录")
 	}
 	probe, err := os.CreateTemp(path, ".cage-mount-probe-*")
@@ -316,23 +321,159 @@ const projectFileCacheSeconds = 20
 // projectShareOptions are the sshfs options of a project folder in a Linux
 // guest. Every lookup and attribute read is otherwise a round trip to the
 // host, and tools repeat them constantly: a status check of a repository
-// asks about each of its files. With the cache the guest kernel keeps names
-// and attributes for projectFileCacheSeconds, so a file the host changes,
+// asks about each of its files, and looks for an ignore file in each folder.
+// With the cache the guest kernel keeps names, attributes and names found
+// missing for projectFileCacheSeconds, so a file the host creates, changes,
 // deletes or extends can show as it was for that long; directory listings
-// are always read from the host. The cache is the kernel's rather than
-// sshfs's own because only the kernel's can be dropped on request
+// and file contents are always read from the host. The cache is the kernel's
+// rather than sshfs's own because only the kernel's can be dropped on request
 // (refreshProjectFiles).
+//
+// The options leave out remember and noforget, which would keep sshfs's inode
+// numbers stable: with them, libfuse 3.17 aborts on an assertion when the
+// guest renames onto a name the host removed meanwhile, and the project
+// folder is gone until it reconnects. projectGitScript deals with the inode
+// numbers instead.
 func projectShareOptions(cache bool) string {
 	options := `slave,allow_other,cache=no,nodev,nosuid,uid="$(id -u)",gid="$(id -g)"`
 	if cache {
-		options += fmt.Sprintf(",entry_timeout=%d,attr_timeout=%d", projectFileCacheSeconds, projectFileCacheSeconds)
+		options += fmt.Sprintf(",entry_timeout=%d,attr_timeout=%d,negative_timeout=%d", projectFileCacheSeconds, projectFileCacheSeconds, projectFileCacheSeconds)
 	}
 	return options
 }
 
+// projectGitConfig is the file in a Linux guest that projectGitScript points
+// Git at for shared folders.
+const projectGitConfig = "/etc/claude-cage/project-share.gitconfig"
+
+// projectGitScript makes Git in a Linux guest compare the files of the shared
+// folder at guestPath by size and whole-second modification time only
+// (core.checkStat=minimal). SFTP has no inode numbers, so sshfs makes them up
+// and gives a path a new one whenever the guest kernel forgets it: under
+// memory pressure, or after refreshProjectFiles. An index written by Git on
+// the host holds the host's numbers. Git compares inode numbers by default, so
+// in either case each status read every tracked file back from the host, and
+// Claude Code's status (--no-optional-locks) never rewrites the index that
+// would end it. What minimal leaves out carries nothing on the share: sshfs
+// reports whole seconds, a ctime equal to the mtime and the guest user as
+// owner. The setting is in the guest's system Git config, limited to the
+// folder with includeIf, so the project's .git/config and the user's own Git
+// config stay as they are; removing the project takes it out again
+// (projectGitForgetScript). It is best effort: a guest without Git, or a
+// path Git's pattern cannot spell, keeps Git's default.
+func projectGitScript(guestPath string) string {
+	k := projectGitKey(guestPath)
+	if k == "" {
+		return ""
+	}
+	return `command -v git >/dev/null 2>&1 || exit 0
+f=` + shellescape.Quote(projectGitConfig) + `; k=` + shellescape.Quote(k) + `
+if [ "$(cat "$f" 2>/dev/null)" != "$(printf '[core]\n\tcheckStat = minimal')" ]; then
+  # written whole beside it and renamed over it: a Git starting meanwhile
+  # reads the old file or the new one, never half of one
+  printf '[core]\n\tcheckStat = minimal\n' | sudo sh -c 'umask 022 && mkdir -p "${1%/*}" && t="$1.$$" && cat >"$t" && chmod 644 "$t" && mv -f "$t" "$1" || { rm -f "$t"; exit 1; }' sh "$f" || exit 0
+fi
+# Git stops at a config file it cannot read, in every repository if it is
+# the system one. sudo keeps a strict umask of the user's, so set one that
+# leaves new files readable, and include only a file this user can read. A
+# system config such a umask left owner-only (0600) is made readable again,
+# when root owns it.
+s=${GIT_CONFIG_SYSTEM:-/etc/gitconfig}
+if [ -n "$(find "$s" -prune -perm 600 2>/dev/null)" ]; then
+  sudo sh -c '[ -O "$1" ] && chmod 644 "$1"' sh "$s" || true
+fi
+[ -r "$f" ] || exit 0
+# Projects that connect at once take turns at the config's lock.
+for i in 1 2 3 4 5; do
+  [ "$(git config --system --get "$k")" = "$f" ] && exit 0
+  sudo sh -c 'umask 022 && git config --system "$1" "$2"' sh "$k" "$f" && exit 0
+  sleep 0.2
+done`
+}
+
+// projectGitKey is the system Git config key that points Git at
+// projectGitConfig for the shared folder at guestPath; "" for a path Git
+// cannot store or its pattern cannot spell.
+func projectGitKey(guestPath string) string {
+	if strings.ContainsAny(guestPath, "\n\x00") {
+		return ""
+	}
+	var pattern strings.Builder
+	for _, r := range strings.TrimRight(guestPath, "/") + "/" {
+		if strings.ContainsRune(`\*?[`, r) {
+			pattern.WriteByte('\\')
+		}
+		pattern.WriteRune(r)
+	}
+	return "includeIf.gitdir:" + pattern.String() + ".path"
+}
+
+// projectGitForgetScript takes the shared folders at guestPaths out of the
+// guest's system Git config, the includeIf projectGitScript wrote for each
+// and nothing else of the section, and the shared include file once no
+// folder points at it. Git leaves a section's header behind when its last
+// key goes, so an emptied section goes too. Best effort, as projectGitScript.
+func projectGitForgetScript(guestPaths []string) string {
+	var body strings.Builder
+	for _, guestPath := range guestPaths {
+		k := projectGitKey(guestPath)
+		if k == "" {
+			continue
+		}
+		section := strings.TrimSuffix(k, ".path")
+		// --list prints the section name in lower case, the subsection as written
+		listed := "includeif" + strings.TrimPrefix(section, "includeIf") + "."
+		body.WriteString("k=" + shellescape.Quote(k) + "; sec=" + shellescape.Quote(section) + "; p=" + shellescape.Quote(listed) + `
+if [ -n "$(git config --system --get-all "$k" "$v" 2>/dev/null)" ]; then
+  sudo sh -c 'umask 022 && git config --system --unset-all "$1" "$2"' sh "$k" "$v" || exit 0
+  if ! git config --system --name-only --list 2>/dev/null | P="$p" awk 'index($0, ENVIRON["P"]) == 1 { found = 1 } END { exit !found }'; then
+    sudo sh -c 'umask 022 && git config --system --remove-section "$1"' sh "$sec" >/dev/null 2>&1 || true
+  fi
+fi
+`)
+	}
+	if body.Len() == 0 {
+		return ""
+	}
+	// v matches the include file's path and nothing else (a value pattern is
+	// a regular expression; --fixed-value needs Git 2.30)
+	return `command -v git >/dev/null 2>&1 || exit 0
+f=` + shellescape.Quote(projectGitConfig) + `; v="^$(printf '%s' "$f" | sed 's|[][\.*^$]|\\&|g')\$"
+` + body.String() + `[ -n "$(git config --system --get-regexp '^includeif\..*\.path$' "$v" 2>/dev/null)" ] || sudo rm -f "$f"`
+}
+
+// forgetProjectGitConfig runs projectGitForgetScript for folders whose share
+// ended, in a running Linux guest; a stopped one keeps the entries, which
+// only name folders no longer mounted.
+func (s *Server) forgetProjectGitConfig(folders []string) {
+	if s.windowsGuest != nil || s.macosGuest != nil {
+		return
+	}
+	s.mu.Lock()
+	ready, closing := s.ready, s.closing
+	s.mu.Unlock()
+	if !ready || closing {
+		return
+	}
+	paths := make([]string, 0, len(folders))
+	for _, folder := range folders {
+		if folder != s.environmentDir() {
+			paths = append(paths, guestPath(folder))
+		}
+	}
+	script := projectGitForgetScript(paths)
+	if script == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.operationContext(), 10*time.Second)
+	defer cancel()
+	_, _ = s.guest(ctx, "{ ("+script+") >/dev/null 2>&1 || true; }")
+}
+
 // refreshProjectFiles makes the guest forget what it cached about shared
-// files, so that changes made on the host are visible at once. A file some
-// process holds open keeps its cached attributes until they expire.
+// files, names found missing included, so that changes made on the host are
+// visible at once. A file some process holds open keeps its cached attributes
+// until they expire.
 func (s *Server) refreshProjectFiles(w http.ResponseWriter, r *http.Request) {
 	if s.windowsGuest != nil || s.macosGuest != nil {
 		http.Error(w, "此环境的项目文件始终直接读取，无需刷新", 409)

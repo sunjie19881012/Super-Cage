@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Download,
@@ -9,9 +9,11 @@ import {
   SlidersHorizontal,
   TerminalSquare,
   Trash2,
+  Upload,
   UsersRound,
 } from "lucide-react";
 import { AgentIcon } from "./agent-icon";
+import { agentInstallSource, agentPackageProblem } from "./agent-accounts-state.mjs";
 import { InlineSelect } from "./inline-select";
 import { MagpieSettingsCard } from "./magpie-panel";
 import { HerdrSettingsCard } from "./herdr-panel";
@@ -112,9 +114,62 @@ function splitCSV(text) {
     .filter(Boolean);
 }
 
-function AgentConfigEditor({ entry, busy, onSave, onDraftChange }) {
+// 安装来源: the official channel, or a local npm pack file pinned in the guest
+// until 恢复官方源. The file goes through the window's own file picker.
+function AgentInstallSource({ entry, busy, envReady, onPackage, onRestore }) {
+  const source = agentInstallSource(entry.runtime);
+  const picker = useRef(null);
+  const [progress, setProgress] = useState(null);
+  const [err, setErr] = useState("");
+  const blocked = !envReady || busy || progress !== null;
+  const choose = async (file) => {
+    const problem = agentPackageProblem(file);
+    setErr(problem);
+    if (problem) return;
+    setProgress(0);
+    try {
+      await onPackage(entry, file, (loaded, total) => setProgress(total ? Math.min(100, Math.round(loaded * 100 / total)) : 0));
+    } catch (error) {
+      if (error.name !== "AbortError") setErr(error.message);
+    } finally {
+      setProgress(null);
+    }
+  };
+  return (
+    <div className="agent-source">
+      <div className="agent-source-row">
+        <span className="agent-source-label">安装来源</span>
+        <span className={source.local ? "agent-pill agent-pill--ok" : "agent-pill"} title={source.local ? `sha256 ${source.sha}` : undefined}>
+          {source.label}
+        </span>
+        {progress !== null && <span className="agent-source-progress" role="status">上传 {progress}%</span>}
+        <button type="button" disabled={blocked} onClick={() => picker.current?.click()}>
+          {progress !== null ? <LoaderCircle size={14} className="spin" /> : <Upload size={14} />}
+          本地安装包
+        </button>
+        {source.local && (
+          <button type="button" disabled={blocked} onClick={() => onRestore(entry)}>
+            恢复官方源
+          </button>
+        )}
+        <input
+          ref={picker}
+          type="file"
+          accept=".tgz,application/gzip,application/x-gzip,application/x-compressed-tar"
+          hidden
+          onChange={(e) => { const file = e.target.files?.[0]; e.target.value = ""; void choose(file); }}
+        />
+      </div>
+      {err && <div className="error-message" role="alert">{err}</div>}
+    </div>
+  );
+}
+
+function AgentConfigEditor({ entry, busy, envReady, onSave, onDraftChange, onPackage, onRestore }) {
   const { spec, config = {} } = entry;
   const channels = spec.channels || [];
+  const pinned = agentInstallSource(entry.runtime).local;
+  const packageAllowed = spec.id !== "claude" && channels.some(ch => ch.kind === "npm");
   const savedCommand = config.launch_command || spec.default_launch_command || spec.binary;
   const savedArgs = config.extra_args || "";
   const savedImagePaste = config.image_paste ?? (spec.terminal?.image_paste_shortcut !== false);
@@ -212,7 +267,7 @@ function AgentConfigEditor({ entry, busy, onSave, onDraftChange }) {
               />
             </label>
           )}
-          {spec.id !== "claude" && channels.length > 1 && (
+          {spec.id !== "claude" && channels.length > 1 && !pinned && (
             <label>
               默认安装渠道
               <InlineSelect value={preferredChannel} aria-label="默认安装渠道"
@@ -281,6 +336,9 @@ function AgentConfigEditor({ entry, busy, onSave, onDraftChange }) {
         )}
 
       </fieldset>
+      {packageAllowed && (
+        <AgentInstallSource entry={entry} busy={busy || saving} envReady={envReady} onPackage={onPackage} onRestore={onRestore} />
+      )}
       {err && <div className="error-message" role="alert">{err}</div>}
       <div className="agent-custom-actions">
         {savedMsg && <span className="agent-pill agent-pill--ok"><Check size={13} />{savedMsg}</span>}
@@ -359,6 +417,8 @@ export function AgentSettings({
   }, [store.agents, query, category]);
 
   const channelFor = (entry) => {
+    // A pinned local package reinstalls itself: never npm latest by accident.
+    if (agentInstallSource(entry.runtime).local) return "local-package";
     const chosen = selectedChannels[entry.spec.id] || entry.config?.preferred_channel;
     const channels = entry.spec.channels || [];
     if (chosen && channels.some((c) => c.id === chosen)) return chosen;
@@ -371,6 +431,34 @@ export function AgentSettings({
     setSubmitting(true);
     try {
       await store.install(entry.spec.id, channel);
+    } catch (e) {
+      setActionError(e.message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const installPackage = async (entry, file, onProgress) => {
+    setActionError("");
+    setSubmitting(true);
+    try {
+      await store.installPackage(entry.spec.id, file, { onProgress });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const restoreOfficial = async (entry) => {
+    const npm = (entry.spec.channels || []).find((ch) => ch.kind === "npm");
+    if (!npm || !await onConfirm({
+      title: `恢复 ${entry.spec.name} 官方源？`,
+      body: `将从 ${npm.label} 重新安装最新版，并移除钉住的本地包。`,
+      confirm: "恢复官方源",
+    })) return;
+    setActionError("");
+    setSubmitting(true);
+    try {
+      await store.install(entry.spec.id, npm.id, { restore: true });
     } catch (e) {
       setActionError(e.message);
     } finally {
@@ -600,6 +688,7 @@ export function AgentSettings({
           const openCfg = Boolean(expandedConfig[spec.id]);
           const channels = spec.channels || [];
           const isCustom = !spec.built_in;
+          const source = agentInstallSource(runtime);
           return (
             <article key={spec.id} className="agent-card">
               <div className="agent-card-top">
@@ -614,6 +703,7 @@ export function AgentSettings({
                       <span className="agent-pill">内置核心</span>
                     ) : null}
                     {isCustom && <span className="agent-pill">自定义</span>}
+                    {source.local && <span className="agent-pill" title={`sha256 ${source.sha}`}>{source.label}</span>}
                     {accounts?.total > 0 && (
                       <span className="agent-pill">
                         {accounts.ready}/{accounts.total} 账号就绪
@@ -658,7 +748,7 @@ export function AgentSettings({
                   <SlidersHorizontal size={14} />
                   {openCfg ? "收起终端设置" : "终端优化与启动设置"}
                 </button>
-                {spec.id !== "claude" && channels.length > 0 && channels[0].kind !== "existing" && (
+                {spec.id !== "claude" && channels.length > 0 && channels[0].kind !== "existing" && !source.local && (
                   <button
                     type="button"
                     disabled={!envReady || busy}
@@ -699,8 +789,11 @@ export function AgentSettings({
                 <AgentConfigEditor
                   entry={entry}
                   busy={busy}
+                  envReady={envReady}
                   onSave={saveConfig}
                   onDraftChange={markEditorDirty}
+                  onPackage={installPackage}
+                  onRestore={restoreOfficial}
                 />
               )}
             </article>
@@ -1006,6 +1099,7 @@ export function AgentSettings({
           const activeChannel = channelFor(entry);
           const isInstalled = spec.id === "claude" || Boolean(runtime?.installed);
           const isCustom = !spec.built_in;
+          const source = agentInstallSource(runtime);
           return (
             <article key={spec.id} className="agent-card">
               <div className="agent-card-top">
@@ -1015,6 +1109,7 @@ export function AgentSettings({
                     <strong>{spec.name}</strong>
                     {isInstalled && <span className="agent-pill agent-pill--ok">已安装</span>}
                     {isCustom && <span className="agent-pill">自定义</span>}
+                    {source.local && <span className="agent-pill" title={`sha256 ${source.sha}`}>{source.label}</span>}
                     {runtime?.version && <span className="agent-pill">v{runtime.version.replace(/^v/i, "")}</span>}
                   </div>
                   <p className="agent-card-desc">{spec.description}</p>
@@ -1027,7 +1122,7 @@ export function AgentSettings({
               </div>
 
               <div className="agent-card-actions">
-                {spec.id !== "claude" && channels.length > 1 && (
+                {spec.id !== "claude" && channels.length > 1 && !source.local && (
                   <div className="agent-channel-select">
                     <InlineSelect
                       aria-label={`${spec.name} 安装渠道`}
@@ -1055,7 +1150,14 @@ export function AgentSettings({
                     onClick={() => startInstall(entry)}
                   >
                     {isInstalled ? <RefreshCw size={14} /> : <Download size={14} />}
-                    {isInstalled ? "更新 / 重装" : "一键官方安装"}
+                    {source.local ? "重装本地包" : isInstalled ? "更新 / 重装" : "一键官方安装"}
+                  </button>
+                )}
+                {!isInstalled && source.local && !expandedConfig[spec.id] && (
+                  // A pin whose program is gone: the guest takes the pinned file or
+                  // 恢复官方源, nothing else (the open settings show it in 安装来源).
+                  <button type="button" disabled={!envReady || busy} onClick={() => restoreOfficial(entry)}>
+                    恢复官方源
                   </button>
                 )}
                 {isInstalled && spec.id !== "claude" && (
@@ -1089,7 +1191,8 @@ export function AgentSettings({
                 )}
               </div>
               {!isInstalled && expandedConfig[spec.id] && (
-                <AgentConfigEditor entry={entry} busy={busy} onSave={saveConfig} onDraftChange={markEditorDirty} />
+                <AgentConfigEditor entry={entry} busy={busy} envReady={envReady} onSave={saveConfig} onDraftChange={markEditorDirty}
+                  onPackage={installPackage} onRestore={restoreOfficial} />
               )}
             </article>
           );

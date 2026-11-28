@@ -715,9 +715,21 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 		agentSpecName = spec.ShortName
 		agentDomains = spec.Auth.OAuthDomains
 		login := input.Kind == "agent-login"
+		if login {
+			if err := s.agentLoginModeAllowed(spec, input.LoginMode); err != nil {
+				return nil, err
+			}
+		}
 		sel, _, selErr := s.selectAgentAccount(spec, input.AccountID, login, workspace)
 		if selErr != nil {
 			return nil, selErr
+		}
+		if login && input.LoginMode == "" && sel.LoginMode != "" {
+			// 重新登录 of an account a provider sign-in created starts that sign-in again.
+			if err := s.agentLoginModeAllowed(spec, sel.LoginMode); err != nil {
+				return nil, err
+			}
+			input.LoginMode = sel.LoginMode
 		}
 		if sel.ID != "" {
 			if existing, conflict := s.terminals.existingAgentLogin(spec.ID, sel.ID, login); existing != nil || conflict != nil {

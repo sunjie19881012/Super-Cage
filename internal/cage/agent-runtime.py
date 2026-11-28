@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 import errno
 import fcntl
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -40,7 +41,14 @@ import tarfile
 import tempfile
 import threading
 import time
+try:
+    import tomllib
+except ImportError:  # Python before 3.11; Super Cage's guests ship 3.13
+    tomllib = None
 import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
 from urllib.parse import urlparse
 import uuid
 
@@ -100,6 +108,16 @@ SHELL_SHIMS_MARKER_START = "# >>> super-cage-auto-shims >>>"
 SHELL_SHIMS_MARKER_END = "# <<< super-cage-auto-shims <<<"
 CACHE_DIR = HOME / ".cache/cage"
 PROBE_CACHE_FILE = CACHE_DIR / "agent-probe-cache.json"
+# npm pack files chosen in 安装来源: one per agent, pinned (pinned.json) until 恢复官方源.
+PACKAGES_ROOT = HOME / ".local/share/cage/agent-packages"
+PACKAGE_MAX_BYTES = 64 << 20
+# stage-package's exit for a file it refused (agent_manager.go
+# agentPackageRejectedExitCode): the workbench answers 400, not 502.
+PACKAGE_REJECTED_EXIT = 3
+PACKAGE_JSON_MAX_BYTES = 1 << 20
+PACKAGE_FILES_MAX = 20000
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+PROVIDER_PROBE_TIMEOUT = 6
 OPEN_BIN = "/usr/local/libexec/cage-cli/bin/cage-open" if sys.platform == "darwin" else "/usr/local/bin/cage-open"
 
 CLI_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
@@ -437,17 +455,19 @@ def ensure_codex_file_credentials_store(cfg_dir):
     except OSError:
         return
     lines = text.splitlines(keepends=True)
-    first_table_idx = None
-    for idx, line in enumerate(lines):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if stripped.startswith("["):
-            first_table_idx = idx
-            break
-        if re.match(r"^cli_auth_credentials_store\s*=", stripped):
+    before = None
+    if tomllib is not None:
+        try:
+            before = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            return  # a file the user broke is left as it is
+        if "cli_auth_credentials_store" in before:
             return
-    if first_table_idx is not None:
+    # the first real table: a [ line inside a multi-line value is none
+    first_table_idx = _toml_first_table(lines)
+    if any(re.match(r"^\s*cli_auth_credentials_store\s*=", line) for line in lines[:first_table_idx]):
+        return
+    if first_table_idx < len(lines):
         prefix = "".join(lines[:first_table_idx])
         suffix = "".join(lines[first_table_idx:])
         if prefix and not prefix.endswith("\n"):
@@ -458,6 +478,13 @@ def ensure_codex_file_credentials_store(cfg_dir):
         if body and not body.endswith("\n"):
             body += "\n"
         updated = body + setting_line
+    if before is not None:
+        try:
+            after = tomllib.loads(updated)
+        except tomllib.TOMLDecodeError:
+            return
+        if after.pop("cli_auth_credentials_store", None) != "file" or after != before:
+            return
     atomic_write_text(cfg_path, updated, mode=existing_mode or 0o600)
 
 
@@ -876,6 +903,26 @@ def inspect_oauth_files(spec, dirs, *, include_quota=True):
             }
         return {"logged_in": False}
 
+    if agent_id == "pi":
+        # pi's auth.json maps each provider id to its credential; only the ids
+        # and their sign-in leave the guest, never a token.
+        auth = read_json(cfg / "auth.json")
+        if isinstance(auth, dict):
+            signed = sorted(
+                k for k, v in auth.items()
+                if isinstance(k, str) and CLI_ID_RE.match(k) and isinstance(v, dict) and v.get("type") == "oauth"
+                and any(isinstance(v.get(f), str) and v[f].strip() for f in ("access", "refresh"))
+            )
+            if signed:
+                out = {"logged_in": True, "auth_mode": "oauth", "provider": ", ".join(signed[:4])}
+                for login in auth_spec.get("provider_logins") or []:
+                    if isinstance(login, dict) and login.get("id") in signed:
+                        out["provider_login"] = login["id"]
+                        if isinstance(login.get("plan"), str) and login["plan"].strip():
+                            out["plan"] = login["plan"].strip()[:64]
+                        break
+                return out
+
     # Generic fallback for amp, cline, cursor, vibe, kimi, droid, pi, custom agents.
     candidate_roots = _candidate_oauth_roots(spec, dirs)
     for rel in auth_spec.get("credential_files") or []:
@@ -920,16 +967,7 @@ def read_api_key_meta(base):
     cred = read_json(base / "credentials.json")
     if not isinstance(cred, dict) or not cred.get("api_key"):
         return None
-    return {
-        "logged_in": True,
-        "auth_mode": "api_key",
-        "provider": str(cred.get("provider") or ""),
-        "base_url": str(cred.get("base_url") or ""),
-        "model": str(cred.get("model") or ""),
-        "key_hint": str(cred.get("key_hint") or ""),
-        "key_fingerprint": str(cred.get("key_fingerprint") or ""),
-        "env_var": str(cred.get("env_var") or ""),
-    }
+    return _api_key_snapshot(cred)
 
 
 def snapshot_account(spec, account_id):
@@ -956,9 +994,14 @@ def probe_all(payload):
     def probe_one(spec):
         agent_id = spec.get("id", "")
         binary = find_binary(spec, path_str)
+        # A pin outlives its program (npm rm -g by hand): the page then
+        # offers what the guest takes, 恢复官方源 or the pinned file again.
+        pin = read_pin(agent_id)
+        pinned = {"pinned_sha256": pin["sha256"], "pinned_version": str(pin.get("version") or "")[:64]} if pin else {}
         if not binary:
-            return agent_id, {"installed": False, "binary_path": "", "version": "", "default_logged_in": False}, False
+            return agent_id, {"installed": False, "binary_path": "", "version": "", "default_logged_in": False, **pinned}, False
         version, updated = read_cli_version(binary, spec.get("version_args"), path_str, cache, cache_lock=cache_lock)
+        logins, probed = probe_provider_logins(spec, binary, path_str, cache, cache_lock)
         default_logged = False
         if spec.get("isolation", {}).get("mode") != "claude_native":
             try:
@@ -966,12 +1009,16 @@ def probe_all(payload):
                 default_logged = bool(snap.get("logged_in"))
             except Exception:
                 default_logged = False
-        return agent_id, {
+        state = {
             "installed": True,
             "binary_path": binary,
             "version": version,
             "default_logged_in": default_logged,
-        }, updated
+        }
+        if logins:
+            state["logins"] = logins
+        state.update(pinned)
+        return agent_id, state, updated or probed
 
     agents = {}
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -1060,10 +1107,314 @@ def install_codex_npm(npm, env):
                 raise
 
 
+# ---------------------------------------------------------------------------
+# Local npm pack files (安装来源 → 本地包). The host streams the file over the
+# control channel into stage-package; install verifies it again, installs it
+# with npm (dependencies from the registry) and pins it. Every Cage install
+# path (the window, cage agent upgrade, cage-agent upgrade in the guest) reads
+# the pin here, so none of them quietly goes back to npm latest.
+# ---------------------------------------------------------------------------
+
+def _package_dir(agent_id):
+    if not CLI_ID_RE.match(agent_id or ""):
+        raise ValueError("invalid agent_id")
+    return PACKAGES_ROOT / agent_id
+
+
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _sha256_or_empty(path):
+    try:
+        return _file_sha256(path)
+    except OSError:
+        return ""
+
+
+def _package_entry(manifest, binary):
+    """The file npm links as the CLI: package.json bin, a path or a map of names."""
+    bins = manifest.get("bin")
+    rel = bins if isinstance(bins, str) else bins.get(binary) if isinstance(bins, dict) else ""
+    rel = rel.strip() if isinstance(rel, str) else ""
+    while rel.startswith("./"):
+        rel = rel[2:]
+    if not rel or len(rel) > 256 or rel.startswith("/") or "\\" in rel or ".." in Path(rel).parts:
+        return ""
+    return rel
+
+
+def read_package_file(path, package, binary):
+    """Name, version, CLI entry and file digests of an npm pack file, read without unpacking it.
+
+    files maps each regular file under package/ except package.json to its
+    sha256: a build of the same version (pi's gray builds share even the CLI
+    entry with the registry's) differs from the registry's in some file."""
+    files = {}
+    try:
+        with tarfile.open(path, "r:gz") as archive:
+            info = archive.getmember("package/package.json")
+            if not info.isfile() or info.size > PACKAGE_JSON_MAX_BYTES:
+                raise ValueError
+            manifest = json.loads(archive.extractfile(info).read().decode("utf-8"))
+            if not isinstance(manifest, dict):
+                raise ValueError
+            for member in archive:
+                rel = member.name[len("package/"):] if member.name.startswith("package/") else ""
+                if not member.isfile() or not rel or rel == "package.json" or rel.startswith("/") or ".." in Path(rel).parts:
+                    continue
+                if len(files) >= PACKAGE_FILES_MAX:
+                    raise ValueError
+                digest = hashlib.sha256()
+                stream = archive.extractfile(member)
+                for chunk in iter(lambda: stream.read(1 << 20), b""):
+                    digest.update(chunk)
+                files[rel] = digest.hexdigest()
+    except (OSError, KeyError, ValueError, EOFError, tarfile.TarError, UnicodeDecodeError):
+        raise ValueError("所选文件不是 npm pack 生成的安装包（.tgz 中没有 package/package.json）") from None
+    name, version = manifest.get("name"), manifest.get("version")
+    if name != package:
+        raise ValueError(f"安装包是 {str(name)[:80]}，不是 {package}")
+    if not isinstance(version, str) or not VERSION_RE.fullmatch(version.strip()) or len(version) > 64:
+        raise ValueError("安装包的 package.json 没有有效的版本号")
+    rel = _package_entry(manifest, binary)
+    if not rel or rel not in files:
+        raise ValueError(f"安装包里没有 {binary} 的入口文件")
+    content = hashlib.sha256(json.dumps(sorted(files.items())).encode()).hexdigest()
+    return {"name": name, "version": version.strip(), "entry": rel, "files": files, "content_sha256": content}
+
+
+def _installed_matches(package, files):
+    """Whether the global npm install of package holds every file of a pack file unchanged."""
+    root = HOME / ".local/lib/node_modules" / package
+    return bool(files) and all(_sha256_or_empty(root / rel) == sha for rel, sha in files.items())
+
+
+def stage_package(agent_id, package, binary, source):
+    """Receive one npm pack file on stdin into the agent's private folder, named by its sha256."""
+    if not NPM_PKG_RE.match(package or "") or not binary or "/" in binary or len(binary) > 64:
+        raise ValueError("invalid package")
+    folder = _package_dir(agent_id)
+    os.umask(0o077)
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    digest = hashlib.sha256()
+    size = 0
+    fd, tmp = tempfile.mkstemp(prefix=".incoming-", suffix=".tgz", dir=folder)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            for chunk in iter(lambda: source.read(1 << 20), b""):
+                size += len(chunk)
+                if size > PACKAGE_MAX_BYTES:
+                    raise ValueError("安装包不能超过 64 MB")
+                digest.update(chunk)
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+        if size == 0:
+            raise ValueError("安装包是空文件")
+        info = read_package_file(tmp, package, binary)
+        sha = digest.hexdigest()
+        os.replace(tmp, folder / f"{sha}.tgz")
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    # At most the pinned file and this one stay.
+    pin = read_pin(agent_id) or {}
+    for old in _package_files(folder):
+        if old.name not in (f"{sha}.tgz", f"{pin.get('sha256', '')}.tgz"):
+            old.unlink(missing_ok=True)
+    return {"sha256": sha, "size": size, "name": info["name"], "version": info["version"]}
+
+
+def read_pin(agent_id):
+    try:
+        pin = read_json(_package_dir(agent_id) / "pinned.json")
+    except ValueError:
+        return None
+    if isinstance(pin, dict) and SHA256_RE.match(str(pin.get("sha256", ""))):
+        return pin
+    return None
+
+
+def _package_files(folder):
+    """The pack files kept in an agent's folder, each named <sha256>.tgz; a
+    file still coming in (.incoming-*.tgz, stage_package) is none of them."""
+    if not folder.is_dir():
+        return []
+    return [p for p in folder.glob("*.tgz") if SHA256_RE.match(p.name[: -len(".tgz")])]
+
+
+def clear_pin(agent_id):
+    folder = _package_dir(agent_id)
+    (folder / "pinned.json").unlink(missing_ok=True)
+    for old in _package_files(folder):
+        old.unlink(missing_ok=True)
+
+
+def local_channel(spec, pin):
+    """The reinstall channel of a pinned agent: the pinned file, with the npm channel's package name."""
+    npm = next((c for c in spec.get("channels") or [] if c.get("kind") == "npm"), None)
+    if not npm:
+        raise ValueError(f"{spec.get('name', '')} 没有 npm 渠道，不能从本地包安装")
+    return {"id": "local-package", "kind": "npm-local", "label": f"本地包 · {pin['sha256'][:8]}", "package": npm.get("package", "")}
+
+
+@contextmanager
+def _replacing_install(spec, package):
+    """Let npm install package afresh with the program in place kept aside:
+    npm keeps an installed copy of an equal version, so a swap between a
+    pack file and the registry needs a clean slate. The package folder is
+    moved, not removed; if the body fails (npm, or the program not found
+    after it), the folder and its bin links go back as they were, so a
+    failed reinstall never leaves the CLI gone. Checked against npm 11:
+    with the folder moved away it installs anew, and a failed install
+    leaves the bin link in place."""
+    lib = HOME / ".local/lib"
+    root = lib / "node_modules" / package
+    keep = lib / (".cage-keep-" + hashlib.sha256(package.encode("utf-8")).hexdigest()[:16])
+    bin_dir = HOME / ".local/bin"
+    shutil.rmtree(keep, ignore_errors=True)
+    links = {}
+    moved = root.is_dir()
+    if moved:
+        inside = os.path.realpath(root) + os.sep
+        for link in bin_dir.iterdir() if bin_dir.is_dir() else ():
+            if link.is_symlink() and os.path.realpath(link).startswith(inside):
+                links[link] = os.readlink(link)
+        os.rename(root, keep)
+    try:
+        yield
+    except BaseException:
+        if moved:
+            shutil.rmtree(root, ignore_errors=True)
+            os.rename(keep, root)
+            for link, target in links.items():
+                if not (link.is_symlink() and os.readlink(link) == target):
+                    link.unlink(missing_ok=True)
+                    link.symlink_to(target)
+            print(f"Put the previous {package} back in place.", flush=True)
+        raise
+    if moved:
+        shutil.rmtree(keep, ignore_errors=True)
+
+
+def _npm_bin_present(spec):
+    """Whether npm linked the CLI into ~/.local/bin, where a global install
+    under that prefix puts it (another copy elsewhere on PATH is not it)."""
+    names = [spec.get("binary", ""), *(spec.get("fallback_binaries") or [])]
+    return any(name and "/" not in name and (HOME / ".local/bin" / name).exists() for name in names)
+
+
+def _npm_global_install(npm, spec_arg, env, prefer_offline=False):
+    """npm install --global of one spec into ~/.local; prefer_offline for a
+    second run right after a first one fetched everything it needs."""
+    command = [npm, "install", "--include=optional", "--registry=https://registry.npmjs.org"]
+    if prefer_offline:
+        command.append("--prefer-offline")
+    command += ["--prefix", str(HOME / ".local"), "--global", spec_arg]
+    return subprocess.run(command, env=env, stdin=subprocess.DEVNULL).returncode
+
+
+def install_pinned_package(spec, package, sha, npm, env):
+    folder = _package_dir(spec["id"])
+    path = folder / f"{sha}.tgz"
+    if not SHA256_RE.match(sha or "") or not path.is_file():
+        raise ValueError("本地安装包已不在环境中，请重新选择安装包或恢复官方源")
+    if _file_sha256(path) != sha:
+        raise ValueError("本地安装包校验失败（sha256 不符），请重新选择安装包")
+    info = read_package_file(path, package, spec["binary"])
+    print(f"Installing {package}@{info['version']} from local package {sha[:8]} (dependencies from the npm registry)...", flush=True)
+    code = _npm_global_install(npm, str(path), env)
+    if code != 0:
+        raise ValueError(f"npm 安装本地包失败（退出码 {code}）")
+    if not _installed_matches(package, info["files"]):
+        # A copy of the same version can stay in place: install once more on
+        # a clean slate, the program in place kept until that has worked.
+        print("The installed files differ from the package; reinstalling...", flush=True)
+        with _replacing_install(spec, package):
+            code = _npm_global_install(npm, str(path), env, prefer_offline=True)
+            if code != 0:
+                raise ValueError(f"npm 安装本地包失败（退出码 {code}），已恢复原来的程序")
+            if not _installed_matches(package, info["files"]):
+                raise ValueError("安装后的程序与本地包内容不符，已停止并恢复原来的程序")
+            if not _npm_bin_present(spec):
+                raise ValueError(f"安装后未找到 {spec['binary']}，已恢复原来的程序")
+    pin = {"sha256": sha, "name": package, "version": info["version"], "entry": info["entry"],
+           "files": len(info["files"]), "content_sha256": info["content_sha256"], "installed_at": int(time.time())}
+    atomic_write_json(folder / "pinned.json", pin, mode=0o600)
+    for old in _package_files(folder):
+        if old.name != path.name:
+            old.unlink(missing_ok=True)
+    return pin
+
+
+def probe_provider_logins(spec, binary, path_str, cache, cache_lock=None):
+    """Provider sign-ins the installed CLI reports, once per binary (fingerprint-keyed cache).
+
+    Each probe runs in an empty scratch directory given through the agent's own
+    isolation variable, so no account is read and nothing is written."""
+    logins = [entry for entry in ((spec.get("auth") or {}).get("provider_logins") or [])
+              if isinstance(entry, dict) and CLI_ID_RE.match(str(entry.get("id", "")))
+              and isinstance(entry.get("probe"), list) and entry["probe"]
+              and all(isinstance(arg, str) and arg and "\x00" not in arg and "\n" not in arg for arg in entry["probe"])]
+    iso = spec.get("isolation") or {}
+    env_var = iso.get("env_var", "") if iso.get("mode") in ("env_dir", "env_home") else ""
+    if not logins or not is_safe_env_name(env_var):
+        return "", False
+    fp = binary_fingerprint(binary)
+    key = "logins|" + fp if fp else ""
+    if key:
+        cached = _cache_get(cache, key, cache_lock)
+        if isinstance(cached, str):
+            return cached, False
+    found = []
+    with tempfile.TemporaryDirectory(prefix="cage-login-probe-") as scratch:
+        env = dict(os.environ, PATH=path_str, NO_COLOR="1")
+        env[env_var] = scratch
+        for entry in logins:
+            try:
+                res = subprocess.run([binary, *entry["probe"]], env=env, cwd=scratch, stdin=subprocess.DEVNULL,
+                                     capture_output=True, text=True, errors="replace", timeout=PROVIDER_PROBE_TIMEOUT)
+            except (OSError, subprocess.SubprocessError):
+                return "", False
+            reply = None
+            for line in (res.stdout or "").splitlines()[:20]:
+                line = line.strip()
+                if line.startswith("{"):
+                    try:
+                        reply = json.loads(line)
+                    except ValueError:
+                        reply = None
+                    if isinstance(reply, dict):
+                        break
+            if isinstance(reply, dict) and (reply.get("reason") == "credentials_not_configured" or reply.get("status") == "ready"):
+                found.append(entry["id"])
+    value = ",".join(found)
+    if key:
+        _cache_set(cache, key, value, cache_lock)
+        return value, True
+    return value, False
+
+
 def install_agent(payload):
     spec = payload["spec"]
     channel = payload["channel"]
     kind = channel.get("kind")
+    restore = bool(payload.get("restore"))
+    pin = read_pin(spec.get("id", "")) if CLI_ID_RE.match(spec.get("id", "")) else None
+    if restore and kind != "npm":
+        # The pin is an npm install: only the npm channel replaces it.
+        raise ValueError("恢复官方源只能从 npm 官方源安装")
+    if pin and kind not in ("npm-local", "existing") and not restore:
+        raise ValueError(f"{spec.get('name', '')} 已钉住本地安装包 {pin['sha256'][:8]}，不会自动换回官方源。"
+                         "要换回，请点「恢复官方源」。")
     path_str = enriched_path()
     env = os.environ.copy()
     env["PATH"] = path_str
@@ -1079,6 +1430,16 @@ def install_agent(payload):
         binary = find_binary(spec, path_str)
         if not binary:
             raise ValueError(f"未在环境 PATH 中找到 {spec['binary']}，请先确认已安装")
+    elif kind == "npm-local":
+        pkg = channel.get("package", "")
+        if not NPM_PKG_RE.match(pkg):
+            raise ValueError("invalid npm package")
+        npm = shutil.which("npm", path=path_str)
+        if not npm:
+            raise ValueError("环境中未找到 npm，请先安装 Node.js 或同步环境工具")
+        ensure_npm_user_prefix(env)
+        sha = str((payload.get("local") or {}).get("sha256") or (pin or {}).get("sha256") or "")
+        install_pinned_package(spec, pkg, sha, npm, env)
     elif kind == "npm":
         pkg = channel.get("package", "")
         if not NPM_PKG_RE.match(pkg):
@@ -1091,12 +1452,27 @@ def install_agent(payload):
         if pkg == "@openai/codex" and spec["id"] == "codex":
             install_codex_npm(npm, env)
         else:
-            res = subprocess.run(
-                [npm, "install", "--include=optional", "--registry=https://registry.npmjs.org", "--prefix", str(HOME / ".local"), "--global", f"{pkg}@latest"],
-                env=env, stdin=subprocess.DEVNULL,
-            )
-            if res.returncode != 0:
-                raise ValueError(f"npm 安装 {pkg} 失败（退出码 {res.returncode}）")
+            local_files = {}
+            if restore and pin and pin.get("name") == pkg:
+                try:
+                    local_files = read_package_file(_package_dir(spec["id"]) / f"{pin['sha256']}.tgz", pkg, spec["binary"])["files"]
+                except ValueError:
+                    local_files = {}
+            code = _npm_global_install(npm, f"{pkg}@latest", env)
+            if code != 0:
+                raise ValueError(f"npm 安装 {pkg} 失败（退出码 {code}）")
+            if _installed_matches(pkg, local_files):
+                # The pinned file and the registry can carry the same version
+                # number, and npm then keeps what is installed: install the
+                # registry's copy on a clean slate, the pinned program kept
+                # (and the pin with it) until that has worked.
+                print("The local package is still in place; reinstalling from the registry...", flush=True)
+                with _replacing_install(spec, pkg):
+                    code = _npm_global_install(npm, f"{pkg}@latest", env, prefer_offline=True)
+                    if code != 0:
+                        raise ValueError(f"npm 安装 {pkg} 失败（退出码 {code}），本地包已放回原处，仍保持钉住")
+                    if not _npm_bin_present(spec):
+                        raise ValueError(f"安装后未找到 {spec['binary']}，本地包已放回原处，仍保持钉住")
     elif kind == "uv":
         pkg = channel.get("package", "")
         if not PY_PKG_RE.match(pkg):
@@ -1155,6 +1531,10 @@ def install_agent(payload):
     else:
         raise ValueError(f"unsupported install channel kind: {kind}")
 
+    if pin and restore and kind != "npm-local":
+        clear_pin(spec["id"])
+        print(f"Unpinned the local package {pin['sha256'][:8]}; {spec.get('name', '')} follows {channel.get('label') or kind} again.", flush=True)
+
     # Invalidate probe cache and verify installation immediately.
     try:
         PROBE_CACHE_FILE.unlink(missing_ok=True)
@@ -1183,7 +1563,9 @@ def upgrade_agent(argv, catalog):
     for spec in catalog:
         channels = [c for c in spec["channels"] if c["kind"] != "existing"]
         if channels and find_binary(spec, path_str):
-            channel = next((c for c in channels if c.get("recommended")), channels[0])
+            pin = read_pin(spec["id"]) if CLI_ID_RE.match(spec.get("id", "")) else None
+            # A pinned agent reinstalls its local package: never npm latest.
+            channel = local_channel(spec, pin) if pin else next((c for c in channels if c.get("recommended")), channels[0])
             installed[spec["id"]] = (spec, channel)
     if not installed:
         raise ValueError("没有检测到可升级的 Agent CLI")
@@ -1204,7 +1586,8 @@ def upgrade_agent(argv, catalog):
     if choice not in installed:
         raise ValueError("选择的 Agent 未安装或没有可用的升级渠道")
     spec, channel = installed[choice]
-    install_agent({"spec": spec, "channel": channel})
+    local = {"sha256": read_pin(spec["id"])["sha256"]} if channel["kind"] == "npm-local" else None
+    install_agent({"spec": spec, "channel": channel, **({"local": local} if local else {})})
     return 0
 
 
@@ -1237,7 +1620,7 @@ def uninstall_agent(payload):
     env = os.environ.copy()
     env["PATH"] = path_str
 
-    if kind == "npm":
+    if kind in ("npm", "npm-local"):
         pkg = channel.get("package", "")
         if not NPM_PKG_RE.match(pkg):
             raise ValueError("invalid npm package")
@@ -1310,6 +1693,9 @@ def uninstall_agent(payload):
     elif kind not in ("", "existing"):
         raise ValueError(f"unsupported uninstall channel kind: {kind}")
 
+    pin = read_pin(spec["id"]) if kind in ("npm", "npm-local") and CLI_ID_RE.match(spec.get("id", "")) else None
+    if pin and pin.get("name") == channel.get("package"):
+        clear_pin(spec["id"])
     # Remove only the Cage-managed PATH shim; never delete user accounts or credentials.
     shim_dir = SHIMS_ROOT / spec["id"]
     if shim_dir.exists():
@@ -1321,21 +1707,43 @@ def uninstall_agent(payload):
     return {"ok": True}
 
 
+# The hosts a gateway may be reached at over plain HTTP: this guest itself.
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
 def _validate_base_url(base_url):
     base_url = (base_url or "").strip()
     if base_url:
         parsed = urlparse(base_url)
         if parsed.scheme not in ("https", "http") or not parsed.hostname or parsed.username or parsed.password:
             raise ValueError("自定义网关地址无效")
-        if parsed.scheme == "http" and parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+        if parsed.scheme == "http" and parsed.hostname not in LOOPBACK_HOSTS:
             raise ValueError("非本机网关必须使用 HTTPS 地址")
     return base_url
 
 
+def _model_text_ok(text):
+    """A model id or name as the workbench, this runtime and the page all
+    take it (agent_models.go validAgentModelText): at most 128 bytes of
+    UTF-8 and no control character, C0, DEL and C1 alike."""
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        return False
+    return size <= 128 and not any(unicodedata.category(ch) == "Cc" for ch in text)
+
+
+def _model_label(model_id):
+    """A model id for an error line: quoted, controls escaped, clipped."""
+    shown = "".join(f"\\x{ord(ch):02x}" if unicodedata.category(ch) == "Cc"
+                    else f"\\u{ord(ch):04x}" if unicodedata.category(ch) == "Cs" else ch for ch in str(model_id))
+    return '"' + _clip_bytes(shown, 60) + '"'
+
+
 def _validate_model(model):
     model = (model or "").strip()
-    if len(model) > 128 or any(ch in model for ch in ("\x00", "\r", "\n")):
-        raise ValueError("模型名称无效")
+    if not _model_text_ok(model):
+        raise ValueError(f"模型 {_model_label(model)} 无效：最多 128 字节，不能含控制字符")
     return model
 
 
@@ -1400,7 +1808,12 @@ def set_api_key(payload):
     hint = f"{prefix}...{suffix}" if prefix else f"***{suffix}"
     fingerprint = hashlib.sha256(f"{spec['id']}\n{env_var}\n{base_url}\n{api_key}".encode("utf-8")).hexdigest()[:24]
 
+    picks = _model_picks(payload["models"]) if payload.get("models") is not None else None
+    requested = str(payload.get("protocol") or "")
+
     with _profile_lock(base):
+        previous = read_json(base / "credentials.json")
+        previous = previous if isinstance(previous, dict) else {}
         record = {
             "api_key": api_key,
             "env_var": env_var,
@@ -1411,18 +1824,25 @@ def set_api_key(payload):
             "key_fingerprint": fingerprint,
             "updated_at": int(time.time()),
         }
+        # a new key keeps the models picked for the old one
+        record["models"] = picks if picks is not None else (previous.get("models") or [])
+        ids = [m["id"] for m in record["models"] if isinstance(m, dict)]
+        if ids and record["model"] not in ids:
+            kept = str(previous.get("model") or "")
+            record["model"] = kept if kept in ids else ids[0]
+        protocol = requested if requested in MODEL_PROTOCOLS else str(previous.get("protocol") or "")
+        if protocol:
+            record["protocol"] = protocol
+        record["native_default"] = str(previous.get("native_default") or "")
+        # an account with no models picked, now or before, leaves the CLI's
+        # own config files alone: not read, not rewritten
+        had_picks = any(isinstance(m, dict) for m in previous.get("models") or [])
+        files = native_model_files(spec, account_id, record) if ids or had_picks else []
+        record["native_default"] = record["model"] if ids else ""
         atomic_write_json(base / "credentials.json", record, mode=0o600)
+        _commit_model_files(files)
         write_profile_env(spec, account_id)
-    return {
-        "logged_in": True,
-        "auth_mode": "api_key",
-        "provider": provider,
-        "base_url": base_url,
-        "model": model,
-        "key_hint": hint,
-        "key_fingerprint": fingerprint,
-        "env_var": env_var,
-    }
+    return _api_key_snapshot(record)
 
 
 def update_api_key_meta(payload):
@@ -1454,6 +1874,13 @@ def update_api_key_meta(payload):
         api_key = str(cred["api_key"])
         fingerprint = hashlib.sha256(f"{spec['id']}\n{env_var}\n{base_url}\n{api_key}".encode("utf-8")).hexdigest()[:24]
 
+        picked = [m["id"] for m in cred.get("models") or [] if isinstance(m, dict)]
+        if picked and model and model not in picked:
+            raise ValueError("默认模型必须是已选的模型之一")
+        if picked and not model:
+            # the default is the picker's: a form that leaves it out keeps it
+            kept = str(cred.get("model") or "")
+            model = kept if kept in picked else picked[0]
         cred.update({
             "env_var": env_var,
             "base_url": base_url,
@@ -1462,18 +1889,14 @@ def update_api_key_meta(payload):
             "key_fingerprint": fingerprint,
             "updated_at": int(time.time()),
         })
+        # a new gateway or variable is written into the CLI's config too;
+        # with no models picked there is nothing of Super Cage's in it
+        files = native_model_files(spec, account_id, cred) if picked else []
+        cred["native_default"] = cred["model"] if picked else ""
         atomic_write_json(cred_path, cred, mode=0o600)
+        _commit_model_files(files)
         write_profile_env(spec, account_id)
-    return {
-        "logged_in": True,
-        "auth_mode": "api_key",
-        "provider": provider,
-        "base_url": base_url,
-        "model": model,
-        "key_hint": str(cred.get("key_hint") or ""),
-        "key_fingerprint": fingerprint,
-        "env_var": env_var,
-    }
+    return _api_key_snapshot(cred, fingerprint)
 
 
 def clear_credentials(payload):
@@ -1484,9 +1907,1015 @@ def clear_credentials(payload):
     base = profile_root(spec["id"], account_id)
     with _profile_lock(base):
         cred = base / "credentials.json"
+        saved = read_json(cred)
+        if isinstance(saved, dict) and saved.get("models"):
+            # take the account's models out of its CLI's config; a config the
+            # user broke by hand is left as it is
+            try:
+                _commit_model_files(native_model_files(spec, account_id, {**saved, "models": []}))
+            except (ValueError, OSError):
+                pass
         cred.unlink(missing_ok=True)
+        (base / MODELS_CACHE_NAME).unlink(missing_ok=True)
         write_profile_env(spec, account_id)
     return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# API key model lists and the models an account offers its CLI
+#
+# A list is fetched only when the user asks (the accounts page), the way
+# magpie 0.1.4823 fetches a provider's (internal/catalog/live.go,
+# gemini_list.go): the same URLs in the same order, the same headers, pages
+# followed to the end. The key never leaves this guest: a saved account's is
+# read from its 0600 credentials.json, a draft's is used in memory only. The
+# rows carry what the vendor said and nothing else; the host fills the rest
+# in. The models the user picks are kept in credentials.json and written into
+# the CLI's own config in the account's isolated directory.
+# ---------------------------------------------------------------------------
+
+MODEL_LIST_TIMEOUT = 8.0
+# Every URL tried, name lookups included, within this; the workbench gives
+# the whole call 25 s (agent_models.go agentModelsTimeout).
+MODEL_LIST_DEADLINE = 18.0
+MODEL_LIST_MAX_BYTES = 8 << 20
+MODEL_LIST_PAGES = 20
+MODEL_LIST_PAGE_LIMIT = 1000
+MODEL_LIST_MAX_ROWS = 4000
+MODEL_PICKS_MAX = 256
+MODEL_FACT_MAX = 10_000_000
+MODELS_CACHE_NAME = "models-cache.json"
+NATIVE_PROVIDER_ID = "cage"
+NATIVE_PROVIDER_NAME = "Super Cage"
+MODEL_PROTOCOLS = ("openai", "anthropic", "gemini")
+MODEL_PROTOCOL_BY_ENV = {
+    "ANTHROPIC_API_KEY": "anthropic",
+    "ANTHROPIC_AUTH_TOKEN": "anthropic",
+    "GEMINI_API_KEY": "gemini",
+    "GOOGLE_API_KEY": "gemini",
+}
+MODEL_BASE_BY_ENV = {
+    "OPENAI_API_KEY": "https://api.openai.com/v1",
+    "OPENROUTER_API_KEY": "https://openrouter.ai/api/v1",
+    "ANTHROPIC_API_KEY": "https://api.anthropic.com",
+    "ANTHROPIC_AUTH_TOKEN": "https://api.anthropic.com",
+    "GEMINI_API_KEY": "https://generativelanguage.googleapis.com/v1beta",
+    "GOOGLE_API_KEY": "https://generativelanguage.googleapis.com/v1beta",
+    "DEEPSEEK_API_KEY": "https://api.deepseek.com",
+    "MISTRAL_API_KEY": "https://api.mistral.ai/v1",
+    "MOONSHOT_API_KEY": "https://api.moonshot.ai/v1",
+    "DASHSCOPE_API_KEY": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+}
+# What magpie strips off a base to find the root it also asks (listURLs).
+MODEL_ROOT_SUFFIXES = ("/anthropic", "/apps/anthropic", "/api/anthropic", "/v1", "/api", "/api/v1")
+# Not chat models: magpie's ServesOf, DrawsID, FilmsID and textModel words.
+MODEL_NOT_CHAT_WORDS = ("embed", "-tts", "image", "audio", "-live", "robotics", "computer-use", "deep-research",
+                        "transcribe", "realtime", "moderation", "whisper", "dall-e", "sora", "rerank", "imagen",
+                        "imagine", "flux", "seedream", "cogview", "stable-diffusion", "sdxl", "wanx", "kolors", "hidream")
+MODEL_NOT_CHAT_TYPES = ("embedding", "embeddings", "rerank", "reranking", "image", "video", "speech", "audio",
+                        "transcription", "transcribe", "moderation", "realtime", "evaluation")
+
+
+def _clip_bytes(text, limit):
+    data = str(text).encode("utf-8")
+    if len(data) <= limit:
+        return str(text)
+    return data[: limit - 3].decode("utf-8", "ignore") + "..."
+
+
+class _ModelListError(ValueError):
+    """Why a list wasn't had, short enough for the host's one error line
+    (it shows at most 240 bytes of a helper's stderr)."""
+
+    def __init__(self, reason, url=""):
+        self.reason, self.url = reason, url
+        super().__init__(_clip_bytes(reason, 110) + (f"（{_clip_bytes(url, 80)}）" if url else ""))
+
+
+def _url_origin(url):
+    """(scheme, host, port) of a URL, the host lowercased and the port the
+    scheme's default when none is written; None for a port that isn't one."""
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    return scheme, (parsed.hostname or "").lower(), port or {"https": 443, "http": 80}.get(scheme)
+
+
+class _SameHostRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow a list's redirect on its own host and port only, and to plain
+    HTTP only on this guest (as _validate_base_url): the key goes in headers,
+    and a redirect elsewhere or to HTTP would carry it there."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = _url_origin(req.full_url), _url_origin(newurl)
+        if old is None or new is None or new[1:] != old[1:]:
+            raise _ModelListError("重定向到其他主机，已停止", req.full_url)
+        if new[0] != "https" and not (new[0] == "http" and new[1] in LOOPBACK_HOSTS):
+            raise _ModelListError("重定向到非 HTTPS 地址，已停止", req.full_url)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _model_protocol(env_var, base_url, requested=""):
+    """The list format: as the user chose; else what the gateway's address
+    says (Anthropic-compatible gateways serve under .../anthropic, the paths
+    magpie strips; Gemini's under /v1beta), a gateway being OpenAI-compatible
+    otherwise; with no gateway, the vendor the key's variable names."""
+    if requested in MODEL_PROTOCOLS:
+        return requested
+    if base_url:
+        parsed = urlparse(base_url)
+        host, path = (parsed.hostname or "").lower(), parsed.path.rstrip("/").lower()
+        if path.endswith("/openai"):
+            # an OpenAI-compatible endpoint, Google's .../v1beta/openai included
+            return "openai"
+        if host == "api.anthropic.com" or host.endswith(".anthropic.com") or path.endswith("/anthropic") or "/anthropic/" in path + "/":
+            return "anthropic"
+        if host == "generativelanguage.googleapis.com" or path.endswith("/v1beta"):
+            return "gemini"
+        return "openai"
+    return MODEL_PROTOCOL_BY_ENV.get(env_var, "openai")
+
+
+def _model_base(protocol, env_var, base_url):
+    base = (base_url or "").strip().rstrip("/")
+    if base:
+        return base
+    base = MODEL_BASE_BY_ENV.get(env_var, "")
+    if not base:
+        raise _ModelListError("这个密钥没有默认的模型列表地址，请先填写 Base URL")
+    if protocol != _model_protocol(env_var, base):
+        return {"anthropic": "https://api.anthropic.com",
+                "gemini": "https://generativelanguage.googleapis.com/v1beta"}.get(protocol, base)
+    return base
+
+
+def _base_versioned(base):
+    rest = base.split("://", 1)[-1]
+    path = rest.split("/", 1)[1] if "/" in rest else ""
+    path = re.split(r"[?#]", path, maxsplit=1)[0]
+    return any(len(seg) >= 2 and seg[0] in "vV" and seg[1].isdigit() for seg in path.split("/"))
+
+
+def _model_list_urls(base, anthropic):
+    """magpie's listURLs: base/models, and around a base with no version in
+    its path (or any Anthropic base) the /v1 that may have been left out.
+    The suffixes come off the path only, and every URL is on the base's own
+    scheme, host and port: the key goes to no other."""
+    parsed = urlparse(base)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    path = base[len(origin):] if base.startswith(origin) else ""
+    urls = []
+
+    def add(url):
+        if url not in urls and _url_origin(url) == _url_origin(base):
+            urls.append(url)
+
+    add(base + "/models")
+    if anthropic or not _base_versioned(base):
+        add(base + "/v1/models")
+        root = path
+        for suffix in MODEL_ROOT_SUFFIXES:
+            if root.endswith(suffix):
+                root = root[: -len(suffix)]
+        add(origin + root + "/v1/models")
+        add(origin + root + "/models")
+        if path.endswith("/openai") and not _base_versioned(base):
+            add(origin + path[: -len("/openai")] + "/api/v1/models")
+    return urls
+
+
+def _model_list_reason(error):
+    """Why a request got no answer, worded for the accounts page. The guest
+    cannot tell a closed egress gate from a dead address: both fail fast
+    (the gate answers name lookups with SERVFAIL and connections with a
+    reset), so the words say either."""
+    reason = getattr(error, "reason", None) or error
+    if isinstance(reason, socket.gaierror):
+        return "无法解析主机名：外网可能未放行，或地址有误"
+    if isinstance(reason, (ConnectionRefusedError, ConnectionResetError)):
+        return "连接被拒绝：外网可能未放行，或服务未在该端口监听"
+    if isinstance(reason, TimeoutError):
+        return "连接超时"
+    return str(reason)
+
+
+def _model_list_get(url, headers, deadline, counter):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise _ModelListError("获取模型列表超时", url)
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    opener = urllib.request.build_opener(_SameHostRedirects)
+    counter["url"] = url
+    status = 0
+    try:
+        with opener.open(request, timeout=min(MODEL_LIST_TIMEOUT, left)) as response:
+            status = response.status
+            body = response.read(MODEL_LIST_MAX_BYTES + 1)
+    except urllib.error.HTTPError as error:
+        status = error.code
+        try:
+            body = error.read(65536)
+        except (OSError, http.client.HTTPException):
+            body = b""
+    except _ModelListError:
+        raise
+    except http.client.HTTPException:
+        # something that isn't HTTP on that port, or an answer cut short
+        raise _ModelListError("返回的不是有效的 HTTP 响应", url) from None
+    except (urllib.error.URLError, OSError, ValueError) as error:
+        raise _ModelListError(_model_list_reason(error), url) from None
+    counter["bytes"] += len(body)
+    if len(body) > MODEL_LIST_MAX_BYTES:
+        raise _ModelListError("模型列表超过 8 MiB", url)
+    if status != 200:
+        message = ""
+        try:
+            data = json.loads(body.decode("utf-8", "replace"))
+            error = data.get("error") if isinstance(data, dict) else None
+            if isinstance(error, dict):
+                message = str(error.get("message") or "")
+            elif isinstance(error, str):
+                message = error
+            elif isinstance(data, dict):
+                message = str(data.get("message") or "")
+        except (ValueError, AttributeError):
+            pass
+        message = " ".join(message.split())
+        raise _ModelListError(f"HTTP {status}" + (f" {message}" if message else ""), url)
+    try:
+        return json.loads(body.decode("utf-8"))
+    except ValueError:
+        raise _ModelListError("返回的不是模型列表", url) from None
+
+
+def _positive_int(*values):
+    for value in values:
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)) and value > 0:
+            return min(int(value), MODEL_FACT_MAX)
+        if isinstance(value, str) and value.strip().isdigit():
+            return min(int(value.strip()), MODEL_FACT_MAX)
+    return 0
+
+
+def _row_field(row, *keys):
+    value = row
+    for key in keys:
+        if not isinstance(value, dict):
+            return None
+        value = value.get(key)
+    return value
+
+
+def _string_list(value):
+    return [str(item).lower() for item in value] if isinstance(value, list) else None
+
+
+def _chat_model(model_id, row):
+    kind = str(row.get("kind") or "").lower()
+    kind_type = str(row.get("type") or "").lower()
+    if kind in ("image", "video", "decision") or kind_type in MODEL_NOT_CHAT_TYPES:
+        return False
+    outputs = (_string_list(_row_field(row, "modalities", "output"))
+               or _string_list(_row_field(row, "modalities", "output_modalities"))
+               or _string_list(_row_field(row, "architecture", "output_modalities")))
+    if outputs and "text" not in outputs:
+        return False
+    lowered = model_id.lower()
+    bare = lowered.rsplit("/", 1)[-1]
+    if bare.startswith(("bge-", "voyage-", "tts-")):
+        return False
+    return not any(word in lowered for word in MODEL_NOT_CHAT_WORDS)
+
+
+def _model_row(model_id, row):
+    """One chat model as the vendor's list says it, nothing filled in.
+    magpie reads context_length, max_output_tokens, supported_reasoning_levels
+    and modalities.input; the other fields are Super Cage's additions for
+    lists that say the same thing under another name (OpenRouter's
+    top_provider and architecture, Anthropic's max_input_tokens)."""
+    name = row.get("display_name") or row.get("label") or ""
+    if not name:
+        listed = row.get("name")
+        if isinstance(listed, str) and ": " not in listed:
+            name = listed
+    context = _positive_int(row.get("context_length"), row.get("context_window"), row.get("max_context_length"),
+                            row.get("max_input_tokens"), _row_field(row, "top_provider", "context_length"))
+    output = _positive_int(row.get("max_output_tokens"), row.get("max_completion_tokens"), row.get("max_tokens"),
+                           _row_field(row, "top_provider", "max_completion_tokens"))
+    inputs = (_string_list(_row_field(row, "modalities", "input"))
+              or _string_list(_row_field(row, "modalities", "input_modalities"))
+              or _string_list(_row_field(row, "architecture", "input_modalities"))
+              or _string_list(row.get("input_modalities")))
+    images = None if inputs is None else "image" in inputs
+    capabilities = row.get("capabilities") if isinstance(row.get("capabilities"), dict) else {}
+    if images is None and isinstance(capabilities.get("vision"), bool):
+        images = capabilities["vision"]
+    reasoning = None
+    levels = row.get("supported_reasoning_levels")
+    if isinstance(levels, list) and levels:
+        reasoning = True
+    elif isinstance(row.get("reasoning"), bool):
+        reasoning = row["reasoning"]
+    elif isinstance(row.get("thinking"), bool):
+        reasoning = row["thinking"]
+    elif isinstance(capabilities.get("reasoning"), bool) or isinstance(capabilities.get("thinking"), bool):
+        reasoning = bool(capabilities.get("reasoning") or capabilities.get("thinking"))
+    elif isinstance(row.get("supported_parameters"), list):
+        reasoning = "reasoning" in row["supported_parameters"] or "include_reasoning" in row["supported_parameters"]
+    return {"id": model_id, "name": _model_name(name) or model_id, "context": context, "output": output,
+            "reasoning": reasoning, "images": images}
+
+
+def _listed_model_id(raw):
+    """A list row's model id, or "" for one the picker could not save
+    (_model_text_ok): such rows are left out of the list."""
+    model_id = str(raw or "").strip()
+    return model_id if model_id and _model_text_ok(model_id) else ""
+
+
+def _model_name(raw):
+    """A vendor's display name as a model's name: one line with no control
+    characters, at most 128 bytes, cut at a character."""
+    text = "".join(" " if unicodedata.category(ch) in ("Cc", "Cs") else ch for ch in str(raw or ""))
+    return " ".join(text.split()).encode("utf-8")[:128].decode("utf-8", "ignore").strip()
+
+
+def _openai_list_rows(data):
+    if isinstance(data, list):
+        return data, False, ""
+    if not isinstance(data, dict):
+        return None, False, ""
+    rows = data.get("data")
+    if not isinstance(rows, list) or not rows:
+        rows = data.get("models") if isinstance(data.get("models"), list) else rows
+    if not isinstance(rows, list):
+        return None, False, ""
+    return rows, data.get("has_more") is True, str(data.get("last_id") or "")
+
+
+def _fetch_openai_list(url, headers, deadline, counter):
+    """One list asked to its end: has_more pages followed with after_id and
+    limit, as magpie's Paged does. Half a list is no answer."""
+    rows, after, pages = [], "", 0
+    while True:
+        at = url
+        if after:
+            joiner = "&" if "?" in url else "?"
+            at = f"{url}{joiner}after_id={urllib.parse.quote(after, safe='')}&limit={MODEL_LIST_PAGE_LIMIT}"
+        page_rows, more, last = _openai_list_rows(_model_list_get(at, headers, deadline, counter))
+        if page_rows is None:
+            raise _ModelListError("返回的不是模型列表", url)
+        rows.extend(page_rows)
+        pages += 1
+        if not more:
+            return rows
+        if not last or last == after:
+            raise _ModelListError("列表说还有下一页，却没给出 last_id", url)
+        if pages >= MODEL_LIST_PAGES:
+            raise _ModelListError(f"翻了 {MODEL_LIST_PAGES} 页仍未结束", url)
+        after = last
+
+
+def _fetch_gemini_list(base, key, deadline, counter):
+    url = base + "/models"
+    headers = {"Accept": "application/json", "User-Agent": "super-cage", "x-goog-api-key": key}
+    rows, token = [], ""
+    for _ in range(MODEL_LIST_PAGES):
+        at = f"{url}?pageSize={MODEL_LIST_PAGE_LIMIT}"
+        if token:
+            at += "&pageToken=" + urllib.parse.quote(token, safe="")
+        data = _model_list_get(at, headers, deadline, counter)
+        if not isinstance(data, dict) or not isinstance(data.get("models", []), list):
+            raise _ModelListError("返回的不是模型列表", url)
+        for row in data.get("models", []):
+            if not isinstance(row, dict):
+                continue
+            model_id = _listed_model_id(str(row.get("name") or "").removeprefix("models/"))
+            methods = row.get("supportedGenerationMethods")
+            if not model_id or (isinstance(methods, list) and methods and "generateContent" not in methods):
+                continue
+            entry = _model_row(model_id, {"display_name": row.get("displayName"), "thinking": row.get("thinking")})
+            entry["context"] = _positive_int(row.get("inputTokenLimit"))
+            entry["output"] = _positive_int(row.get("outputTokenLimit"))
+            rows.append(entry)
+        token = str(data.get("nextPageToken") or "")
+        if not token:
+            return url, rows
+    raise _ModelListError(f"翻了 {MODEL_LIST_PAGES} 页仍未结束", url)
+
+
+def fetch_model_rows(protocol, base, key):
+    """Ask the vendor for its models. Returns (list_url, rows, bytes).
+
+    The requests run on a worker held to MODEL_LIST_DEADLINE: a request's
+    own timeout leaves out the name lookup, which a slow resolver can hold
+    past the workbench's limit, and the workbench would then say only that
+    the helper did not answer."""
+    counter = {"bytes": 0, "url": ""}
+    box = {}
+
+    def work():
+        try:
+            box["value"] = _fetch_model_rows(protocol, base, key, counter)
+        except BaseException as error:  # handed to the caller as it is
+            box["error"] = error
+
+    worker = threading.Thread(target=work, name="model-list", daemon=True)
+    worker.start()
+    worker.join(MODEL_LIST_DEADLINE + 0.5)
+    if worker.is_alive():
+        raise _ModelListError(f"获取模型列表超时（{int(MODEL_LIST_DEADLINE)} 秒）", counter.get("url") or base)
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+def _fetch_model_rows(protocol, base, key, counter):
+    deadline = time.monotonic() + MODEL_LIST_DEADLINE
+    if protocol == "gemini":
+        url, rows = _fetch_gemini_list(base, key, deadline, counter)
+        if not rows:
+            raise _ModelListError("没有可对话的模型", url)
+        return url, rows[:MODEL_LIST_MAX_ROWS], counter["bytes"]
+    anthropic = protocol == "anthropic"
+    headers = {"Accept": "application/json", "User-Agent": "super-cage", "Authorization": f"Bearer {key}", "x-api-key": key}
+    if anthropic:
+        headers["anthropic-version"] = "2023-06-01"
+    errors = []
+    for url in _model_list_urls(base, anthropic):
+        try:
+            listed = _fetch_openai_list(url, headers, deadline, counter)
+        except _ModelListError as error:
+            errors.append(error)
+            if time.monotonic() >= deadline:
+                break
+            continue
+        rows, seen = [], set()
+        for row in listed:
+            if not isinstance(row, dict):
+                continue
+            model_id = _listed_model_id(row.get("id") or row.get("name"))
+            if not model_id or model_id in seen:
+                continue
+            seen.add(model_id)
+            if _chat_model(model_id, row):
+                rows.append(_model_row(model_id, row))
+        if rows:
+            return url, rows[:MODEL_LIST_MAX_ROWS], counter["bytes"]
+        errors.append(_ModelListError("没有可对话的模型", url))
+    # the telling one of the URLs tried: a refused key, else any answer but 404
+    best = (next((e for e in errors if e.reason.startswith(("HTTP 401", "HTTP 403"))), None)
+            or next((e for e in errors if not e.reason.startswith("HTTP 404")), None) or errors[0])
+    raise _ModelListError("无法获取模型列表：" + best.reason, best.url)
+
+
+def _models_cache_key(protocol, base, key):
+    return hashlib.sha256(f"{protocol}\n{base}\n{key}".encode("utf-8")).hexdigest()[:32]
+
+
+def list_models(payload):
+    spec = payload["spec"]
+    account_id = payload.get("account_id") or ""
+    # "auto" (or "") infers the format from the address; left out, a saved
+    # account's own choice stands
+    requested = payload.get("protocol")
+    # the workbench knows the egress gate is closed: nothing is asked
+    offline = bool(payload.get("network_paused"))
+    picks, default_model, cache_path, cred = [], "", None, None
+    if account_id:
+        if account_id == "default":
+            raise ValueError("只有 API Key 账号可以获取模型列表")
+        base_dir = profile_root(spec["id"], account_id)
+        cred = read_json(base_dir / "credentials.json")
+        if not isinstance(cred, dict) or not cred.get("api_key"):
+            raise ValueError("未找到已保存的 API Key 凭据")
+        key, env_var, base_url = str(cred["api_key"]), str(cred.get("env_var") or ""), str(cred.get("base_url") or "")
+        if requested is None:
+            requested = str(cred.get("protocol") or "")
+        picks = [m for m in cred.get("models") or [] if isinstance(m, dict) and m.get("id")]
+        default_model = str(cred.get("model") or "")
+        cache_path = base_dir / MODELS_CACHE_NAME
+    else:
+        key = str(payload.get("api_key") or "").strip()
+        if not key or len(key) > 4096 or any(ch in key for ch in ("\x00", "\r", "\n")):
+            raise ValueError("API Key 格式无效")
+        env_var = str(payload.get("env_var") or "").strip()
+        if not env_var:
+            candidates = (spec.get("auth") or {}).get("api_key_env_vars") or []
+            env_var = candidates[0] if candidates else ""
+        base_url = _validate_base_url(payload.get("base_url"))
+    requested = str(requested or "")
+    protocol = _model_protocol(env_var, base_url, requested)
+    try:
+        base = _model_base(protocol, env_var, base_url)
+    except _ModelListError as error:
+        if cache_path is None:
+            raise
+        return _saved_picks_without_list(picks, default_model, protocol, error)
+    _validate_base_url(base)
+    offline = offline and (urlparse(base).hostname or "") not in LOOPBACK_HOSTS
+    fingerprint = _models_cache_key(protocol, base, key)
+
+    def reply(record, cached, **extra):
+        out = {**{k: record.get(k) for k in ("rows", "list_url", "fetched_at", "fetch_ms", "bytes")},
+               "protocol": protocol, "cached": cached, "picks": picks, "model": default_model, **extra}
+        effective = _effective_model_base(protocol, base_url, base, str(record.get("list_url") or ""))
+        if effective:
+            out["base_url"] = effective
+        return out
+
+    if cache_path is not None and (offline or not payload.get("refresh")):
+        cached = read_json(cache_path)
+        if isinstance(cached, dict) and cached.get("key") == fingerprint and isinstance(cached.get("rows"), list):
+            return reply(cached, True, **({"error": "外网未放行，列表未刷新"} if offline and payload.get("refresh") else {}))
+    if offline:
+        error = _ModelListError("外网未放行，无法获取模型列表")
+        if cache_path is None:
+            raise error
+        return _saved_picks_without_list(picks, default_model, protocol, error)
+    started = time.monotonic()
+    try:
+        list_url, rows, size = fetch_model_rows(protocol, base, key)
+    except _ModelListError as error:
+        if cache_path is None:
+            raise
+        # a gateway with no list of its own: the models picked by hand stay
+        return _saved_picks_without_list(picks, default_model, protocol, error)
+    record = {"key": fingerprint, "rows": rows, "list_url": list_url, "fetched_at": int(time.time()),
+              "fetch_ms": int((time.monotonic() - started) * 1000), "bytes": size}
+    if cache_path is not None and cache_path.parent.is_dir():
+        with _profile_lock(cache_path.parent):
+            # an account removed meanwhile keeps no cache
+            if (cache_path.parent / "credentials.json").is_file():
+                atomic_write_json(cache_path, record, mode=0o600)
+    return reply(record, False)
+
+
+def _effective_model_base(protocol, base_url, base, list_url):
+    """The base an OpenAI-compatible CLI should call: a typed base with no
+    version in its path whose list answered only at base/v1/models is that
+    base with /v1 (the CLIs add /chat/completions to it as written)."""
+    if protocol == "openai" and base_url and not _base_versioned(base) and list_url == base + "/v1/models":
+        return base + "/v1"
+    return ""
+
+
+def _saved_picks_without_list(picks, default_model, protocol, error):
+    return {"rows": [], "list_url": "", "fetched_at": 0, "fetch_ms": 0, "bytes": 0, "protocol": protocol,
+            "cached": False, "picks": picks, "model": default_model, "error": str(error)}
+
+
+def _model_picks(raw):
+    """The models a user picked, as the host sends them: bounded, one each."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > MODEL_PICKS_MAX:
+        raise ValueError(f"最多选择 {MODEL_PICKS_MAX} 个模型")
+    picks, seen = [], set()
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("模型选择格式无效")
+        model_id = _validate_model(item.get("id"))
+        if not model_id or model_id in seen:
+            continue
+        seen.add(model_id)
+        name = " ".join(str(item.get("name") or "").split())[:128] or model_id
+
+        def size(field):
+            value = item.get(field)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > MODEL_FACT_MAX:
+                return 0
+            return value
+
+        picks.append({"id": model_id, "name": name, "context_window": size("context_window"),
+                      "max_tokens": size("max_tokens"), "reasoning": item.get("reasoning") is True,
+                      "images": item.get("images") is True})
+    return picks
+
+
+def _jsonc_loads(text):
+    """JSON the way the CLIs read their own configs: a leading BOM, // and
+    /* */ comments outside strings and trailing commas are let through. pi
+    1.7.0 strips the BOM of both its files and the // comments and trailing
+    commas of models.json (model-config.js, utils/json.js stripJsonComments);
+    OpenCode reads opencode.json as JSONC."""
+    text = text.lstrip("\ufeff")
+    out, i, n = [], 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            if j < 0:
+                raise ValueError("unterminated comment")
+            out.append(" ")
+            i = j + 2
+        else:
+            out.append(ch)
+            i += 1
+    bare = re.sub(r'"(?:\\.|[^"\\])*"|,(\s*[}\]])', lambda m: m.group(1) if m.group(1) is not None else m.group(0),
+                  "".join(out))
+    return json.loads(bare)
+
+
+def _read_config_object(path, label):
+    """A CLI's JSON config as a dict: {} when missing; never one written over
+    when it doesn't parse."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except OSError as error:
+        raise ValueError(f"无法读取 {label}：{error.strerror or error}") from None
+    if not text.strip():
+        return {}
+    try:
+        value = _jsonc_loads(text)
+    except ValueError:
+        raise ValueError(f"{label} 不是有效的 JSON，未覆盖：{path}") from None
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} 格式不是对象，未覆盖：{path}")
+    return value
+
+
+def _json_text(value):
+    return json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+
+
+def _json_same(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+# pi's thinking levels (cli/args.js VALID_THINKING_LEVELS): an enabledModels
+# pattern may end in :level.
+PI_THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def _pi_scope_names(pattern, ref):
+    """Whether a pi enabledModels pattern names ref, as written or with a
+    thinking level after it (pi's splitThinkingSuffix: the last colon, when
+    what follows is a level; model ids such as qwen3:32b keep theirs)."""
+    pattern = pattern.strip().lower()
+    head, sep, level = pattern.rpartition(":")
+    return pattern == ref.lower() or bool(sep) and level in PI_THINKING_LEVELS and head == ref.lower()
+
+
+def _picked_default(cred, picks):
+    model = str(cred.get("model") or "")
+    ids = [m["id"] for m in picks]
+    return model if model in ids else (ids[0] if ids else "")
+
+
+def _pi_model_files(dirs, cred, protocol, base, env_var):
+    """pi's models.json (providers.cage, magpie's piModelOn fields) and
+    settings.json (defaultProvider/defaultModel; enabledModels only extended
+    when the user keeps such a list)."""
+    picks = cred.get("models") or []
+    models_path, settings_path = dirs["config"] / "models.json", dirs["config"] / "settings.json"
+    doc = _read_config_object(models_path, "pi 的 models.json")
+    settings = _read_config_object(settings_path, "pi 的 settings.json")
+    doc_was, settings_was = _json_same(doc), _json_same(settings)
+    providers = doc.get("providers")
+    if providers is None:
+        providers = {}
+    if not isinstance(providers, dict):
+        raise ValueError(f"pi 的 models.json 中 providers 格式无效，未覆盖：{models_path}")
+    default = _picked_default(cred, picks)
+    if picks:
+        if protocol == "anthropic":
+            api, url = "anthropic-messages", re.sub(r"/v1$", "", base)
+        elif protocol == "gemini":
+            api, url = "google-generative-ai", base
+        elif (urlparse(base).hostname or "") == "api.openai.com":
+            api, url = "openai-responses", base
+        else:
+            api, url = "openai-completions", base
+        entries = []
+        for m in picks:
+            entry = {"id": m["id"], "name": m["name"], "reasoning": m["reasoning"]}
+            if m["images"]:
+                entry["input"] = ["text", "image"]
+            if m["context_window"] > 0:
+                entry["contextWindow"] = m["context_window"]
+            if m["max_tokens"] > 0:
+                entry["maxTokens"] = min(m["max_tokens"], m["context_window"]) if m["context_window"] > 0 else m["max_tokens"]
+            entries.append(entry)
+        providers[NATIVE_PROVIDER_ID] = {"name": NATIVE_PROVIDER_NAME, "baseUrl": url, "api": api,
+                                         "apiKey": "$" + env_var, "models": entries}
+        settings["defaultProvider"] = NATIVE_PROVIDER_ID
+        settings["defaultModel"] = default
+        scope = settings.get("enabledModels")
+        ref = f"{NATIVE_PROVIDER_ID}/{default}"
+        if isinstance(scope, list) and scope and all(isinstance(p, str) for p in scope):
+            if not any(_pi_scope_names(p, ref) for p in scope):
+                settings["enabledModels"] = scope + [ref]
+    else:
+        providers.pop(NATIVE_PROVIDER_ID, None)
+        if settings.get("defaultProvider") == NATIVE_PROVIDER_ID:
+            settings.pop("defaultProvider", None)
+            settings.pop("defaultModel", None)
+        scope = settings.get("enabledModels")
+        if isinstance(scope, list):
+            kept = [p for p in scope if not (isinstance(p, str) and p.lower().startswith(NATIVE_PROVIDER_ID + "/"))]
+            if not kept:
+                settings.pop("enabledModels", None)
+            elif len(kept) != len(scope):
+                settings["enabledModels"] = kept
+    if providers:
+        doc["providers"] = providers
+    else:
+        doc.pop("providers", None)
+    # a file whose content stays the same is not rewritten: its comments,
+    # layout and mode stay as the user left them
+    files = []
+    if _json_same(doc) != doc_was:
+        files.append((models_path, _json_text(doc) if doc else None))
+    if _json_same(settings) != settings_was:
+        files.append((settings_path, _json_text(settings) if settings else None))
+    return files
+
+
+def _toml_first_table(lines):
+    """The index of the line that opens a TOML document's first table: the
+    first line starting with [ whose lines before it parse on their own, so
+    a [ line inside a multi-line array or string is not taken for one.
+    Without tomllib, the first line starting with [."""
+    for index, line in enumerate(lines):
+        if not line.strip().startswith("["):
+            continue
+        if tomllib is None:
+            return index
+        try:
+            tomllib.loads("".join(lines[:index]))
+        except tomllib.TOMLDecodeError:
+            continue
+        return index
+    return len(lines)
+
+
+def _toml_top_set(text, values):
+    """Set (or, for None, take out) top-level single-line keys of a TOML
+    document, before its first table; the rest is left as written."""
+    lines = text.splitlines(keepends=True)
+    first_table = _toml_first_table(lines)
+    head = [line for line in lines[:first_table]
+            if not any(re.match(rf"^\s*{re.escape(k)}\s*=", line) for k in values)]
+    if head and not head[-1].endswith("\n"):
+        head[-1] += "\n"
+    while head and not head[-1].strip():
+        head.pop()
+    added = [f"{k} = {v}\n" for k, v in values.items() if v is not None]
+    rest = lines[first_table:]
+    out = head + added
+    if rest:
+        out += ["\n"] if out else []
+        out += rest
+    return "".join(out)
+
+
+def _toml_top_string(text, key):
+    if tomllib is not None:
+        try:
+            value = tomllib.loads(text).get(key)
+        except tomllib.TOMLDecodeError:
+            return None
+        return value if isinstance(value, str) else None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            return None
+        match = re.match(rf'^{re.escape(key)}\s*=\s*"((?:[^"\\]|\\.)*)"\s*(?:#.*)?$', stripped)
+        if match:
+            try:
+                return json.loads(f'"{match.group(1)}"')
+            except ValueError:
+                return match.group(1)
+    return None
+
+
+def _codex_model_files(dirs, cred, protocol, base, env_var):
+    """Codex's config.toml: the default model and its window. 0.172 reads
+    model_context_window (an i64); model_max_output_tokens is not a key of
+    its; base URL and key stay in the environment as before."""
+    picks = cred.get("models") or []
+    path = dirs["config"] / "config.toml"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        text = ""
+    default = _picked_default(cred, picks)
+    window = next((m["context_window"] for m in picks if m["id"] == default), 0)
+    if picks:
+        values = {"model": json.dumps(default, ensure_ascii=False),
+                  "model_context_window": str(window) if window > 0 else None}
+    else:
+        # only what Super Cage wrote goes: a model the user set by hand stays
+        previous = str(cred.get("native_default") or "")
+        if not previous:
+            return []
+        values = {"model_context_window": None}
+        if _toml_top_string(text, "model") == previous:
+            values["model"] = None
+    updated = _toml_top_set(text, values)
+    if updated == text:
+        return []
+    _check_toml_top_set(path, text, updated, values)
+    return [(path, updated)]
+
+
+def _check_toml_top_set(path, before, after, values):
+    """Refuse a config.toml that did not come out as meant: each key set to
+    its value or gone, everything else as it was. The file then stays as it
+    is. Without tomllib only a file that held nothing is written."""
+    if tomllib is None:
+        if before.strip():
+            raise ValueError(f"环境中的 Python 无法核对 Codex 的 config.toml，未覆盖：{path}")
+        return
+    try:
+        old = tomllib.loads(before)
+    except tomllib.TOMLDecodeError:
+        raise ValueError(f"Codex 的 config.toml 不是有效的 TOML，未覆盖：{path}") from None
+    try:
+        new = tomllib.loads(after)
+    except tomllib.TOMLDecodeError:
+        new = None
+    meant = new is not None and all(new.get(key) == (None if raw is None else tomllib.loads(f"v = {raw}")["v"])
+                                    for key, raw in values.items())
+    rest = lambda doc: {k: v for k, v in doc.items() if k not in values}
+    if not meant or rest(new) != rest(old):
+        raise ValueError(f"无法在 Codex 的 config.toml 顶层写入默认模型，未覆盖：{path}")
+
+
+def _opencode_model_files(dirs, cred, protocol, base, env_var):
+    """OpenCode's opencode.json in OPENCODE_CONFIG_DIR: provider.cage and the
+    model, with limit/modalities/reasoning as magpie writes them."""
+    picks = cred.get("models") or []
+    path = dirs["config"] / "opencode.json"
+    doc = _read_config_object(path, "OpenCode 的 opencode.json")
+    doc_was = _json_same(doc)
+    providers = doc.get("provider")
+    if providers is None:
+        providers = {}
+    if not isinstance(providers, dict):
+        raise ValueError(f"OpenCode 的 opencode.json 中 provider 格式无效，未覆盖：{path}")
+    default = _picked_default(cred, picks)
+    if picks:
+        npm = {"anthropic": "@ai-sdk/anthropic", "gemini": "@ai-sdk/google"}.get(protocol, "@ai-sdk/openai-compatible")
+        url = base + "/v1" if protocol == "anthropic" and not base.endswith("/v1") else base
+        models = {}
+        for m in picks:
+            entry = {"name": m["name"]}
+            if m["images"]:
+                entry["modalities"] = {"input": ["text", "image"], "output": ["text"]}
+            if m["context_window"] > 0:
+                entry["limit"] = {"context": m["context_window"], "output": min(m["max_tokens"], m["context_window"])}
+            if m["reasoning"]:
+                entry["reasoning"] = True
+            models[m["id"]] = entry
+        providers[NATIVE_PROVIDER_ID] = {"npm": npm, "name": NATIVE_PROVIDER_NAME,
+                                         "options": {"baseURL": url, "apiKey": "{env:" + env_var + "}"}, "models": models}
+        doc["model"] = f"{NATIVE_PROVIDER_ID}/{default}"
+    else:
+        providers.pop(NATIVE_PROVIDER_ID, None)
+        if str(doc.get("model") or "").startswith(NATIVE_PROVIDER_ID + "/"):
+            doc.pop("model", None)
+    if providers:
+        doc["provider"] = providers
+    else:
+        doc.pop("provider", None)
+    if _json_same(doc) == doc_was:
+        return []
+    return [(path, _json_text(doc) if doc else None)]
+
+
+NATIVE_MODEL_WRITERS = {"pi": _pi_model_files, "codex": _codex_model_files, "opencode": _opencode_model_files}
+
+
+def native_model_files(spec, account_id, cred):
+    """The files an API key account's CLI reads its models from, as they
+    should be: [(path, text or None to remove)]. Nothing for a CLI whose
+    model only travels in its environment variable."""
+    writer = NATIVE_MODEL_WRITERS.get(spec.get("id"))
+    if writer is None or account_id == "default" or not isinstance(cred, dict):
+        return []
+    env_var = str(cred.get("env_var") or "")
+    if not is_safe_env_name(env_var):
+        return []
+    picks = cred.get("models") or []
+    protocol = _model_protocol(env_var, str(cred.get("base_url") or ""), str(cred.get("protocol") or ""))
+    try:
+        base = _model_base(protocol, env_var, str(cred.get("base_url") or ""))
+    except _ModelListError:
+        if picks:
+            raise ValueError("请先填写 Base URL，再选择模型") from None
+        base = ""
+    dirs = resolve_dirs(spec, profile_root(spec["id"], account_id))
+    return writer(dirs, cred, protocol, base, env_var)
+
+
+def _commit_model_files(files):
+    """Write each file whole (0600), or remove it for None. A symlink stays
+    one: the file it points at is written, keeping its mode, and holds {}
+    where the document empties out."""
+    written = []
+    for path, text in files:
+        target, mode = path, 0o600
+        if path.is_symlink():
+            target = Path(os.path.realpath(path))
+            try:
+                mode = stat.S_IMODE(target.stat().st_mode)
+            except OSError:
+                pass
+            if text is None:
+                text = "{}\n"
+        if text is None:
+            try:
+                path.unlink()
+                written.append(str(path))
+            except FileNotFoundError:
+                pass
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic_write_text(target, text, mode=mode)
+        written.append(str(path))
+    return written
+
+
+def _api_key_snapshot(cred, fingerprint=None):
+    picks = cred.get("models") or []
+    return {
+        "logged_in": True,
+        "auth_mode": "api_key",
+        "provider": str(cred.get("provider") or ""),
+        "base_url": str(cred.get("base_url") or ""),
+        "model": str(cred.get("model") or ""),
+        "key_hint": str(cred.get("key_hint") or ""),
+        "key_fingerprint": fingerprint if fingerprint is not None else str(cred.get("key_fingerprint") or ""),
+        "env_var": str(cred.get("env_var") or ""),
+        "protocol": str(cred.get("protocol") or ""),
+        "model_count": len(picks) if isinstance(picks, list) else 0,
+    }
+
+
+def apply_models(payload):
+    spec = payload["spec"]
+    account_id = payload["account_id"]
+    if account_id == "default":
+        raise ValueError("API key must use an isolated profile")
+    picks = _model_picks(payload.get("models"))
+    default = _validate_model(payload.get("model"))
+    if picks and default not in [m["id"] for m in picks]:
+        raise ValueError("默认模型必须是已选的模型之一")
+    requested = payload.get("protocol")
+    wanted_base = str(payload.get("base_url") or "").strip().rstrip("/")
+    base = profile_root(spec["id"], account_id)
+    with _profile_lock(base):
+        cred_path = base / "credentials.json"
+        cred = read_json(cred_path)
+        if not isinstance(cred, dict) or not cred.get("api_key"):
+            raise ValueError("未找到已保存的 API Key 凭据")
+        updated = dict(cred)
+        saved_base = str(cred.get("base_url") or "").rstrip("/")
+        if wanted_base and wanted_base != saved_base:
+            # the list answered under the typed base's /v1 (list-models
+            # base_url): that is the base the CLI is given; nothing else
+            # changes the gateway here
+            if not saved_base or wanted_base != saved_base + "/v1":
+                raise ValueError("选择模型时 Base URL 只能补上 /v1，其他修改请在账号设置中进行")
+            _validate_base_url(wanted_base)
+            updated["base_url"] = wanted_base
+            updated["key_fingerprint"] = hashlib.sha256(
+                f"{spec['id']}\n{cred.get('env_var') or ''}\n{wanted_base}\n{cred['api_key']}".encode("utf-8")).hexdigest()[:24]
+        updated["models"] = picks
+        had_picks = any(isinstance(m, dict) for m in cred.get("models") or [])
+        # none picked where some were: the default goes with them; a default
+        # typed by hand with no picks at all stays unless another is named
+        if picks or had_picks or default:
+            updated["model"] = default
+        if requested in MODEL_PROTOCOLS:
+            updated["protocol"] = requested
+        elif requested is not None:
+            updated.pop("protocol", None)  # 自动: infer it again
+        files = native_model_files(spec, account_id, updated)
+        updated["native_default"] = default if picks else ""
+        updated["updated_at"] = int(time.time())
+        atomic_write_json(cred_path, updated, mode=0o600)
+        written = _commit_model_files(files)
+        write_profile_env(spec, account_id)
+    return {**_api_key_snapshot(updated), "written": written}
 
 
 def sync_shared_resources(spec, base, dirs):
@@ -1835,7 +3264,19 @@ def run_login(payload):
         )
         atomic_write_text(wrapper, wrapper_content, mode=0o700)
         env["BROWSER"] = str(wrapper)
-    login_args = auth.get("device_login_args") if (login_mode == "device" and auth.get("device_login_args")) else (auth.get("login_args") or [])
+    provider = next((p for p in auth.get("provider_logins") or [] if isinstance(p, dict) and p.get("id") == login_mode), None)
+    if provider is not None:
+        # The CLI's own provider sign-in (pi auth login google-ai-plan): its
+        # client, its loopback redirect and its credential file in this
+        # account's directory. The browser opens through cage-open below.
+        login_args = provider.get("args") or []
+        if not isinstance(login_args, list) or not login_args or len(login_args) > 16 or not all(
+                isinstance(a, str) and a and len(a) <= 128 and "\x00" not in a and "\n" not in a and "\r" not in a for a in login_args):
+            raise ValueError("invalid provider login")
+    elif login_mode == "device" and auth.get("device_login_args"):
+        login_args = auth.get("device_login_args")
+    else:
+        login_args = auth.get("login_args") or []
     iso = spec.get("isolation") or {}
     cmd = [binary]
     if iso.get("mode") == "flag_dir" and iso.get("config_flag"):
@@ -6415,6 +7856,18 @@ def main(argv):
     if cmd == "herdr-attach":
         return herdr_attach()
 
+    if cmd == "stage-package":
+        if len(argv) != 4:
+            raise ValueError("用法: stage-package <agent> <npm 包名> <命令名>")
+        try:
+            staged = stage_package(argv[1], argv[2], argv[3], sys.stdin.buffer)
+        except ValueError as exc:
+            # the file itself was refused; any other failure exits 1
+            print(str(exc), file=sys.stderr)
+            return PACKAGE_REJECTED_EXIT
+        print(json.dumps(staged, ensure_ascii=False))
+        return 0
+
     if cmd == "login":
         raw_env = os.environ.pop("CAGE_CLI_LOGIN_JSON", "")
         payload = json.loads(raw_env) if raw_env.strip() else json.loads(sys.stdin.read(2 << 20) or "{}")
@@ -6443,6 +7896,12 @@ def main(argv):
         return 0
     if cmd == "clear-credentials":
         print(json.dumps(clear_credentials(payload), ensure_ascii=False))
+        return 0
+    if cmd == "list-models":
+        print(json.dumps(list_models(payload), ensure_ascii=False))
+        return 0
+    if cmd == "apply-models":
+        print(json.dumps(apply_models(payload), ensure_ascii=False))
         return 0
     if cmd == "prepare-session":
         print(json.dumps(prepare_session(payload), ensure_ascii=False))

@@ -220,3 +220,44 @@ func TestValidateLaunchCommandLength(t *testing.T) {
 		t.Fatalf("valid command rejected: %v", err)
 	}
 }
+
+// Pi's Google sign-in is pi's own command; Cage carries only its arguments,
+// and a custom spec cannot bring commands of its own through the field.
+func TestProviderLoginsAreBuiltInOnly(t *testing.T) {
+	pi, ok := Lookup("pi", nil)
+	if !ok {
+		t.Fatal("pi missing")
+	}
+	login, ok := pi.Auth.FindProviderLogin("google-ai-plan")
+	if !ok || login.Label == "" || login.Plan == "" {
+		t.Fatalf("pi google-ai-plan login = %+v %v", login, ok)
+	}
+	if !slices.Equal(login.Args, []string{"auth", "login", "google-ai-plan"}) || !slices.Contains(login.Probe, "--no-refresh") {
+		t.Fatalf("pi google-ai-plan args = %v probe = %v", login.Args, login.Probe)
+	}
+	for _, arg := range append(slices.Clone(login.Args), login.Probe...) {
+		if strings.Contains(arg, "googleusercontent") || strings.HasPrefix(arg, "GOCSPX") {
+			t.Fatalf("a client credential in the catalog: %q", arg)
+		}
+	}
+	if _, ok := pi.Auth.FindProviderLogin("device"); ok {
+		t.Fatal("unknown provider login found")
+	}
+	if ch, ok := pi.NPMChannel(); !ok || ch.Package != "@earendil-works/pi-coding-agent" {
+		t.Fatalf("pi npm channel = %+v %v", ch, ok)
+	}
+	clone := pi.Clone()
+	clone.Auth.ProviderLogins[0].Args[0] = "changed"
+	if again, _ := Lookup("pi", nil); again.Auth.ProviderLogins[0].Args[0] != "auth" {
+		t.Fatal("Clone shares provider login arguments with the catalog")
+	}
+	custom := AgentSpec{ID: "my-agent", Name: "Mine", Binary: "mine",
+		Auth: AuthSpec{Methods: []string{"oauth"}, ProviderLogins: []ProviderLogin{{ID: "x", Label: "x", Args: []string{"rm"}}}}}
+	saved, err := ValidateCustomSpec(custom)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.Auth.ProviderLogins) != 0 {
+		t.Fatalf("custom spec kept provider logins: %+v", saved.Auth.ProviderLogins)
+	}
+}

@@ -40,3 +40,19 @@ func TestSelectUpgrade(t *testing.T) {
 		}
 	}
 }
+
+// A pinned local package is what cage agent upgrade reinstalls: the server
+// takes local-package to the pinned file, never to npm latest.
+func TestSelectUpgradeKeepsAPinnedLocalPackage(t *testing.T) {
+	catalog := json.RawMessage(`{"ready":true,"vm_running":true,"agents":[
+		{"runtime":{"installed":true,"version":"1.7.0","pinned_sha256":"0123abcd0123abcd0123abcd0123abcd0123abcd0123abcd0123abcd0123abcd"},"spec":{"id":"pi","name":"Pi Agent","channels":[{"id":"npm-official","kind":"npm","label":"npm"}]},"config":{"preferred_channel":"npm-official"}}
+	]}`)
+	var menu bytes.Buffer
+	body, err := selectUpgrade(catalog, "", strings.NewReader("1\n"), &menu)
+	if err != nil || string(body) != `{"agent_id":"pi","channel":"local-package"}` {
+		t.Fatalf("body=%s err=%v", body, err)
+	}
+	if !strings.Contains(menu.String(), "Pi Agent (pi) 1.7.0 · 本地包 0123abcd") {
+		t.Fatal(menu.String())
+	}
+}

@@ -33,8 +33,13 @@ type agentGuestSnapshot struct {
 	KeyHint        string       `json:"key_hint,omitempty"`
 	KeyFingerprint string       `json:"key_fingerprint,omitempty"`
 	EnvVar         string       `json:"env_var,omitempty"`
+	Protocol       string       `json:"protocol,omitempty"`
+	ModelCount     int          `json:"model_count,omitempty"`
 	ExpiresAt      int64        `json:"expires_at,omitempty"`
 	Quota          *claudeQuota `json:"quota,omitempty"`
+	// ProviderLogin names the CLI's own provider sign-in that wrote the
+	// credential (AuthSpec.ProviderLogins), such as google-ai-plan.
+	ProviderLogin string `json:"provider_login,omitempty"`
 }
 
 func (g agentGuestSnapshot) identityKey(agentID string) string {
@@ -86,6 +91,9 @@ type agentSelection struct {
 	Label    string
 	AuthMode string
 	Reason   string
+	// LoginMode signs an existing account in again the way it first was
+	// (its provider sign-in), when the request names none.
+	LoginMode string
 }
 
 type agentAccountMutation struct {
@@ -107,6 +115,8 @@ type agentAccountMutation struct {
 	ErrorKind       string                `json:"error_kind"`
 	Workspace       string                `json:"workspace"`
 	PinTarget       string                `json:"pin_target"`
+	Models          []agentModelPick      `json:"models"`
+	Protocol        string                `json:"protocol"`
 }
 
 type agentSchedulingInput struct {
@@ -463,11 +473,17 @@ func applySnapshotToAccount(a *agentAccount, snap agentGuestSnapshot, now time.T
 	if snap.EnvVar != "" {
 		a.EnvVar = snap.EnvVar
 	}
+	if snap.AuthMode == "api_key" {
+		a.Protocol, a.ModelCount = snap.Protocol, snap.ModelCount
+	}
 	if snap.ExpiresAt > 0 {
 		a.ExpiresAt = snap.ExpiresAt
 	}
 	if snap.Quota != nil {
 		a.mergeQuota(snap.Quota, now)
+	}
+	if snap.ProviderLogin != "" {
+		a.ProviderLogin = snap.ProviderLogin
 	}
 }
 
@@ -656,6 +672,7 @@ func (s *Server) listAgentAccountsHTTP(w http.ResponseWriter, r *http.Request) {
 
 	jsonReply(w, map[string]any{
 		"agent":            spec,
+		"logins":           s.agentProviderLogins(spec),
 		"config":           cfg,
 		"launch_command":   s.effectiveAgentLaunchCommand(spec, cfg),
 		"accounts":         poolCopy.Accounts,
@@ -682,7 +699,7 @@ func (s *Server) mutateAgentAccountsHTTP(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var in agentAccountMutation
-	if !readJSON(w, r, &in) {
+	if !readJSON(w, r, &in, agentMutationLimit) {
 		return
 	}
 
@@ -694,6 +711,8 @@ func (s *Server) mutateAgentAccountsHTTP(w http.ResponseWriter, r *http.Request)
 		err = s.addAgentAPIKeyAccount(r.Context(), spec, in)
 	case "update":
 		err = s.updateAgentAccount(r.Context(), spec, in)
+	case "set_models":
+		err = s.setAgentAccountModels(r.Context(), spec, in)
 	case "scheduling":
 		err = s.updateAgentScheduling(spec.ID, in)
 	case "select":
@@ -814,22 +833,34 @@ func (s *Server) addAgentAPIKeyAccount(ctx context.Context, spec agentcatalog.Ag
 			return errors.New("分组名称最多 64 字节，不能含控制字符")
 		}
 	}
+	setKey := map[string]any{
+		"spec":     spec,
+		"api_key":  in.APIKey,
+		"env_var":  in.EnvVar,
+		"base_url": in.BaseURL,
+		"model":    in.Model,
+		"provider": in.Provider,
+	}
+	protocol, err := agentModelProtocol(in.Protocol)
+	if err != nil {
+		return err
+	}
+	setKey["protocol"] = protocol
+	if in.Models != nil {
+		picks, model, err := agentModelSelection(in.Models, in.Model)
+		if err != nil {
+			return err
+		}
+		setKey["models"], setKey["model"] = picks, model
+	}
 	if !s.vmRunning() && s.agentCLIs.runtimeHook == nil {
 		return errors.New("请先启动 Cage 环境后再添加 API Key 账号")
 	}
 
 	id := randomToken()[:24]
+	setKey["account_id"] = id
 	var meta agentGuestSnapshot
-	err := s.runAgentRuntime(ctx, "set-api-key", map[string]any{
-		"spec":       spec,
-		"account_id": id,
-		"api_key":    in.APIKey,
-		"env_var":    in.EnvVar,
-		"base_url":   in.BaseURL,
-		"model":      in.Model,
-		"provider":   in.Provider,
-	}, &meta)
-	if err != nil {
+	if err := s.runAgentRuntime(ctx, "set-api-key", setKey, &meta); err != nil {
 		return err
 	}
 	if label == "" {
@@ -1470,7 +1501,7 @@ func (s *Server) selectAgentAccountForServices(spec agentcatalog.AgentSpec, requ
 		if logins[a.ID] && !s.terminals.liveAgentLogin(spec.ID, a.ID) {
 			return empty, decision, errors.New("正在确认上一次登录，请稍后重试")
 		}
-		return agentSelection{AgentID: spec.ID, ID: a.ID, GuestID: a.guestID(), Label: a.displayName(), AuthMode: "oauth"}, decision, nil
+		return agentSelection{AgentID: spec.ID, ID: a.ID, GuestID: a.guestID(), Label: a.displayName(), AuthMode: "oauth", LoginMode: a.ProviderLogin}, decision, nil
 	}
 
 	if pool == nil {
@@ -1733,8 +1764,13 @@ func (s *Server) confirmAgentLoginWithLockMode(ctx context.Context, agentID, acc
 					notice = fmt.Sprintf("「%s」已在调度池中，已刷新其隔离登录目录", existing.displayName())
 				}
 			} else {
+				label := snap.suggestedLabel(spec.ShortName + " 账号")
+				if login, ok := spec.Auth.FindProviderLogin(snap.ProviderLogin); ok && login.AccountLabel != "" && snap.Email == "" && snap.Username == "" {
+					// pi keeps no address with the credential: Google 账号, Google 账号 2, …
+					label = pool.unusedLabel(login.AccountLabel)
+				}
 				acc := agentAccount{
-					ID: accountID, Label: snap.suggestedLabel(spec.ShortName + " 账号"),
+					ID: accountID, Label: label,
 					Source: "managed", AuthMode: "oauth", Enabled: true, Status: "ready", Weight: 10, HealthEWMA: 1.0,
 				}
 				applySnapshotToAccount(&acc, snap, now)
@@ -1851,4 +1887,44 @@ func managedAgentTerminalScript(workspace string, spec agentcatalog.AgentSpec, l
 		"CAGE_CLI_PREP_JSON=" + shellescape.Quote(string(payload)) + " " +
 		"CAGE_TERMINAL_COMMAND=" + shellescape.Quote(launchCommand) +
 		" " + shellName + " " + shellArgs + " " + shellescape.Quote(body)
+}
+
+// agentProviderLoginView is one provider sign-in the accounts page offers.
+type agentProviderLoginView struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+}
+
+// agentProviderLogins are the spec's provider sign-ins that the installed
+// CLI reported in the last probe; it reads no guest.
+func (s *Server) agentProviderLogins(spec agentcatalog.AgentSpec) []agentProviderLoginView {
+	views := []agentProviderLoginView{}
+	if len(spec.Auth.ProviderLogins) == 0 {
+		return views
+	}
+	rt := s.cachedAgentRuntime(spec.ID)
+	for _, login := range spec.Auth.ProviderLogins {
+		if rt.Installed && rt.hasLogin(login.ID) {
+			views = append(views, agentProviderLoginView{ID: login.ID, Label: login.Label})
+		}
+	}
+	return views
+}
+
+// agentLoginModeAllowed reports whether a login terminal may start mode: the
+// CLI's plain login, its device login, or a provider sign-in the installed
+// binary reported.
+func (s *Server) agentLoginModeAllowed(spec agentcatalog.AgentSpec, mode string) error {
+	switch mode {
+	case "", "oauth", "device":
+		return nil
+	}
+	login, ok := spec.Auth.FindProviderLogin(mode)
+	if !ok {
+		return fmt.Errorf("%s 不支持这种登录方式", spec.ShortName)
+	}
+	if rt := s.cachedAgentRuntime(spec.ID); !rt.Installed || !rt.hasLogin(mode) {
+		return fmt.Errorf("已安装的 %s 不支持%s，请先安装支持它的版本后点「重新检测」", spec.ShortName, login.Label)
+	}
+	return nil
 }

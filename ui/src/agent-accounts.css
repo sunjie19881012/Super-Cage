@@ -15,10 +15,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 16px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--chrome);
+  padding: 4px 2px 14px;
+  border-bottom: 1px solid var(--line);
 }
 
 .agent-accounts-hero-id {
@@ -30,41 +28,25 @@
 
 .agent-accounts-hero-id h3 {
   margin: 0;
-  font-size: 1.08rem;
-  font-weight: 620;
-  color: var(--strong);
+  color: var(--ink);
+  font-family: var(--font-serif);
+  font-size: var(--fs-section);
+  font-weight: 500;
+  line-height: var(--lh-title);
+  letter-spacing: var(--track-cjk);
 }
 
 .agent-accounts-hero-id p {
-  margin: 2px 0 0;
+  margin: 3px 0 0;
   color: var(--muted);
-  font-size: 0.84rem;
+  font-size: var(--fs-secondary);
 }
 
 .agent-accounts-hero-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-}
-
-.agent-schedule-preview {
-  display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 8px 12px;
-  padding: 11px 14px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--paper);
-  font-size: 0.86rem;
-}
-
-.agent-schedule-preview strong {
-  color: var(--strong);
-}
-
-.agent-schedule-preview span {
-  color: var(--muted);
+  gap: 6px;
 }
 
 .agent-auth-bar {
@@ -77,10 +59,48 @@
 .agent-apikey-form {
   border: 1px solid var(--line);
   border-radius: 12px;
-  background: var(--chrome);
+  background: var(--surface);
   padding: 16px;
   display: grid;
+  gap: 14px;
+}
+
+.agent-account-edit,
+.agent-account-models {
+  display: grid;
   gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.agent-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.agent-form-spacer {
+  flex: 1;
+}
+
+.agent-models-open {
+  justify-self: start;
+}
+
+.agent-account-edit .text-button {
+  color: var(--muted);
+}
+
+.agent-account-edit .text-button.agent-remove {
+  color: var(--danger);
+}
+
+.agent-account-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 .agent-apikey-grid {
@@ -89,15 +109,16 @@
   gap: 10px;
 }
 
-.agent-apikey-form label {
+.agent-apikey-form label,
+.agent-account-edit label {
   display: grid;
   gap: 5px;
-  font-size: 0.84rem;
-  font-weight: 550;
-  color: var(--strong);
+  font-size: var(--fs-caption);
+  font-weight: 500;
+  color: var(--muted);
 }
 
-.agent-apikey-form input,
+.agent-apikey-form input:not([type="checkbox"]),
 .agent-apikey-form .inline-select-trigger,
 .agent-accounts-page input:not([type="checkbox"]),
 .agent-accounts-page .inline-select-trigger {
@@ -116,6 +137,20 @@
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 10px;
   margin-top: 8px;
+}
+
+.agent-scheduling-check {
+  margin-top: 10px;
+}
+
+.agent-scheduling-block {
+  margin-top: 12px;
+}
+
+.agent-scheduling-block > strong {
+  font-size: var(--fs-secondary);
+  font-weight: 500;
+  color: var(--ink);
 }
 
 .agent-pins-list {
@@ -140,7 +175,7 @@
 }
 
 .agent-account-card {
-  padding: 14px 16px 10px;
+  padding: 12px 14px;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--paper);
@@ -156,31 +191,6 @@
 
 .agent-account-card[data-enabled="false"] {
   opacity: 0.72;
-}
-
-.agent-account-metrics {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 14px;
-  font-size: 0.81rem;
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.agent-account-tuning {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--chrome);
-}
-
-.agent-account-tuning label {
-  display: grid;
-  gap: 4px;
-  font-size: 0.78rem;
-  color: var(--muted);
 }
 
 .agent-cooldown-badge {
@@ -210,8 +220,8 @@
 }
 
 .agent-health-badge[data-tier="warn"] {
-  background: color-mix(in srgb, #d97706 14%, var(--paper));
-  color: #b45309;
+  background: color-mix(in srgb, var(--warning) 14%, var(--paper));
+  color: var(--warning);
 }
 
 .agent-health-badge[data-tier="bad"] {
@@ -258,7 +268,7 @@
 }
 
 .agent-quota-row[data-tier="warn"] .agent-quota-fill {
-  background: #d97706;
+  background: var(--warning);
 }
 
 .agent-quota-row[data-tier="high"] .agent-quota-fill {
@@ -433,6 +443,12 @@
   background: var(--surface);
   margin-bottom: 12px;
 }
+.agent-accounts-page .claude-profile-empty p {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: var(--fs-body);
+  color: var(--muted);
+}
 .agent-accounts-page .claude-profile-empty {
   padding: 18px 16px;
   border: 1px dashed var(--line-strong);
@@ -447,4 +463,21 @@
 }
 .agent-terminal-failover-btn:hover {
   background: color-mix(in srgb, var(--error) 20%, transparent) !important;
+}
+.agent-accounts-page .claude-profile-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.agent-accounts-page .claude-profile-meta .claude-profile-email {
+  flex: 1 1 0;
+  min-width: 8rem;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: var(--fs-caption);
 }

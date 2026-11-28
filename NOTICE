@@ -19,6 +19,9 @@ xdg-go/stringprep. Their license texts are included in THIRD_PARTY_LICENSES.
 The root MIT license does not replace these third-party license terms.
 The bundled harness marks' upstream sources and license texts are listed in
 ui/public/harness-marks-notice.txt, which is included in the web UI.
+The model limits table in internal/modellimits is derived from models.dev
+(MIT) with rules ported from magpie (MIT); both notices are in
+internal/modellimits/NOTICE and THIRD_PARTY_LICENSES.
 
 agent-vm
 Copyright (c) 2026 Sylvain Zimmer (MIT, see LICENSE)

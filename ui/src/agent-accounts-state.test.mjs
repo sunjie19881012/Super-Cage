@@ -3,7 +3,14 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { agentAccountsPath, createAgentAccountsSequencer } from "./agent-accounts-state.mjs";
+import {
+  agentAccountsPath,
+  agentInstallSource,
+  agentPackagePath,
+  agentPackageProblem,
+  agentReloginMode,
+  createAgentAccountsSequencer,
+} from "./agent-accounts-state.mjs";
 
 const srcDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -102,4 +109,26 @@ test("agent-accounts.jsx sequences mutate() with load() and preserves workspace"
   seq.beginMutation();
   assert.equal(seq.endMutation(), true);
   assert.equal(seq.endMutation(), false);
+});
+
+test("a local package is named by the guest's pin and checked before upload", () => {
+  const sha = "3f2a1b9c".repeat(8);
+  assert.deepEqual(agentInstallSource({ pinned_sha256: sha, pinned_version: "1.7.0" }),
+    { local: true, sha, label: "本地包 · 3f2a1b9c", version: "1.7.0" });
+  for (const runtime of [undefined, {}, { pinned_sha256: "" }, { pinned_sha256: "xyz" }, { pinned_sha256: sha.toUpperCase() }]) {
+    assert.equal(agentInstallSource(runtime).local, false);
+    assert.equal(agentInstallSource(runtime).label, "官方源");
+  }
+  assert.equal(agentPackagePath("pi", "pi gray#1.tgz"), "/agent-clis/pi/package?name=pi%20gray%231.tgz");
+  assert.equal(agentPackageProblem({ name: "pi-1.7.0.tgz", size: 8 << 20 }), "");
+  assert.match(agentPackageProblem({ name: "pi.zip", size: 10 }), /\.tgz/);
+  assert.match(agentPackageProblem({ name: "pi.tgz", size: 0 }), /空文件/);
+  assert.match(agentPackageProblem({ name: "pi.tgz", size: (64 << 20) + 1 }), /64 MB/);
+  assert.equal(agentPackageProblem(null), "请选择安装包");
+});
+
+test("重新登录 reuses the account's provider sign-in", () => {
+  assert.equal(agentReloginMode({ provider_login: "google-ai-plan" }), "google-ai-plan");
+  assert.equal(agentReloginMode({}), "");
+  assert.equal(agentReloginMode({ provider_login: 3 }), "");
 });

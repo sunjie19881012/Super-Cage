@@ -183,6 +183,7 @@ func (s *Server) detachProjectFolders(folders []string) {
 		}
 		s.setProjectError(folder, nil)
 	}
+	s.forgetProjectGitConfig(folders)
 }
 
 func (s *Server) replaceRemovedWorkspace(removed []string, replacement string) error {

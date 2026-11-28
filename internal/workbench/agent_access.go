@@ -201,7 +201,7 @@ var agentRoutes = []string{
 	"POST /api/clipboard/copy", "POST /api/clipboard/files", "DELETE /api/clipboard/files/{id}",
 	"POST /api/claude-accounts", "POST /api/codex-accounts", "POST /api/vault", "POST /api/vault/browser",
 	"POST /api/agent-clis/install", "POST /api/agent-clis/uninstall", "POST /api/agent-clis/config", "POST /api/agent-clis/custom",
-	"DELETE /api/agent-clis/custom/{id}", "POST /api/agent-clis/{id}/accounts",
+	"DELETE /api/agent-clis/custom/{id}", "POST /api/agent-clis/{id}/accounts", "POST /api/agent-clis/{id}/models", "POST /api/agent-clis/{id}/package",
 	"POST /api/t3code/config", "POST /api/t3code/install", "POST /api/t3code/open", "POST /api/t3code/{action}",
 	"POST /api/magpie/config", "POST /api/magpie/install", "POST /api/magpie/uninstall", "POST /api/magpie/open", "POST /api/magpie/{action}",
 	"POST /api/herdr/config", "POST /api/herdr/install", "POST /api/herdr/uninstall", "POST /api/herdr/{action}", "POST /api/herdr/legacy/uninstall",

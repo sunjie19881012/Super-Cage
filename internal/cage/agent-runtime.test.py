@@ -12,8 +12,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import urllib.request
 
 RUNTIME = Path(__file__).with_name("agent-runtime.py")
 
@@ -2194,6 +2196,1102 @@ class AgentRuntimeTests(unittest.TestCase):
         self.run_rt("orca-uninstall", {"purge_data": True})
         self.assertFalse((self.home / ".local/share/cage/orca/data").exists())
 
+
+
+def load_runtime(home):
+    """The runtime as a module, HOME at home, for what a subprocess cannot
+    reach: a name lookup that hangs, a redirect handler on its own."""
+    import importlib.util
+    from unittest import mock
+    with mock.patch.dict(os.environ, {"HOME": str(home)}):
+        spec = importlib.util.spec_from_file_location("agent_runtime_under_test", RUNTIME)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    return module
+
+
+class _RawServer:
+    """A TCP port that answers with reply once it has read the request, or,
+    with drip, sends a status line and then one byte at a time for good."""
+
+    def __init__(self, reply=b"", drip=0.0):
+        self.hits = 0
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+
+        def talk(conn):
+            try:
+                conn.recv(65536)
+                if drip:
+                    conn.sendall(b"HTTP/1.1 200 OK\r\n")
+                    for _ in range(400):
+                        time.sleep(drip)
+                        conn.sendall(b"X")
+                else:
+                    conn.sendall(reply)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+        def serve():
+            while True:
+                try:
+                    conn, _ = self.sock.accept()
+                except OSError:
+                    return
+                self.hits += 1
+                threading.Thread(target=talk, args=(conn,), daemon=True).start()
+
+        threading.Thread(target=serve, daemon=True).start()
+
+    def close(self):
+        self.sock.close()
+
+
+class _JSONServer:
+    """Fixed JSON answers by path; 404 elsewhere."""
+
+    def __init__(self, routes):
+        import http.server
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                path = self.path.split("?", 1)[0]
+                status, body = routes.get(path, (404, {"error": {"message": "no route"}}))
+                data = json.dumps(body, ensure_ascii=False).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class _ModelProvider:
+    """A local stand-in for vendors' model lists: OpenAI-style (paged),
+    Anthropic and Gemini. Nothing here reaches a real model service."""
+
+    def __init__(self, key="sk-mock-key-1234"):
+        import http.server
+
+        provider = self
+        self.key = key
+        self.hits = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, status, body, headers=()):
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                for name, value in headers:
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                from urllib.parse import parse_qs, urlsplit
+                url = urlsplit(self.path)
+                query = parse_qs(url.query)
+                provider.hits.append((url.path, {k.lower(): v for k, v in self.headers.items()}))
+                if url.path == "/elsewhere/v1/models":
+                    self.send_response(302)
+                    self.send_header("Location", "http://localhost:9/v1/models")
+                    self.end_headers()
+                    return
+                if url.path == "/v1beta/models":
+                    if self.headers.get("x-goog-api-key") != provider.key:
+                        return self.reply(403, {"error": {"message": "API key not valid"}})
+                    if query.get("pageToken") == ["p2"]:
+                        return self.reply(200, {"models": [
+                            {"name": "models/gemini-2.5-pro", "displayName": "Gemini 2.5 Pro", "inputTokenLimit": 1048576,
+                             "outputTokenLimit": 65536, "supportedGenerationMethods": ["generateContent"], "thinking": True}]})
+                    return self.reply(200, {"nextPageToken": "p2", "models": [
+                        {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+                        {"name": "models/gemini-2.5-flash", "displayName": "Gemini 2.5 Flash",
+                         "supportedGenerationMethods": ["generateContent", "countTokens"]}]})
+                if url.path == "/v1/models":
+                    auth = self.headers.get("Authorization", "")
+                    if self.headers.get("anthropic-version"):
+                        if self.headers.get("x-api-key") != provider.key:
+                            return self.reply(401, {"error": {"type": "authentication_error", "message": "invalid x-api-key"}})
+                        return self.reply(200, {"data": [
+                            {"type": "model", "id": "claude-sonnet-4-5", "display_name": "Claude Sonnet 4.5"},
+                            {"type": "model", "id": "claude-haiku-4-5", "display_name": "Claude Haiku 4.5",
+                             "max_input_tokens": 200000, "max_tokens": 64000}],
+                            "has_more": False, "first_id": "claude-sonnet-4-5", "last_id": "claude-haiku-4-5"})
+                    if auth != f"Bearer {provider.key}":
+                        return self.reply(401, {"error": {"message": "Incorrect API key provided"}})
+                    if query.get("after_id") == ["vendor-pro"]:
+                        return self.reply(200, {"object": "list", "has_more": False, "data": [
+                            {"id": "my-coder-128k", "object": "model"},
+                            {"id": "big-out", "context_length": 8192, "max_output_tokens": 65536},
+                            {"id": "tiny-512", "context_length": 512},
+                            {"id": "openai/gpt-image-1", "architecture": {"output_modalities": ["image"]}}]})
+                    return self.reply(200, {"object": "list", "has_more": True, "last_id": "vendor-pro", "data": [
+                        {"id": "text-embedding-3-small", "object": "model"},
+                        {"id": "anthropic/claude-sonnet-4-5", "name": "Anthropic: Claude Sonnet 4.5"},
+                        {"id": "vendor-pro", "display_name": "Vendor Pro", "context_length": 262144, "max_output_tokens": 32768,
+                         "modalities": {"input": ["text", "image"]}, "supported_reasoning_levels": ["low", "high"]}]})
+                return self.reply(404, {"error": {"message": "no route"}})
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class AgentModelListTests(unittest.TestCase):
+    """API key model lists, picks and the CLI configs they are written into."""
+
+    PI = {
+        "id": "pi", "name": "Pi Agent", "binary": "pi",
+        "isolation": {"mode": "env_dir", "env_var": "PI_CODING_AGENT_DIR", "default_config_paths": ["~/.pi/agent"]},
+        "auth": {"api_key_env_vars": ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"]},
+    }
+    CODEX = {
+        "id": "codex", "name": "OpenAI Codex", "binary": "codex",
+        "isolation": {"mode": "env_dir", "env_var": "CODEX_HOME", "default_config_paths": ["~/.codex"]},
+        "auth": {"api_key_env_vars": ["OPENAI_API_KEY"], "base_url_env_var": "OPENAI_BASE_URL", "model_env_var": "OPENAI_MODEL"},
+    }
+    OPENCODE = {
+        "id": "opencode", "name": "OpenCode", "binary": "opencode",
+        "isolation": {"mode": "xdg", "env_var": "OPENCODE_CONFIG_DIR", "extra_env": {"OPENCODE_CONFIG_DIR": "{config}"},
+                      "default_config_paths": ["~/.config/opencode"]},
+        "auth": {"api_key_env_vars": ["OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"], "base_url_env_var": "OPENAI_BASE_URL"},
+    }
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.env = {**os.environ, "HOME": str(self.home), "NO_PROXY": "*", "no_proxy": "*"}
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
+            self.env.pop(name, None)
+        self.mock = _ModelProvider()
+        self.base = f"http://127.0.0.1:{self.mock.port}"
+
+    def tearDown(self):
+        self.mock.close()
+        self.tmp.cleanup()
+
+    def run_rt(self, subcmd, payload, check=True):
+        res = subprocess.run([sys.executable, "-I", str(RUNTIME), subcmd], input=json.dumps(payload), text=True,
+                             capture_output=True, env=self.env, timeout=30)
+        if check and res.returncode != 0:
+            self.fail(f"{subcmd} failed ({res.returncode}): stdout={res.stdout} stderr={res.stderr}")
+        return res
+
+    def account(self, spec, account_id, env_var, base_url, **extra):
+        payload = {"spec": spec, "account_id": account_id, "api_key": self.mock.key, "env_var": env_var,
+                   "base_url": base_url, **extra}
+        return json.loads(self.run_rt("set-api-key", payload).stdout)
+
+    def profile(self, spec, account_id):
+        return self.home / ".local/share/cage/agent-accounts" / spec["id"] / account_id
+
+    def test_openai_list_follows_pages_filters_and_caches(self):
+        account_id = "a" * 24
+        self.account(self.PI, account_id, "OPENROUTER_API_KEY", self.base + "/v1")
+        listed = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id}).stdout)
+        self.assertEqual(listed["protocol"], "openai")
+        self.assertFalse(listed["cached"])
+        self.assertEqual(listed["list_url"], self.base + "/v1/models")
+        self.assertGreater(listed["bytes"], 0)
+        rows = {r["id"]: r for r in listed["rows"]}
+        # the embedding, the image model and nothing else left out; both pages read
+        self.assertEqual(sorted(rows), sorted(["anthropic/claude-sonnet-4-5", "vendor-pro", "my-coder-128k", "big-out", "tiny-512"]))
+        self.assertEqual(rows["vendor-pro"], {"id": "vendor-pro", "name": "Vendor Pro", "context": 262144, "output": 32768,
+                                              "reasoning": True, "images": True})
+        # OpenRouter's "Vendor: Model" names are left to the catalog; nothing filled in here
+        self.assertEqual(rows["anthropic/claude-sonnet-4-5"]["name"], "anthropic/claude-sonnet-4-5")
+        self.assertEqual(rows["anthropic/claude-sonnet-4-5"]["context"], 0)
+        self.assertEqual(rows["tiny-512"]["context"], 512)
+        pages = [path for path, headers in self.mock.hits if path == "/v1/models"]
+        self.assertEqual(len(pages), 2)
+        self.assertNotIn(self.mock.key, json.dumps(listed))
+        cache = self.profile(self.PI, account_id) / "models-cache.json"
+        self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o600)
+
+        again = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id}).stdout)
+        self.assertTrue(again["cached"])
+        self.assertEqual(again["rows"], listed["rows"])
+        self.assertEqual(len([p for p, _ in self.mock.hits if p == "/v1/models"]), 2)
+        fresh = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id, "refresh": True}).stdout)
+        self.assertFalse(fresh["cached"])
+        self.assertEqual(len([p for p, _ in self.mock.hits if p == "/v1/models"]), 4)
+
+    def test_draft_lists_anthropic_and_gemini_with_their_headers(self):
+        # an Anthropic-compatible gateway serves under .../anthropic; the root's /v1/models answers
+        anthropic = json.loads(self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key,
+                                                            "env_var": "OPENAI_API_KEY", "base_url": self.base + "/anthropic"}).stdout)
+        self.assertEqual(anthropic["protocol"], "anthropic")
+        self.assertEqual(anthropic["list_url"], self.base + "/v1/models")
+        self.assertEqual([r["id"] for r in anthropic["rows"]], ["claude-sonnet-4-5", "claude-haiku-4-5"])
+        self.assertEqual(anthropic["rows"][1]["context"], 200000)
+        self.assertEqual(anthropic["rows"][1]["output"], 64000)
+        asked = [h for p, h in self.mock.hits if p == "/v1/models"][-1]
+        self.assertEqual(asked.get("anthropic-version"), "2023-06-01")
+        self.assertEqual(asked.get("x-api-key"), self.mock.key)
+        # a draft keeps nothing on disk
+        self.assertFalse((self.home / ".local/share/cage/agent-accounts").exists())
+
+        gemini = json.loads(self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key,
+                                                         "env_var": "GEMINI_API_KEY", "base_url": self.base + "/v1beta"}).stdout)
+        self.assertEqual(gemini["protocol"], "gemini")
+        self.assertEqual([r["id"] for r in gemini["rows"]], ["gemini-2.5-flash", "gemini-2.5-pro"])
+        self.assertEqual(gemini["rows"][1], {"id": "gemini-2.5-pro", "name": "Gemini 2.5 Pro", "context": 1048576,
+                                             "output": 65536, "reasoning": True, "images": None})
+
+    def test_refusals_name_the_url_and_never_the_key(self):
+        res = self.run_rt("list-models", {"spec": self.PI, "api_key": "sk-wrong-key-0000", "env_var": "OPENAI_API_KEY",
+                                          "base_url": self.base + "/v1"}, check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("HTTP 401", res.stderr)
+        self.assertIn("Incorrect API key provided", res.stderr)
+        self.assertNotIn("sk-wrong-key-0000", res.stderr + res.stdout)
+        moved = self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key, "env_var": "OPENAI_API_KEY",
+                                            "base_url": self.base + "/elsewhere/v1"}, check=False)
+        self.assertNotEqual(moved.returncode, 0)
+        self.assertIn("重定向到其他主机", moved.stderr)
+        nobase = self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key, "env_var": "CUSTOM_KEY"}, check=False)
+        self.assertIn("请先填写 Base URL", nobase.stderr)
+
+    def test_pi_models_json_holds_the_picks_and_their_limits(self):
+        account_id = "b" * 24
+        config = self.profile(self.PI, account_id) / "config"
+        config.mkdir(parents=True)
+        (config / "models.json").write_text(json.dumps({"providers": {"ollama": {"baseUrl": "http://localhost:11434/v1",
+                                                                                   "api": "openai-completions", "models": [{"id": "q"}]}}}))
+        (config / "settings.json").write_text(json.dumps({"theme": "dark", "enabledModels": ["ollama/q"]}))
+        self.account(self.PI, account_id, "OPENROUTER_API_KEY", self.base + "/v1")
+        picks = [
+            {"id": "vendor-pro", "name": "Vendor Pro", "context_window": 262144, "max_tokens": 32768, "reasoning": True, "images": True},
+            {"id": "big-out", "name": "big-out", "context_window": 8192, "max_tokens": 65536, "reasoning": False, "images": False},
+            {"id": "my-local", "name": "my-local", "context_window": 0, "max_tokens": 0, "reasoning": False, "images": False},
+        ]
+        applied = json.loads(self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "models": picks,
+                                                           "model": "vendor-pro"}).stdout)
+        self.assertEqual(applied["model"], "vendor-pro")
+        self.assertEqual(applied["model_count"], 3)
+        doc = json.loads((config / "models.json").read_text())
+        self.assertIn("ollama", doc["providers"])
+        cage = doc["providers"]["cage"]
+        self.assertEqual(cage["baseUrl"], self.base + "/v1")
+        self.assertEqual(cage["api"], "openai-completions")
+        self.assertEqual(cage["apiKey"], "$OPENROUTER_API_KEY")
+        self.assertEqual(cage["models"][0], {"id": "vendor-pro", "name": "Vendor Pro", "reasoning": True,
+                                             "input": ["text", "image"], "contextWindow": 262144, "maxTokens": 32768})
+        self.assertEqual(cage["models"][1]["maxTokens"], 8192)
+        self.assertNotIn("contextWindow", cage["models"][2])
+        self.assertNotIn("maxTokens", cage["models"][2])
+        self.assertNotIn(self.mock.key, json.dumps(doc))
+        settings = json.loads((config / "settings.json").read_text())
+        self.assertEqual(settings["defaultProvider"], "cage")
+        self.assertEqual(settings["defaultModel"], "vendor-pro")
+        self.assertEqual(settings["enabledModels"], ["ollama/q", "cage/vendor-pro"])
+        self.assertEqual(settings["theme"], "dark")
+        self.assertEqual(stat.S_IMODE((config / "models.json").stat().st_mode), 0o600)
+        meta = json.loads(self.run_rt("snapshot", {"spec": self.PI, "account_id": account_id}).stdout)
+        self.assertEqual(meta["model_count"], 3)
+
+        # a new key keeps the picks and writes them again
+        self.run_rt("set-api-key", {"spec": self.PI, "account_id": account_id, "api_key": "sk-rotated-5678",
+                                    "env_var": "OPENROUTER_API_KEY", "base_url": self.base + "/v1", "model": "vendor-pro"})
+        self.assertEqual(len(json.loads((config / "models.json").read_text())["providers"]["cage"]["models"]), 3)
+        # a gateway is OpenAI-compatible unless its address says Anthropic, whatever the variable
+        self.run_rt("update-api-key-meta", {"spec": self.PI, "account_id": account_id, "env_var": "ANTHROPIC_API_KEY",
+                                            "base_url": self.base + "/v1", "model": "vendor-pro"})
+        cage = json.loads((config / "models.json").read_text())["providers"]["cage"]
+        self.assertEqual((cage["api"], cage["baseUrl"], cage["apiKey"]), ("openai-completions", self.base + "/v1", "$ANTHROPIC_API_KEY"))
+        # an Anthropic gateway: the SDK adds /v1 itself
+        self.run_rt("update-api-key-meta", {"spec": self.PI, "account_id": account_id, "env_var": "ANTHROPIC_API_KEY",
+                                            "base_url": self.base + "/anthropic/v1", "model": "big-out"})
+        cage = json.loads((config / "models.json").read_text())["providers"]["cage"]
+        self.assertEqual((cage["api"], cage["baseUrl"], cage["apiKey"]), ("anthropic-messages", self.base + "/anthropic", "$ANTHROPIC_API_KEY"))
+        self.assertEqual(json.loads((config / "settings.json").read_text())["defaultModel"], "big-out")
+        bad = self.run_rt("update-api-key-meta", {"spec": self.PI, "account_id": account_id, "model": "not-picked"}, check=False)
+        self.assertIn("默认模型必须是已选的模型之一", bad.stderr)
+        # a form that leaves the model out keeps the picker's default (the second pick here)
+        kept = json.loads(self.run_rt("update-api-key-meta", {"spec": self.PI, "account_id": account_id, "env_var": "ANTHROPIC_API_KEY",
+                                                               "base_url": self.base + "/v1"}).stdout)
+        self.assertEqual(kept["model"], "big-out")
+        rotated = json.loads(self.run_rt("set-api-key", {"spec": self.PI, "account_id": account_id, "api_key": "sk-rotated-9999",
+                                                          "env_var": "ANTHROPIC_API_KEY", "base_url": self.base + "/v1"}).stdout)
+        self.assertEqual(rotated["model"], "big-out")
+        self.assertEqual(json.loads((config / "settings.json").read_text())["defaultModel"], "big-out")
+
+        # none picked: the block and the defaults it set go, the user's stay
+        self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "models": [], "model": ""})
+        doc = json.loads((config / "models.json").read_text())
+        self.assertEqual(list(doc["providers"]), ["ollama"])
+        settings = json.loads((config / "settings.json").read_text())
+        self.assertNotIn("defaultProvider", settings)
+        self.assertEqual(settings["enabledModels"], ["ollama/q"])
+
+        # a file that doesn't parse is never written over
+        (config / "models.json").write_text("{ not json")
+        broken = self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "models": picks[:1], "model": "vendor-pro"}, check=False)
+        self.assertNotEqual(broken.returncode, 0)
+        self.assertIn("不是有效的 JSON", broken.stderr)
+        self.assertEqual((config / "models.json").read_text(), "{ not json")
+        self.assertEqual(json.loads((self.profile(self.PI, account_id) / "credentials.json").read_text())["models"], [])
+
+    def test_a_gateway_without_a_list_keeps_the_models_typed_by_hand(self):
+        account_id = "e" * 24
+        typed = [{"id": "house-coder", "name": "house-coder"}, {"id": "house-chat", "name": "house-chat"}]
+        self.account(self.PI, account_id, "OPENAI_API_KEY", self.base + "/nolist/v1", models=typed, model="house-chat",
+                     protocol="anthropic")
+        listed = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id}).stdout)
+        self.assertEqual(listed["rows"], [])
+        self.assertIn("HTTP 404", listed["error"])
+        self.assertEqual([m["id"] for m in listed["picks"]], ["house-coder", "house-chat"])
+        self.assertEqual((listed["model"], listed["protocol"]), ("house-chat", "anthropic"))
+        self.assertFalse((self.profile(self.PI, account_id) / "models-cache.json").exists())
+        # 自动 again: the saved protocol goes and the address decides
+        applied = json.loads(self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id,
+                                                           "models": typed, "model": "house-chat", "protocol": ""}).stdout)
+        self.assertEqual(applied["protocol"], "")
+        cage = json.loads((self.profile(self.PI, account_id) / "config/models.json").read_text())["providers"]["cage"]
+        self.assertEqual(cage["api"], "openai-completions")
+        # a draft has nothing to keep: its failure is an error
+        draft = self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key, "env_var": "OPENAI_API_KEY",
+                                            "base_url": self.base + "/nolist/v1"}, check=False)
+        self.assertNotEqual(draft.returncode, 0)
+
+    def test_codex_config_and_opencode_json(self):
+        account_id = "c" * 24
+        config = self.profile(self.CODEX, account_id) / "config"
+        config.mkdir(parents=True)
+        (config / "config.toml").write_text('model = "gpt-5.5"\n\n[projects."/work"]\ntrust_level = "trusted"\n')
+        self.account(self.CODEX, account_id, "OPENAI_API_KEY", self.base + "/v1")
+        picks = [{"id": "vendor-pro", "name": "Vendor Pro", "context_window": 262144, "max_tokens": 32768, "reasoning": True, "images": True}]
+        self.run_rt("apply-models", {"spec": self.CODEX, "account_id": account_id, "models": picks, "model": "vendor-pro"})
+        text = (config / "config.toml").read_text()
+        self.assertIn('model = "vendor-pro"\n', text)
+        self.assertIn("model_context_window = 262144\n", text)
+        self.assertIn('cli_auth_credentials_store = "file"', text)
+        self.assertIn('[projects."/work"]\ntrust_level = "trusted"\n', text)
+        self.assertEqual(text.count("model = "), 1)
+        self.assertLess(text.index("model_context_window"), text.index("[projects"))
+        try:
+            import tomllib
+        except ImportError:
+            tomllib = None
+        if tomllib:
+            parsed = tomllib.loads(text)
+            self.assertEqual((parsed["model"], parsed["model_context_window"]), ("vendor-pro", 262144))
+        profile_env = (self.profile(self.CODEX, account_id) / "profile.env").read_text()
+        self.assertIn("export OPENAI_MODEL=vendor-pro", profile_env)
+        self.run_rt("clear-credentials", {"spec": self.CODEX, "account_id": account_id})
+        text = (config / "config.toml").read_text()
+        self.assertNotIn("model = ", text)
+        self.assertNotIn("model_context_window", text)
+        self.assertIn('[projects."/work"]', text)
+
+        oc_id = "d" * 24
+        self.account(self.OPENCODE, oc_id, "ANTHROPIC_API_KEY", self.base + "/anthropic")
+        self.run_rt("apply-models", {"spec": self.OPENCODE, "account_id": oc_id, "models": picks, "model": "vendor-pro"})
+        oc = json.loads((self.profile(self.OPENCODE, oc_id) / "config/opencode.json").read_text())
+        self.assertEqual(oc["model"], "cage/vendor-pro")
+        provider = oc["provider"]["cage"]
+        self.assertEqual(provider["npm"], "@ai-sdk/anthropic")
+        self.assertEqual(provider["options"], {"baseURL": self.base + "/anthropic/v1", "apiKey": "{env:ANTHROPIC_API_KEY}"})
+        self.assertEqual(provider["models"]["vendor-pro"], {"name": "Vendor Pro",
+                                                             "modalities": {"input": ["text", "image"], "output": ["text"]},
+                                                             "limit": {"context": 262144, "output": 32768}, "reasoning": True})
+
+    def test_cli_configs_are_read_as_the_clis_read_them_and_left_alone_without_picks(self):
+        account_id = "f" * 24
+        config = self.profile(self.PI, account_id) / "config"
+        config.mkdir(parents=True)
+        dotfiles = self.home / "dotfiles"
+        dotfiles.mkdir()
+        # pi 1.7.0 takes a BOM, // comments and trailing commas in models.json
+        models_text = ("﻿// my local models\n{\n  \"providers\": {\n    \"ollama\": {\n"
+                       "      \"baseUrl\": \"http://localhost:11434/v1\", // after a URL\n"
+                       "      /* the api */ \"api\": \"openai-completions\",\n      \"models\": [{\"id\": \"q\"},],\n    },\n  },\n}\n")
+        (dotfiles / "models.json").write_text(models_text, encoding="utf-8")
+        (dotfiles / "models.json").chmod(0o644)
+        (config / "models.json").symlink_to(dotfiles / "models.json")
+        settings_text = "﻿{\"theme\": \"dark\", \"enabledModels\": [\"ollama/q\"]}\n"
+        (config / "settings.json").write_text(settings_text, encoding="utf-8")
+        (config / "settings.json").chmod(0o644)
+
+        def untouched():
+            self.assertTrue((config / "models.json").is_symlink())
+            self.assertEqual((dotfiles / "models.json").read_text(encoding="utf-8"), models_text)
+            self.assertEqual((config / "settings.json").read_text(encoding="utf-8"), settings_text)
+            for path in (dotfiles / "models.json", config / "settings.json"):
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+
+        # no models picked: a key, a new key and a new gateway leave both alone
+        self.account(self.PI, account_id, "OPENAI_API_KEY", self.base + "/v1")
+        untouched()
+        self.run_rt("set-api-key", {"spec": self.PI, "account_id": account_id, "api_key": "sk-rotated-5678",
+                                    "env_var": "OPENAI_API_KEY", "base_url": self.base + "/v1"})
+        self.run_rt("update-api-key-meta", {"spec": self.PI, "account_id": account_id, "base_url": self.base + "/v1",
+                                            "env_var": "OPENROUTER_API_KEY"})
+        untouched()
+
+        # models picked: the files are read as pi reads them; the link stays
+        # a link, its target keeps its mode
+        picks = [{"id": "vendor-pro", "name": "Vendor Pro", "context_window": 262144, "max_tokens": 32768,
+                  "reasoning": True, "images": True}]
+        self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "models": picks, "model": "vendor-pro"})
+        self.assertTrue((config / "models.json").is_symlink())
+        doc = json.loads((dotfiles / "models.json").read_text())
+        self.assertEqual(doc["providers"]["ollama"], {"baseUrl": "http://localhost:11434/v1", "api": "openai-completions",
+                                                      "models": [{"id": "q"}]})
+        self.assertEqual(doc["providers"]["cage"]["apiKey"], "$OPENROUTER_API_KEY")
+        self.assertEqual(stat.S_IMODE((dotfiles / "models.json").stat().st_mode), 0o644)
+        settings = json.loads((config / "settings.json").read_text())
+        self.assertEqual((settings["theme"], settings["enabledModels"]), ("dark", ["ollama/q", "cage/vendor-pro"]))
+        # the same gateway again: nothing changes, nothing is rewritten
+        stamps = [(p.stat().st_mtime_ns, p.stat().st_ino) for p in (dotfiles / "models.json", config / "settings.json")]
+        time.sleep(0.01)
+        self.run_rt("update-api-key-meta", {"spec": self.PI, "account_id": account_id, "base_url": self.base + "/v1"})
+        self.assertEqual([(p.stat().st_mtime_ns, p.stat().st_ino) for p in (dotfiles / "models.json", config / "settings.json")], stamps)
+        # none picked again: the block goes, the link and the user's provider stay
+        self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "models": [], "model": ""})
+        self.assertTrue((config / "models.json").is_symlink())
+        self.assertEqual(list(json.loads((dotfiles / "models.json").read_text())["providers"]), ["ollama"])
+
+        # a linked file whose document empties out holds {}
+        solo = "9" * 24
+        solo_config = self.profile(self.PI, solo) / "config"
+        solo_config.mkdir(parents=True)
+        (dotfiles / "solo.json").write_text("{}\n")
+        (solo_config / "models.json").symlink_to(dotfiles / "solo.json")
+        self.account(self.PI, solo, "OPENAI_API_KEY", self.base + "/v1", models=picks, model="vendor-pro")
+        self.assertIn("cage", json.loads((dotfiles / "solo.json").read_text())["providers"])
+        self.run_rt("apply-models", {"spec": self.PI, "account_id": solo, "models": [], "model": ""})
+        self.assertTrue((solo_config / "models.json").is_symlink())
+        self.assertEqual(json.loads((dotfiles / "solo.json").read_text()), {})
+
+        # OpenCode reads opencode.json as JSONC
+        oc = "8" * 24
+        oc_config = self.profile(self.OPENCODE, oc) / "config"
+        oc_config.mkdir(parents=True)
+        (oc_config / "opencode.json").write_text('{\n  // mine\n  "theme": "system", /* and */\n  "share": "manual",\n}\n')
+        self.account(self.OPENCODE, oc, "OPENAI_API_KEY", self.base + "/v1")
+        self.run_rt("apply-models", {"spec": self.OPENCODE, "account_id": oc, "models": picks, "model": "vendor-pro"})
+        oc_doc = json.loads((oc_config / "opencode.json").read_text())
+        self.assertEqual((oc_doc["theme"], oc_doc["share"], oc_doc["model"]), ("system", "manual", "cage/vendor-pro"))
+
+    def test_redirects_stay_on_https_and_the_typed_host(self):
+        rt = load_runtime(self.home)
+        handler = rt._SameHostRedirects()
+
+        def follow(old, new):
+            request = urllib.request.Request(old, headers={"Authorization": "Bearer sk-x"})
+            return handler.redirect_request(request, None, 302, "Found", {}, new)
+
+        # the host's case and a written default port are the same host
+        self.assertIsNotNone(follow("https://GW.example/v1/models", "https://gw.example:443/v1/models?page=2"))
+        self.assertIsNotNone(follow("http://127.0.0.1:8080/v1/models", "http://127.0.0.1:8080/models"))
+        self.assertIsNotNone(follow("http://localhost:8080/v1/models", "https://localhost:8080/models"))
+        for old, new, why in (
+                ("https://gw.example/v1/models", "http://gw.example/v1/models", "其他主机"),
+                ("https://gw.example/v1/models", "http://gw.example:443/v1/models", "非 HTTPS"),
+                ("https://gw.example/v1/models", "ftp://gw.example/v1/models", "其他主机"),
+                ("https://gw.example/v1/models", "https://gw.example:8443/v1/models", "其他主机"),
+                ("https://gw.example/v1/models", "https://other.example/v1/models", "其他主机"),
+                ("http://127.0.0.1:8080/v1/models", "http://localhost:8080/v1/models", "其他主机")):
+            with self.assertRaises(rt._ModelListError, msg=new) as caught:
+                follow(old, new)
+            self.assertIn(why, str(caught.exception))
+
+    def test_an_answer_that_is_not_http_tries_the_next_url_and_keeps_saved_picks(self):
+        ssh = _RawServer(b"SSH-2.0-OpenSSH_9.6\r\n")
+        self.addCleanup(ssh.close)
+        base = f"http://127.0.0.1:{ssh.port}"
+        res = self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key, "env_var": "OPENAI_API_KEY",
+                                          "base_url": base}, check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("返回的不是有效的 HTTP 响应", res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+        self.assertEqual(ssh.hits, 2, "both URLs of a base without a version were asked")
+        account_id = "7" * 24
+        self.account(self.PI, account_id, "OPENAI_API_KEY", base, models=[{"id": "house-coder"}], model="house-coder")
+        listed = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id}).stdout)
+        self.assertEqual(([m["id"] for m in listed["picks"]], listed["model"]), (["house-coder"], "house-coder"))
+        self.assertIn("返回的不是有效的 HTTP 响应", listed["error"])
+
+    def test_auto_infers_the_format_from_the_address_as_saving_does(self):
+        account_id = "6" * 24
+        self.account(self.PI, account_id, "OPENAI_API_KEY", self.base + "/v1", models=[{"id": "vendor-pro"}],
+                     model="vendor-pro", protocol="anthropic")
+        saved = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id}).stdout)
+        self.assertEqual(saved["protocol"], "anthropic")
+        for auto in ("auto", ""):
+            listed = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id,
+                                                             "protocol": auto, "refresh": True}).stdout)
+            self.assertEqual(listed["protocol"], "openai")
+            self.assertIn("vendor-pro", [r["id"] for r in listed["rows"]])
+        applied = json.loads(self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "protocol": "",
+                                                           "models": [{"id": "vendor-pro"}], "model": "vendor-pro"}).stdout)
+        self.assertEqual(applied["protocol"], "")
+        cage = json.loads((self.profile(self.PI, account_id) / "config/models.json").read_text())["providers"]["cage"]
+        self.assertEqual(cage["api"], "openai-completions")
+
+    def test_listed_rows_follow_the_rules_a_pick_is_saved_by(self):
+        long_name = "名" * 50
+        vendor = _JSONServer({
+            "/v1/models": (200, {"data": [
+                {"id": "ok-model", "display_name": long_name},
+                {"id": "fine", "display_name": "Fine\u0085Name\x7f  too"},
+                {"id": "del\x7fmodel"}, {"id": "c1\u0085model"}, {"id": "tab\tmodel"},
+                {"id": "x" * 129}, {"id": "名" * 43}, {"id": "名" * 42}]}),
+            "/v1beta/models": (200, {"models": [
+                {"name": "models/gem\x7fini", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-ok", "displayName": "G" * 200, "supportedGenerationMethods": ["generateContent"]}]}),
+        })
+        self.addCleanup(vendor.close)
+        listed = json.loads(self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key, "env_var": "OPENAI_API_KEY",
+                                                         "base_url": vendor.base + "/v1"}).stdout)
+        rows = {r["id"]: r for r in listed["rows"]}
+        self.assertEqual(sorted(rows), sorted(["ok-model", "fine", "名" * 42]))
+        self.assertEqual(rows["ok-model"]["name"], "名" * 42)
+        self.assertLessEqual(len(rows["ok-model"]["name"].encode()), 128)
+        self.assertEqual(rows["fine"]["name"], "Fine Name too")
+        gemini = json.loads(self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key, "env_var": "GEMINI_API_KEY",
+                                                         "base_url": vendor.base + "/v1beta"}).stdout)
+        self.assertEqual([(r["id"], r["name"]) for r in gemini["rows"]], [("gemini-ok", "G" * 128)])
+        # a pick that breaks the rules is refused by name
+        account_id = "5" * 24
+        self.account(self.PI, account_id, "OPENAI_API_KEY", self.base + "/v1")
+        for bad, shown in (("a\x7fb", "a\\x7fb"), ("c\u0085d", "c\\x85d"), ("名" * 43, "名名")):
+            res = self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "models": [{"id": bad}],
+                                               "model": bad}, check=False)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn(shown, res.stderr)
+            self.assertIn("最多 128 字节，不能含控制字符", res.stderr)
+
+    def test_codex_top_level_keys_go_at_the_top_or_not_at_all(self):
+        account_id = "4" * 24
+        config = self.profile(self.CODEX, account_id) / "config"
+        config.mkdir(parents=True)
+        text = ('# mine\nmatrix = [\n  [1, 2],\n  [3],\n]\nbanner = """\n[not a table]\n"""\n\n'
+                '[projects."/work"]\ntrust_level = "trusted"\n')
+        (config / "config.toml").write_text(text)
+        self.account(self.CODEX, account_id, "OPENAI_API_KEY", self.base + "/v1")
+        picks = [{"id": "vendor-pro", "name": "Vendor Pro", "context_window": 262144, "max_tokens": 32768}]
+        self.run_rt("apply-models", {"spec": self.CODEX, "account_id": account_id, "models": picks, "model": "vendor-pro"})
+        import tomllib
+        written = (config / "config.toml").read_text()
+        parsed = tomllib.loads(written)
+        self.assertEqual((parsed["model"], parsed["model_context_window"]), ("vendor-pro", 262144))
+        self.assertEqual((parsed["matrix"], parsed["banner"]), ([[1, 2], [3]], "[not a table]\n"))
+        self.assertEqual(parsed["projects"], {"/work": {"trust_level": "trusted"}})
+        self.assertEqual(parsed["cli_auth_credentials_store"], "file")
+        self.assertLess(written.index("model = "), written.index("[projects"))
+
+        # a line inside a multi-line string that reads like the key: writing
+        # would change the string, so nothing is written
+        other = "3" * 24
+        other_config = self.profile(self.CODEX, other) / "config"
+        other_config.mkdir(parents=True)
+        tricky = 'notes = """\nmodel = "inside a string"\n"""\n'
+        (other_config / "config.toml").write_text(tricky)
+        self.account(self.CODEX, other, "OPENAI_API_KEY", self.base + "/v1")
+        res = self.run_rt("apply-models", {"spec": self.CODEX, "account_id": other, "models": picks, "model": "vendor-pro"},
+                          check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("未覆盖", res.stderr)
+        after = (other_config / "config.toml").read_text()
+        self.assertTrue(after.startswith(tricky), after)
+        self.assertEqual(json.loads((self.profile(self.CODEX, other) / "credentials.json").read_text())["models"], [])
+
+    def test_a_closed_way_out_says_so_and_never_outlasts_the_workbench(self):
+        rt = load_runtime(self.home)
+        from unittest import mock
+        failed = socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+        with mock.patch.object(rt.socket, "getaddrinfo", side_effect=failed):
+            with self.assertRaises(rt._ModelListError) as caught:
+                rt.fetch_model_rows("openai", "https://gw.example/v1", "sk-x")
+        self.assertIn("外网可能未放行", str(caught.exception))
+        self.assertNotIn("sk-x", str(caught.exception))
+
+        # a name lookup that hangs, and a peer that drips one byte at a time:
+        # neither is bounded by a request's own timeout
+        rt.MODEL_LIST_DEADLINE = 0.6
+        with mock.patch.object(rt.socket, "getaddrinfo", side_effect=lambda *a, **k: time.sleep(5)):
+            started = time.monotonic()
+            with self.assertRaises(rt._ModelListError) as caught:
+                rt.fetch_model_rows("openai", "https://gw.example/v1", "sk-x")
+            self.assertLess(time.monotonic() - started, 2.0)
+        self.assertIn("获取模型列表超时", str(caught.exception))
+        drip = _RawServer(drip=0.05)
+        self.addCleanup(drip.close)
+        started = time.monotonic()
+        with self.assertRaises(rt._ModelListError) as caught:
+            rt.fetch_model_rows("openai", f"http://127.0.0.1:{drip.port}/v1", "sk-x")
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertIn("获取模型列表超时", str(caught.exception))
+
+        # the workbench says the gate is closed: nothing is asked, a saved
+        # account keeps its picks or its cached list
+        account_id = "2" * 24
+        gateway = "https://gw.example/v1"
+        self.account(self.PI, account_id, "OPENAI_API_KEY", gateway, models=[{"id": "house-coder"}], model="house-coder")
+        offline = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id, "network_paused": True}).stdout)
+        self.assertEqual(([m["id"] for m in offline["picks"]], offline["error"]), (["house-coder"], "外网未放行，无法获取模型列表"))
+        cache = self.profile(self.PI, account_id) / "models-cache.json"
+        cache.write_text(json.dumps({"key": rt._models_cache_key("openai", gateway, self.mock.key),
+                                     "rows": [{"id": "house-coder", "name": "house-coder"}], "list_url": gateway + "/models",
+                                     "fetched_at": 1, "fetch_ms": 5, "bytes": 10}))
+        cached = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id, "network_paused": True}).stdout)
+        self.assertTrue(cached["cached"])
+        self.assertNotIn("error", cached)
+        refreshed = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id, "network_paused": True,
+                                                            "refresh": True}).stdout)
+        self.assertEqual((refreshed["cached"], refreshed["error"]), (True, "外网未放行，列表未刷新"))
+        draft = self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key, "env_var": "OPENAI_API_KEY",
+                                            "base_url": gateway, "network_paused": True}, check=False)
+        self.assertIn("外网未放行，无法获取模型列表", draft.stderr)
+        # a gateway on this guest needs no way out
+        local = json.loads(self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key, "env_var": "OPENAI_API_KEY",
+                                                        "base_url": self.base + "/v1", "network_paused": True}).stdout)
+        self.assertTrue(local["rows"])
+
+    def test_a_base_without_a_version_is_saved_as_the_list_answered_it(self):
+        draft = json.loads(self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key, "env_var": "OPENAI_API_KEY",
+                                                        "base_url": self.base}).stdout)
+        self.assertEqual((draft["list_url"], draft["base_url"]), (self.base + "/v1/models", self.base + "/v1"))
+        versioned = json.loads(self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key, "env_var": "OPENAI_API_KEY",
+                                                            "base_url": self.base + "/v1"}).stdout)
+        self.assertNotIn("base_url", versioned)
+        account_id = "1" * 24
+        before = self.account(self.PI, account_id, "OPENAI_API_KEY", self.base)
+        listed = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id}).stdout)
+        again = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id}).stdout)
+        self.assertEqual((listed["base_url"], again["cached"], again["base_url"]), (self.base + "/v1", True, self.base + "/v1"))
+        picks = [{"id": "vendor-pro", "name": "Vendor Pro", "context_window": 262144, "max_tokens": 32768}]
+        refused = self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "models": picks, "model": "vendor-pro",
+                                               "base_url": "https://elsewhere.example/v1"}, check=False)
+        self.assertIn("只能补上 /v1", refused.stderr)
+        applied = json.loads(self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "models": picks,
+                                                           "model": "vendor-pro", "base_url": self.base + "/v1"}).stdout)
+        self.assertEqual(applied["base_url"], self.base + "/v1")
+        self.assertNotEqual(applied["key_fingerprint"], before["key_fingerprint"])
+        cred = json.loads((self.profile(self.PI, account_id) / "credentials.json").read_text())
+        self.assertEqual((cred["base_url"], cred["key_fingerprint"]), (self.base + "/v1", applied["key_fingerprint"]))
+        cage = json.loads((self.profile(self.PI, account_id) / "config/models.json").read_text())["providers"]["cage"]
+        self.assertEqual(cage["baseUrl"], self.base + "/v1")
+
+    def test_address_rules_google_openai_and_bare_hosts(self):
+        rt = load_runtime(self.home)
+        self.assertEqual(rt._model_protocol("GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/openai"), "openai")
+        self.assertEqual(rt._model_protocol("GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/openai/"), "openai")
+        self.assertEqual(rt._model_protocol("GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta"), "gemini")
+        self.assertEqual(rt._model_list_urls("https://generativelanguage.googleapis.com/v1beta/openai", False),
+                         ["https://generativelanguage.googleapis.com/v1beta/openai/models"])
+        for base in ("https://api", "https://openai", "https://v1", "https://gw:8443/api", "https://anthropic"):
+            urls = rt._model_list_urls(base, base.endswith("anthropic"))
+            self.assertTrue(urls)
+            for url in urls:
+                self.assertEqual(rt._url_origin(url), rt._url_origin(base), url)
+        self.assertEqual(rt._model_list_urls("https://api", False), ["https://api/models", "https://api/v1/models"])
+        self.assertIn("https://gw:8443/v1/models", rt._model_list_urls("https://gw:8443/api", False))
+
+    def test_unpicking_every_model_clears_the_default(self):
+        account_id = "0" * 24
+        picks = [{"id": "vendor-pro", "name": "Vendor Pro"}, {"id": "big-out", "name": "big-out"}]
+        self.account(self.CODEX, account_id, "OPENAI_API_KEY", self.base + "/v1", models=picks, model="big-out")
+        profile = self.profile(self.CODEX, account_id)
+        self.assertIn("export OPENAI_MODEL=big-out", (profile / "profile.env").read_text())
+        cleared = json.loads(self.run_rt("apply-models", {"spec": self.CODEX, "account_id": account_id, "models": [], "model": ""}).stdout)
+        self.assertEqual((cleared["model"], cleared["model_count"]), ("", 0))
+        self.assertEqual(json.loads((profile / "credentials.json").read_text())["model"], "")
+        self.assertNotIn("OPENAI_MODEL", (profile / "profile.env").read_text())
+        self.assertNotIn("model = ", (profile / "config/config.toml").read_text())
+        # a default typed by hand, with nothing ever picked, stays
+        typed = "a1" * 12
+        self.account(self.CODEX, typed, "OPENAI_API_KEY", self.base + "/v1", model="house-model")
+        kept = json.loads(self.run_rt("apply-models", {"spec": self.CODEX, "account_id": typed, "models": [], "model": "",
+                                                        "protocol": "anthropic"}).stdout)
+        self.assertEqual(kept["model"], "house-model")
+
+    def test_pi_scope_matches_ids_with_colons(self):
+        account_id = "b1" * 12
+        config = self.profile(self.PI, account_id) / "config"
+        config.mkdir(parents=True)
+        (config / "settings.json").write_text(json.dumps({"enabledModels": ["ollama/q"]}))
+        self.account(self.PI, account_id, "OPENAI_API_KEY", self.base + "/v1")
+        picks = [{"id": "qwen3:32b", "name": "qwen3:32b"}]
+        for _ in range(2):
+            self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "models": picks, "model": "qwen3:32b"})
+        self.assertEqual(json.loads((config / "settings.json").read_text())["enabledModels"], ["ollama/q", "cage/qwen3:32b"])
+        (config / "settings.json").write_text(json.dumps({"enabledModels": ["ollama/q", "cage/qwen3:32b:high"]}))
+        self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "models": picks, "model": "qwen3:32b"})
+        self.assertEqual(json.loads((config / "settings.json").read_text())["enabledModels"], ["ollama/q", "cage/qwen3:32b:high"])
+
+
+FIXTURES = Path(__file__).with_name("testdata") / "pi-google"
+PI_PACKAGE = "@earendil-works/pi-coding-agent"
+PI_SPEC = {
+    "id": "pi", "name": "Pi Agent", "short_name": "Pi", "binary": "pi", "version_args": ["--version"],
+    "channels": [{"id": "npm-official", "kind": "npm", "label": "npm 官方源", "package": PI_PACKAGE, "recommended": True}],
+    "isolation": {"mode": "env_dir", "env_var": "PI_CODING_AGENT_DIR", "default_config_paths": ["~/.pi/agent"]},
+    "auth": {
+        "methods": ["oauth", "api_key"], "credential_files": ["auth.json", "credentials.json"],
+        "oauth_domains": ["pi.dev", "auth.openai.com", "claude.ai", "accounts.google.com", "github.com"],
+        "provider_logins": [{"id": "google-ai-plan", "label": "Google 官方登录", "plan": "Google AI Ultra",
+                             "args": ["auth", "login", "google-ai-plan"],
+                             "probe": ["auth", "check", "--provider", "google-ai-plan", "--json", "--no-refresh"]}],
+    },
+}
+LOCAL_CHANNEL = {"id": "local-package", "kind": "npm-local", "label": "本地包", "package": PI_PACKAGE}
+
+
+def make_pack(name=PI_PACKAGE, version="1.7.0", text="local-pi", entry="dist/cli.js", extra=None, binary="pi"):
+    """An npm pack file: everything under package/, the CLI linked through bin."""
+    import io
+    import tarfile
+    buf = io.BytesIO()
+    files = [("package.json", json.dumps({"name": name, "version": version, "bin": {binary: entry}}).encode(), 0o644),
+             (entry, f"#!/bin/sh\necho {text} {version}\n".encode(), 0o755)]
+    files += [(rel, data.encode(), 0o644) for rel, data in (extra or {}).items()]
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for rel, data, mode in files:
+            info = tarfile.TarInfo("package/" + rel)
+            info.size, info.mode = len(data), mode
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def install_fake_npm(bin_dir):
+    """The shared fake npm (testdata), run by this Python."""
+    source = (FIXTURES / "fake-npm.py").read_text().split("\n", 1)[1]
+    npm = Path(bin_dir) / "npm"
+    npm.write_text(f"#!{sys.executable}\n" + source)
+    npm.chmod(0o755)
+
+
+class LocalPackageAndProviderLoginTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.bin = self.home / ".local/bin"
+        self.bin.mkdir(parents=True)
+        self.env = {**os.environ, "HOME": str(self.home), "PATH": f"{self.bin}:{os.environ.get('PATH', '')}"}
+        self.packages = self.home / ".local/share/cage/agent-packages/pi"
+
+    def run_rt(self, subcmd, payload=None, args=(), data=None, check=True, env=None):
+        res = subprocess.run([sys.executable, "-I", str(RUNTIME), subcmd, *args],
+                             input=data if data is not None else json.dumps(payload or {}).encode(),
+                             capture_output=True, env=env or self.env, timeout=60)
+        if check and res.returncode != 0:
+            self.fail(f"{subcmd} failed ({res.returncode}): {res.stdout.decode()} {res.stderr.decode()}")
+        return res
+
+    def fake_npm(self):
+        install_fake_npm(self.bin)
+
+    def npm_calls(self):
+        path = self.home / "npm.log"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def stage(self, data, binary="pi"):
+        res = self.run_rt("stage-package", args=("pi", PI_PACKAGE, binary), data=data)
+        return json.loads(res.stdout)
+
+    def assert_clean_slate_reinstall(self):
+        # npm kept the equal version: the program was moved aside, not
+        # uninstalled, and installed once more from what npm just fetched
+        calls = self.npm_calls()
+        self.assertEqual([call[0] for call in calls[-2:]], ["install", "install"])
+        self.assertIn("--prefer-offline", calls[-1])
+        self.assertNotIn("uninstall", [call[0] for call in calls])
+        self.assertEqual(list((self.home / ".local/lib").glob(".cage-keep-*")), [])
+
+    def installed_text(self):
+        return subprocess.run([self.bin / "pi"], capture_output=True, text=True, env=self.env).stdout.strip()
+
+    def test_stage_package_checks_the_file_and_names_it_by_sha256(self):
+        data = make_pack()
+        staged = self.stage(data)
+        self.assertEqual(staged["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual((staged["name"], staged["version"], staged["size"]), (PI_PACKAGE, "1.7.0", len(data)))
+        path = self.packages / f"{staged['sha256']}.tgz"
+        self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.packages.stat().st_mode), 0o700)
+        for bad, reason in ((make_pack(name="left-pad"), "不是 @earendil-works/pi-coding-agent"),
+                            (b"not a gzip file", "npm pack"),
+                            (make_pack(entry="../escape.js"), "入口")):
+            res = self.run_rt("stage-package", args=("pi", PI_PACKAGE, "pi"), data=bad, check=False)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn(reason, res.stderr.decode())
+        self.assertEqual(sorted(p.name for p in self.packages.iterdir()), [path.name])
+
+    def test_local_package_pins_and_only_restore_returns_to_npm(self):
+        self.fake_npm()
+        data = make_pack()
+        sha = self.stage(data)["sha256"]
+        self.run_rt("install", {"spec": PI_SPEC, "channel": LOCAL_CHANNEL, "local": {"sha256": sha}})
+        self.assertEqual(self.installed_text(), "local-pi 1.7.0")
+        pin = json.loads((self.packages / "pinned.json").read_text())
+        self.assertEqual((pin["sha256"], pin["version"], pin["entry"]), (sha, "1.7.0", "dist/cli.js"))
+        self.assertIn(str(self.packages / f"{sha}.tgz"), self.npm_calls()[-1])
+        self.assertIn("--registry=https://registry.npmjs.org", self.npm_calls()[-1])
+        probe = json.loads(self.run_rt("probe-all", {"specs": [PI_SPEC], "force": True}, env={**self.env, "FAKE_PI_PROVIDERS": ""}).stdout)
+        self.assertEqual((probe["agents"]["pi"]["pinned_sha256"], probe["agents"]["pi"]["pinned_version"]), (sha, "1.7.0"))
+
+        refused = self.run_rt("install", {"spec": PI_SPEC, "channel": PI_SPEC["channels"][0]}, check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(f"已钉住本地安装包 {sha[:8]}", refused.stderr.decode())
+        self.assertFalse(any(call[-1].endswith("@latest") for call in self.npm_calls()))
+        self.assertEqual(self.installed_text(), "local-pi 1.7.0")
+
+        for channel in ({"id": "path", "kind": "existing", "label": "PATH"}, {"id": "s", "kind": "script", "label": "脚本", "script_url": "https://pi.dev/install.sh"}):
+            refused = self.run_rt("install", {"spec": PI_SPEC, "channel": channel, "restore": True}, check=False)
+            self.assertIn("只能从 npm 官方源", refused.stderr.decode())
+            self.assertTrue((self.packages / "pinned.json").exists())
+
+        # The registry carries the same version number and npm keeps an equal
+        # version: restore still ends on the registry's program, by content.
+        env = {**self.env, "FAKE_REGISTRY_VERSION": "1.7.0", "FAKE_NPM_KEEP_SAME": "1"}
+        self.run_rt("install", {"spec": PI_SPEC, "channel": PI_SPEC["channels"][0], "restore": True}, env=env)
+        self.assertEqual(self.installed_text(), "registry-pi 1.7.0")
+        self.assert_clean_slate_reinstall()
+        self.assertFalse((self.packages / "pinned.json").exists())
+        self.assertEqual(list(self.packages.glob("*.tgz")), [])
+        probe = json.loads(self.run_rt("probe-all", {"specs": [PI_SPEC], "force": True}, env={**self.env, "FAKE_PI_PROVIDERS": ""}).stdout)
+        self.assertNotIn("pinned_sha256", probe["agents"]["pi"])
+
+    def test_local_package_replaces_an_equal_version_by_content_and_keeps_one_file(self):
+        self.fake_npm()
+        env = {**self.env, "FAKE_REGISTRY_VERSION": "1.7.0", "FAKE_NPM_KEEP_SAME": "1"}
+        self.run_rt("install", {"spec": PI_SPEC, "channel": PI_SPEC["channels"][0]}, env=env)
+        self.assertEqual(self.installed_text(), "registry-pi 1.7.0")
+        first = self.stage(make_pack(text="first-local"))["sha256"]
+        sha = self.stage(make_pack(text="second-local"))["sha256"]
+        self.run_rt("install", {"spec": PI_SPEC, "channel": LOCAL_CHANNEL, "local": {"sha256": sha}}, env=env)
+        self.assertEqual(self.installed_text(), "second-local 1.7.0")
+        self.assert_clean_slate_reinstall()
+        self.assertEqual(sorted(p.name for p in self.packages.glob("*.tgz")), [f"{sha}.tgz"])
+        self.assertNotEqual(first, sha)
+        # A changed file is refused before npm runs.
+        (self.packages / f"{sha}.tgz").write_bytes(make_pack(text="tampered"))
+        res = self.run_rt("install", {"spec": PI_SPEC, "channel": LOCAL_CHANNEL, "local": {"sha256": sha}}, check=False)
+        self.assertIn("sha256 不符", res.stderr.decode())
+        # Uninstalling the pinned package clears the pin.
+        self.run_rt("uninstall", {"spec": PI_SPEC, "channel": LOCAL_CHANNEL})
+        self.assertFalse((self.packages / "pinned.json").exists())
+        self.assertFalse((self.bin / "pi").exists())
+
+    def test_content_check_covers_every_file_not_only_the_entry(self):
+        # pi's gray build shares its CLI entry with the registry's 1.7.0 and
+        # differs in other files: both directions must still swap the program.
+        self.fake_npm()
+        env = {**self.env, "FAKE_REGISTRY_VERSION": "1.7.0", "FAKE_NPM_KEEP_SAME": "1"}
+        self.run_rt("install", {"spec": PI_SPEC, "channel": PI_SPEC["channels"][0]}, env=env)
+        gray = make_pack(text="registry-pi", extra={"dist/google-ai-plan.js": "export const plan = 1\n"})
+        sha = self.stage(gray)["sha256"]
+        self.run_rt("install", {"spec": PI_SPEC, "channel": LOCAL_CHANNEL, "local": {"sha256": sha}}, env=env)
+        installed = self.home / ".local/lib/node_modules" / PI_PACKAGE
+        self.assertTrue((installed / "dist/google-ai-plan.js").is_file())
+        self.assert_clean_slate_reinstall()
+        pin = json.loads((self.packages / "pinned.json").read_text())
+        self.assertEqual((pin["files"], len(pin["content_sha256"])), (2, 64))
+        self.run_rt("install", {"spec": PI_SPEC, "channel": PI_SPEC["channels"][0], "restore": True}, env=env)
+        self.assertFalse((installed / "dist/google-ai-plan.js").exists())
+        self.assertFalse((self.packages / "pinned.json").exists())
+
+    def test_restore_succeeds_when_the_registry_ships_the_same_files(self):
+        # A pack file equal to the registry's copy: restore installs it from
+        # the registry and drops the pin rather than refusing forever.
+        self.fake_npm()
+        env = {**self.env, "FAKE_REGISTRY_VERSION": "1.7.0", "FAKE_NPM_KEEP_SAME": "1"}
+        sha = self.stage(make_pack(text="registry-pi"))["sha256"]
+        self.run_rt("install", {"spec": PI_SPEC, "channel": LOCAL_CHANNEL, "local": {"sha256": sha}}, env=env)
+        self.run_rt("install", {"spec": PI_SPEC, "channel": PI_SPEC["channels"][0], "restore": True}, env=env)
+        self.assertFalse((self.packages / "pinned.json").exists())
+        self.assertEqual(self.installed_text(), "registry-pi 1.7.0")
+
+    def fake_pi(self):
+        pi = self.bin / "pi"
+        shutil.copy(FIXTURES / "fake-pi.py", pi)
+        pi.chmod(0o755)
+        return pi
+
+    def test_provider_login_probe_is_by_capability_and_cached_per_binary(self):
+        pi = self.fake_pi()
+        log = self.home / "pi.log"
+        env = {**self.env, "FAKE_PI_LOG": str(log)}
+        probe = lambda force, extra=None: json.loads(self.run_rt("probe-all", {"specs": [PI_SPEC], "force": force}, env={**env, **(extra or {})}).stdout)["agents"]["pi"]
+        self.assertEqual(probe(False)["logins"], "google-ai-plan")
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["dir_entries"], [])
+        self.assertNotIn(".local/share/cage/agent-accounts", calls[0]["dir"])
+        self.assertFalse(Path(calls[0]["dir"]).exists())
+        self.assertEqual(probe(False)["logins"], "google-ai-plan")
+        self.assertEqual(len(log.read_text().splitlines()), 1, "a warm probe runs no CLI")
+        self.assertNotIn("logins", probe(True, {"FAKE_PI_PROVIDERS": "anthropic"}), "provider_not_found")
+        self.assertNotIn("logins", probe(True, {"FAKE_PI_INVALID": "1"}), "invalid_state proves nothing")
+        self.assertEqual(probe(True)["logins"], "google-ai-plan")
+        count = len(log.read_text().splitlines())
+        time.sleep(0.01)
+        pi.write_text(pi.read_text() + "\n# another build\n")
+        probe(False)
+        self.assertEqual(len(log.read_text().splitlines()), count + 1, "a changed binary is probed again")
+
+    def test_pi_snapshot_names_the_provider_login_without_tokens(self):
+        account = "a" * 24
+        config = self.home / ".local/share/cage/agent-accounts/pi" / account / "config"
+        config.mkdir(parents=True)
+        (config / "auth.json").write_text(json.dumps({"google-ai-plan": {"type": "oauth", "access": "ya29.secret-access", "refresh": "1//secret-refresh", "expires": 1, "dpopKey": {"d": "secret-d"}}}))
+        out = self.run_rt("snapshot", {"spec": PI_SPEC, "account_id": account}).stdout.decode()
+        snap = json.loads(out)
+        self.assertEqual((snap["logged_in"], snap["auth_mode"], snap["provider"], snap["provider_login"], snap["plan"]),
+                         (True, "oauth", "google-ai-plan", "google-ai-plan", "Google AI Ultra"))
+        for secret in ("ya29", "secret-refresh", "secret-d"):
+            self.assertNotIn(secret, out)
+
+    def test_google_login_runs_pis_own_sign_in_through_the_login_browser(self):
+        self.fake_pi()
+        events = self.home / "google.jsonl"
+        mock = subprocess.Popen([sys.executable, str(FIXTURES / "mock-google.py"), "--events", str(events)],
+                                stdout=subprocess.PIPE, text=True)
+        self.addCleanup(mock.wait)
+        self.addCleanup(mock.kill)
+        self.addCleanup(mock.stdout.close)
+        port = json.loads(mock.stdout.readline())["http"]
+        opened = self.home / "opened.json"
+        # The guest's xdg-open is cage-open: it sends the address to the login
+        # browser with the login id and allowed hosts. Here it records them and
+        # plays the browser: the consent page redirects to pi's loopback.
+        browser = self.bin / "xdg-open"
+        browser.write_text(f"""#!{sys.executable}
+import json, os, sys, urllib.request, urllib.error
+class Stay(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+opener = urllib.request.build_opener(Stay)
+try:
+    opener.open(sys.argv[1], timeout=10)
+    location = ""
+except urllib.error.HTTPError as reply:
+    location = reply.headers.get("Location", "")
+status = urllib.request.urlopen(location, timeout=10).status
+json.dump({{"login": os.environ.get("CAGE_CLAUDE_LOGIN", ""), "hosts": os.environ.get("CAGE_LOGIN_ALLOWED_HOSTS", ""),
+           "url": sys.argv[1], "callback": location, "status": status}}, open({str(opened)!r}, "w"))
+""")
+        browser.chmod(0o755)
+        account = "b" * 24
+        env = {**self.env, "FAKE_PI_LOG": str(self.home / "pi.log"),
+               "FAKE_GOOGLE_AUTHORIZE_URL": f"http://127.0.0.1:{port}/o/oauth2/v2/auth",
+               "FAKE_GOOGLE_TOKEN_URL": f"http://127.0.0.1:{port}/token"}
+        res = self.run_rt("login", {"spec": PI_SPEC, "account_id": account, "login_mode": "google-ai-plan"}, env=env)
+        self.assertIn("Logged in to Google AI Ultra plan", res.stdout.decode())
+        seen = json.loads(opened.read_text())
+        self.assertEqual(seen["login"], account)
+        self.assertIn("accounts.google.com", seen["hosts"].split(","))
+        self.assertTrue(seen["callback"].startswith("http://127.0.0.1:"), seen["callback"])
+        self.assertIn("/oauth2callback?", seen["callback"])
+        self.assertEqual(seen["status"], 200)
+        self.assertEqual([e["event"] for e in map(json.loads, events.read_text().splitlines()) if e["ok"]], ["authorize", "token"])
+        calls = [json.loads(line) for line in (self.home / "pi.log").read_text().splitlines()]
+        profile = self.home / ".local/share/cage/agent-accounts/pi" / account
+        self.assertEqual(calls[0]["dir"], str(profile / "config"))
+        auth = profile / "config/auth.json"
+        self.assertEqual(stat.S_IMODE(auth.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((profile / "config").stat().st_mode), 0o700)
+        self.assertFalse((self.home / ".pi/agent/auth.json").exists(), "the default profile stays untouched")
+        snap = json.loads(self.run_rt("snapshot", {"spec": PI_SPEC, "account_id": account}).stdout)
+        self.assertEqual((snap["logged_in"], snap["provider_login"]), (True, "google-ai-plan"))
+        # Another mode still starts the CLI's plain login.
+        other = self.run_rt("login", {"spec": PI_SPEC, "account_id": "c" * 24, "login_mode": "oauth"}, env=env, check=False)
+        self.assertIn("unsupported arguments", other.stderr.decode())
+
+    def test_the_pin_is_probed_without_the_program_and_still_has_a_way_back(self):
+        # a binary name of its own: the probe would find a pi elsewhere on PATH
+        spec = {**PI_SPEC, "binary": "cage-test-pi"}
+        local = {**LOCAL_CHANNEL}
+        self.fake_npm()
+        sha = self.stage(make_pack(binary="cage-test-pi"), binary="cage-test-pi")["sha256"]
+        self.run_rt("install", {"spec": spec, "channel": local, "local": {"sha256": sha}})
+        gone = lambda: (shutil.rmtree(self.home / ".local/lib/node_modules" / PI_PACKAGE), (self.bin / "cage-test-pi").unlink())
+        gone()  # npm rm -g by hand
+        probe = json.loads(self.run_rt("probe-all", {"specs": [spec], "force": True}).stdout)["agents"]["pi"]
+        self.assertEqual((probe["installed"], probe["pinned_sha256"], probe["pinned_version"]), (False, sha, "1.7.0"))
+        refused = self.run_rt("install", {"spec": spec, "channel": spec["channels"][0]}, check=False)
+        self.assertIn("恢复官方源", refused.stderr.decode())
+        # the pinned file again, or the registry with 恢复官方源
+        self.run_rt("install", {"spec": spec, "channel": local, "local": {"sha256": sha}})
+        self.assertEqual(subprocess.run([self.bin / "cage-test-pi"], capture_output=True, text=True).stdout.strip(), "local-pi 1.7.0")
+        gone()
+        registry = {**self.env, "FAKE_REGISTRY_BIN": "cage-test-pi"}
+        self.run_rt("install", {"spec": spec, "channel": spec["channels"][0], "restore": True}, env=registry)
+        self.assertFalse((self.packages / "pinned.json").exists())
+        probe = json.loads(self.run_rt("probe-all", {"specs": [spec], "force": True}, env=registry).stdout)["agents"]["pi"]
+        self.assertTrue(probe["installed"])
+        self.assertNotIn("pinned_sha256", probe)
+
+    def test_a_failed_reinstall_puts_the_program_in_place_back(self):
+        self.fake_npm()
+        env = {**self.env, "FAKE_REGISTRY_VERSION": "1.7.0", "FAKE_NPM_KEEP_SAME": "1"}
+        sha = self.stage(make_pack())["sha256"]
+        self.run_rt("install", {"spec": PI_SPEC, "channel": LOCAL_CHANNEL, "local": {"sha256": sha}}, env=env)
+        # 恢复官方源: npm keeps the equal version, and the clean install
+        # after it fails (the registry went away, or no bin link came out)
+        for mode in ("exit", "nobin"):
+            res = self.run_rt("install", {"spec": PI_SPEC, "channel": PI_SPEC["channels"][0], "restore": True},
+                              env={**env, "FAKE_NPM_FAIL_OFFLINE": mode}, check=False)
+            self.assertNotEqual(res.returncode, 0, mode)
+            self.assertIn("本地包已放回原处，仍保持钉住", res.stderr.decode())
+            self.assertEqual(self.installed_text(), "local-pi 1.7.0")
+            self.assertEqual(json.loads((self.packages / "pinned.json").read_text())["sha256"], sha)
+            self.assertTrue((self.packages / f"{sha}.tgz").is_file())
+            self.assertEqual(list((self.home / ".local/lib").glob(".cage-keep-*")), [])
+        self.run_rt("install", {"spec": PI_SPEC, "channel": PI_SPEC["channels"][0], "restore": True}, env=env)
+        self.assertEqual(self.installed_text(), "registry-pi 1.7.0")
+        # a local package over the registry's equal version, the same way
+        other = self.stage(make_pack(text="second-local"))["sha256"]
+        for mode in ("exit", "nobin"):
+            res = self.run_rt("install", {"spec": PI_SPEC, "channel": LOCAL_CHANNEL, "local": {"sha256": other}},
+                              env={**env, "FAKE_NPM_FAIL_OFFLINE": mode}, check=False)
+            self.assertNotEqual(res.returncode, 0, mode)
+            self.assertIn("已恢复原来的程序", res.stderr.decode())
+            self.assertEqual(self.installed_text(), "registry-pi 1.7.0")
+            self.assertFalse((self.packages / "pinned.json").exists())
+        self.run_rt("install", {"spec": PI_SPEC, "channel": LOCAL_CHANNEL, "local": {"sha256": other}}, env=env)
+        self.assertEqual(self.installed_text(), "second-local 1.7.0")
+
+    def test_an_upload_still_coming_in_is_not_cleaned_away(self):
+        self.fake_npm()
+        self.packages.mkdir(parents=True)
+        incoming = self.packages / ".incoming-abc123.tgz"
+        incoming.write_bytes(b"half a file")
+        first = self.stage(make_pack())["sha256"]
+        self.run_rt("install", {"spec": PI_SPEC, "channel": LOCAL_CHANNEL, "local": {"sha256": first}})
+        self.stage(make_pack(text="second"))
+        self.run_rt("install", {"spec": PI_SPEC, "channel": PI_SPEC["channels"][0], "restore": True})
+        self.assertEqual(incoming.read_bytes(), b"half a file")
+        self.assertEqual(sorted(p.name for p in self.packages.glob("*.tgz") if not p.name.startswith(".")), [])
 
 if __name__ == "__main__":
     unittest.main()

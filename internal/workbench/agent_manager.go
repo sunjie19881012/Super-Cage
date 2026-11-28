@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"os"
@@ -44,6 +46,17 @@ type agentRuntimeState struct {
 	BinaryPath      string `json:"binary_path,omitempty"`
 	Version         string `json:"version,omitempty"`
 	DefaultLoggedIn bool   `json:"default_logged_in,omitempty"`
+	// Logins lists (comma-separated) the provider sign-ins the installed
+	// binary reported (AuthSpec.ProviderLogins), probed once per binary.
+	Logins string `json:"logins,omitempty"`
+	// PinnedSHA256 and PinnedVersion are the guest's pinned local npm pack
+	// file (agent-runtime pinned.json): the one record of the pin.
+	PinnedSHA256  string `json:"pinned_sha256,omitempty"`
+	PinnedVersion string `json:"pinned_version,omitempty"`
+}
+
+func (r agentRuntimeState) hasLogin(id string) bool {
+	return id != "" && slices.Contains(strings.Split(r.Logins, ","), id)
 }
 
 type prerequisiteState struct {
@@ -121,6 +134,10 @@ type agentManager struct {
 	// Test hooks allow deterministic unit tests without an SSH VM.
 	probeHook   func(context.Context, []agentcatalog.AgentSpec, bool) (agentProbeSnapshot, error)
 	runtimeHook func(context.Context, string, any, any) error
+	jobHook     func(context.Context, string, any) error
+	// stageHook runs the guest command that receives a local npm pack file
+	// (its stdin) instead of SSH.
+	stageHook func(ctx context.Context, command string, stdin io.Reader, stderr io.Writer) ([]byte, error)
 }
 
 var agentRuntimeSpec = func() *guestScriptSpec {
@@ -190,6 +207,9 @@ func (s *Server) ensureAgentRuntime(ctx context.Context) error {
 }
 
 func (s *Server) runAgentRuntimeJob(ctx context.Context, subcommand string, input any) error {
+	if hook := s.agentCLIs.jobHook; hook != nil {
+		return hook(ctx, subcommand, input)
+	}
 	payload, err := json.Marshal(input)
 	if err != nil {
 		return err
@@ -669,10 +689,58 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// cachedAgentRuntime is the last probe's view of one agent; it reads no guest.
+func (s *Server) cachedAgentRuntime(id string) agentRuntimeState {
+	s.agentCLIs.mu.Lock()
+	defer s.agentCLIs.mu.Unlock()
+	if !s.agentCLIs.probeAt.IsZero() {
+		return s.agentCLIs.probeCache.Agents[id]
+	}
+	store, _ := s.readAgentStoreLocked()
+	return store.LastProbe[id]
+}
+
+func shortSHA(sum string) string {
+	if len(sum) > 8 {
+		return sum[:8]
+	}
+	return sum
+}
+
+// localPackageChannel reinstalls the pinned npm pack file under the npm
+// channel's package name.
+func localPackageChannel(spec agentcatalog.AgentSpec, sum string) (agentcatalog.InstallChannel, bool) {
+	npm, ok := spec.NPMChannel()
+	if !ok || spec.ID == "claude" {
+		return agentcatalog.InstallChannel{}, false
+	}
+	return agentcatalog.InstallChannel{ID: agentcatalog.LocalPackageChannel, Kind: "npm-local", Label: "本地包 · " + shortSHA(sum), Package: npm.Package}, true
+}
+
+// agentInstallReady refuses an install the environment cannot run now.
+func (s *Server) agentInstallReady(w http.ResponseWriter, network bool) bool {
+	running := s.vmRunning()
+	s.mu.Lock()
+	ready, paused, closing := s.ready, s.networkPaused, s.closing
+	s.mu.Unlock()
+	if closing || !ready || !running {
+		http.Error(w, "请先启动 Cage 环境并等待就绪后再安装 Agent CLI", http.StatusConflict)
+		return false
+	}
+	if paused && network {
+		http.Error(w, "网络已暂停，请先恢复网络连接后再安装或更新 Agent CLI", http.StatusConflict)
+		return false
+	}
+	return true
+}
+
 func (s *Server) installAgentHTTP(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		AgentID string `json:"agent_id"`
 		Channel string `json:"channel"`
+		// Restore installs from the official channel and drops a pinned
+		// local package once that succeeded (恢复官方源).
+		Restore bool `json:"restore"`
 	}
 	if !readJSON(w, r, &in) {
 		return
@@ -682,25 +750,44 @@ func (s *Server) installAgentHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "未找到指定的 Agent CLI", http.StatusNotFound)
 		return
 	}
-	ch, ok := spec.FindChannel(in.Channel)
-	if !ok {
-		http.Error(w, "未找到可用的官方安装渠道", http.StatusBadRequest)
-		return
+	pinned := s.cachedAgentRuntime(spec.ID).PinnedSHA256
+	extra := map[string]any{}
+	var ch agentcatalog.InstallChannel
+	if in.Channel == agentcatalog.LocalPackageChannel {
+		if pinned == "" {
+			http.Error(w, spec.Name+" 没有钉住的本地安装包，请先选择安装包", http.StatusConflict)
+			return
+		}
+		if ch, ok = localPackageChannel(spec, pinned); !ok {
+			http.Error(w, spec.Name+" 没有 npm 安装渠道，不能从本地包安装", http.StatusBadRequest)
+			return
+		}
+		extra["local"] = map[string]string{"sha256": pinned}
+	} else {
+		if ch, ok = spec.FindChannel(in.Channel); !ok {
+			http.Error(w, "未找到可用的官方安装渠道", http.StatusBadRequest)
+			return
+		}
+		if err := agentcatalog.ValidateInstallChannel(ch); err != nil {
+			requestError(w, err)
+			return
+		}
+		// The guest refuses it too (agent-runtime install_agent); this is the
+		// early answer from the last probe.
+		if pinned != "" && !in.Restore && ch.Kind != "existing" {
+			http.Error(w, fmt.Sprintf("%s 已钉住本地安装包 %s；要换回官方源，请点「恢复官方源」", spec.Name, shortSHA(pinned)), http.StatusConflict)
+			return
+		}
+		if in.Restore {
+			// The pin is an npm install; only the npm channel replaces it.
+			if ch.Kind != "npm" {
+				http.Error(w, "恢复官方源只能从 npm 官方源安装", http.StatusBadRequest)
+				return
+			}
+			extra["restore"] = true
+		}
 	}
-	if err := agentcatalog.ValidateInstallChannel(ch); err != nil {
-		requestError(w, err)
-		return
-	}
-	running := s.vmRunning()
-	s.mu.Lock()
-	ready, paused, closing := s.ready, s.networkPaused, s.closing
-	s.mu.Unlock()
-	if closing || !ready || !running {
-		http.Error(w, "请先启动 Cage 环境并等待就绪后再安装 Agent CLI", http.StatusConflict)
-		return
-	}
-	if paused && ch.Kind != "existing" {
-		http.Error(w, "网络已暂停，请先恢复网络连接后再安装或更新 Agent CLI", http.StatusConflict)
+	if !s.agentInstallReady(w, ch.Kind != "existing") {
 		return
 	}
 	// Native guests install their signed CLI kit through component maintenance.
@@ -713,18 +800,35 @@ func (s *Server) installAgentHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "当前 Windows 原生客机暂不支持一键远程安装，请在终端中使用官方命令安装", http.StatusConflict)
 		return
 	}
-	s.agentCLIs.mu.Lock()
-	if store, err := s.loadAgentStoreLocked(); err == nil {
-		cfg := store.Configs[spec.ID]
-		cfg.PreferredChannel = ch.ID
-		store.Configs[spec.ID] = cfg
-		_ = s.saveAgentStoreLocked(store)
+	if ch.ID != agentcatalog.LocalPackageChannel {
+		s.agentCLIs.mu.Lock()
+		if store, err := s.loadAgentStoreLocked(); err == nil {
+			cfg := store.Configs[spec.ID]
+			cfg.PreferredChannel = ch.ID
+			store.Configs[spec.ID] = cfg
+			_ = s.saveAgentStoreLocked(store)
+		}
+		s.agentCLIs.mu.Unlock()
 	}
-	s.agentCLIs.mu.Unlock()
+	message := fmt.Sprintf("正在通过官方渠道安装 %s…", spec.Name)
+	switch {
+	case ch.ID == agentcatalog.LocalPackageChannel:
+		message = fmt.Sprintf("正在用本地包 %s 重装 %s…", shortSHA(pinned), spec.Name)
+	case in.Restore && pinned != "":
+		message = fmt.Sprintf("正在恢复 %s 的官方源…", spec.Name)
+	}
+	s.launchAgentInstall(w, spec, ch, extra, message)
+}
 
+func (s *Server) launchAgentInstall(w http.ResponseWriter, spec agentcatalog.AgentSpec, ch agentcatalog.InstallChannel, extra map[string]any, message string) {
 	s.launch(w, "agent-install", func() error {
-		s.setMessage(fmt.Sprintf("正在通过官方渠道安装 %s…", spec.Name))
-		if err := s.runAgentRuntimeJob(s.operationContext(), "install", map[string]any{"spec": spec, "channel": ch}); err != nil {
+		s.setMessage(message)
+		payload := map[string]any{"spec": spec, "channel": ch}
+		maps.Copy(payload, extra)
+		if err := s.runAgentRuntimeJob(s.operationContext(), "install", payload); err != nil {
+			// A failed job can still have changed the guest (a program put
+			// back, a pin kept): the next read probes again.
+			s.invalidateAgentProbeCache()
 			return fmt.Errorf("安装 %s 失败，请查看操作详情排查网络或依赖问题", spec.Name)
 		}
 		s.invalidateAgentProbeCache()
@@ -735,6 +839,147 @@ func (s *Server) installAgentHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = s.probeAllAgents(s.operationContext(), agentcatalog.All(store.CustomSpecs), true)
 		return nil
 	})
+}
+
+// agentPackageLimit bounds one npm pack file; pi's is about 8 MB.
+const agentPackageLimit = 64 << 20
+
+// installAgentPackageHTTP installs an npm pack file the person chose: the
+// window's file input on the desktop and in a browser alike (uploadFile). The
+// body streams through a sha256 into the guest over the control channel
+// (agent-runtime stage-package, which hashes it again and checks the package
+// name); nothing of it is kept on the host. A job then installs and pins it.
+//
+//	POST /api/agent-clis/{id}/package?name=FILE.tgz   application/octet-stream
+//	  200 Job (kind agent-install); 400 not an npm pack of this agent's package;
+//	  409 environment not ready, network paused or another job; 413 over 64 MB,
+//	  by its length or by what was read; 502 the stream did not reach the guest
+func (s *Server) installAgentPackageHTTP(w http.ResponseWriter, r *http.Request) {
+	spec, _, ok := s.lookupAgentSpec(strings.TrimSpace(r.PathValue("id")))
+	if !ok {
+		http.Error(w, "未找到指定的 Agent CLI", http.StatusNotFound)
+		return
+	}
+	npm, ok := spec.NPMChannel()
+	if !ok || spec.ID == "claude" {
+		http.Error(w, spec.Name+" 没有 npm 安装渠道，不能用本地包安装", http.StatusBadRequest)
+		return
+	}
+	name := r.URL.Query().Get("name")
+	if !browserFileName(name) || !strings.HasSuffix(strings.ToLower(name), ".tgz") {
+		http.Error(w, "请选择 npm pack 生成的 .tgz 安装包", http.StatusBadRequest)
+		return
+	}
+	if r.ContentLength > agentPackageLimit {
+		http.Error(w, "安装包不能超过 64 MB", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if !s.agentInstallReady(w, true) {
+		return
+	}
+	if s.windowsGuest != nil {
+		http.Error(w, "当前 Windows 原生客机暂不支持从本地包安装", http.StatusConflict)
+		return
+	}
+	if s.busy() {
+		http.Error(w, "另一个操作仍在进行，请稍候", http.StatusConflict)
+		return
+	}
+	// A body without a length stops at the limit: the guest then sees a cut
+	// stream, and the reply says why rather than what the guest made of it.
+	body := &overLimitReader{r: http.MaxBytesReader(w, r.Body, agentPackageLimit)}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+	defer cancel()
+	hasher := sha256.New()
+	out, err := s.stageAgentPackage(ctx, spec, npm.Package, io.TeeReader(body, hasher))
+	if body.over {
+		http.Error(w, "安装包不能超过 64 MB", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if err != nil {
+		code := http.StatusBadGateway
+		var rejected agentPackageRejected
+		if errors.As(err, &rejected) {
+			code = http.StatusBadRequest
+		}
+		http.Error(w, err.Error(), code)
+		return
+	}
+	var staged struct {
+		SHA256  string `json:"sha256"`
+		Version string `json:"version"`
+	}
+	sum := hex.EncodeToString(hasher.Sum(nil))
+	if json.Unmarshal(bytes.TrimSpace(out), &staged) != nil || staged.SHA256 != sum {
+		http.Error(w, "安装包送进运行环境后校验不一致（sha256），未安装。请重新选择安装包。", http.StatusBadGateway)
+		return
+	}
+	ch, _ := localPackageChannel(spec, sum)
+	s.launchAgentInstall(w, spec, ch, map[string]any{"local": map[string]string{"sha256": sum}},
+		fmt.Sprintf("正在从本地包安装 %s %s（%s）…", spec.Name, staged.Version, shortSHA(sum)))
+}
+
+// overLimitReader notes that the body ran past http.MaxBytesReader's limit.
+type overLimitReader struct {
+	r    io.Reader
+	over bool
+}
+
+func (o *overLimitReader) Read(p []byte) (int, error) {
+	n, err := o.r.Read(p)
+	var limit *http.MaxBytesError
+	if errors.As(err, &limit) {
+		o.over = true
+	}
+	return n, err
+}
+
+// agentPackageRejectedExitCode is stage-package's exit for a file it refused
+// (agent-runtime PACKAGE_REJECTED_EXIT).
+const agentPackageRejectedExitCode = 3
+
+// agentPackageRejected is the guest's own refusal of a package (not an npm
+// pack, another package, no CLI entry, over 64 MB), as opposed to a stream
+// that never got there or a helper that failed.
+type agentPackageRejected struct{ reason string }
+
+func (e agentPackageRejected) Error() string { return e.reason }
+
+// stageAgentPackage streams body into the guest's private package folder and
+// returns stage-package's reply. A guard exit (helper missing) cannot be
+// retried with the same stream: the request fails and the cache forgets the helper.
+func (s *Server) stageAgentPackage(ctx context.Context, spec agentcatalog.AgentSpec, pkg string, body io.Reader) ([]byte, error) {
+	if err := s.ensureAgentRuntime(ctx); err != nil {
+		return nil, errors.New("无法在运行环境中准备 Agent 辅助程序，请确认环境已启动")
+	}
+	command := s.guestShellScript(agentRuntimeSpec.guardedShellBody(s.guestPythonBinary(), "stage-package", spec.ID, pkg, spec.Binary))
+	var stderr fileControlStderr
+	var out []byte
+	var err error
+	if hook := s.agentCLIs.stageHook; hook != nil {
+		out, err = hook(ctx, command, body, &stderr)
+	} else {
+		cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
+		cmd.Stdin = body
+		cmd.Stderr = &stderr
+		cmd.WaitDelay = 2 * time.Second
+		out, err = cmd.Output()
+	}
+	if err != nil {
+		code := exitCodeOf(err)
+		if code == guestScriptMissingExitCode {
+			s.guestScripts.invalidate(agentRuntimeSpec.cacheKey())
+		}
+		msg := strings.TrimSpace(diagnostics.Redact(string(stderr.data)))
+		if msg != "" && len(msg) <= 240 {
+			if code == agentPackageRejectedExitCode {
+				return nil, agentPackageRejected{msg}
+			}
+			return nil, errors.New(msg)
+		}
+		return nil, errors.New("安装包没有送进运行环境，请确认环境已启动后重试")
+	}
+	return out, nil
 }
 
 func (s *Server) uninstallAgentHTTP(w http.ResponseWriter, r *http.Request) {
@@ -771,6 +1016,12 @@ func (s *Server) uninstallAgentHTTP(w http.ResponseWriter, r *http.Request) {
 		channelID = cfg.PreferredChannel
 	}
 	ch, _ := spec.FindChannel(channelID)
+	if pinned := s.cachedAgentRuntime(spec.ID).PinnedSHA256; pinned != "" {
+		// The pinned package goes with its pin.
+		if local, ok := localPackageChannel(spec, pinned); ok {
+			ch = local
+		}
+	}
 
 	s.launch(w, "agent-uninstall", func() error {
 		s.setMessage(fmt.Sprintf("正在卸载 %s（保留账号与项目数据）…", spec.Name))
