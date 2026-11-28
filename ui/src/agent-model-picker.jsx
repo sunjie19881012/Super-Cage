@@ -44,6 +44,9 @@ export function AgentModelPicker({ agentId, request, initialProtocol = "", disab
     const current = ++ticket.current;
     setLoading(true);
     setError("");
+    // A /v1 base belongs to the list it was found for; a new request (another
+    // interface type, a refresh) must find it again or save the address as typed.
+    setList((prev) => (prev?.base_url ? { ...prev, base_url: "" } : prev));
     try {
       const result = await api(agentModelsPath(agentId), { ...JSON.parse(requestKey), protocol, refresh });
       if (current !== ticket.current) return;
