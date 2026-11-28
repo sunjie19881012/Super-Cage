@@ -1,20 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity,
   ArrowDown,
   ArrowUp,
-  Check,
-  Flame,
+  ChevronDown,
   KeyRound,
+  Layers,
   LoaderCircle,
   LogIn,
-  Pencil,
   Plus,
   RefreshCw,
   Settings,
   ShieldAlert,
-  ShieldCheck,
-  SlidersHorizontal,
   Smartphone,
   TerminalSquare,
   Timer,
@@ -30,13 +26,17 @@ import { useWindowVisibility } from "./window-visibility";
 import "./agent-accounts.css";
 
 const STRATEGY_LABELS = {
-  smart: "智能综合评分（推荐：权重 + 负载 + 额度紧迫度 + 缓存亲和）",
-  balanced: "加权负载均衡（按并发负载比例分配）",
-  sequential: "顺序优先（优先使用排在前面的健康账号）",
-  sticky_project: "同项目强亲和（最大化 Prompt Cache 命中）",
-  quota_first: "额度重置优先（优先消耗即将重置的账号配额）",
-  drain: "即将重置优先（优先用尽临近重置窗口额度）",
+  smart: "智能综合",
+  balanced: "加权负载均衡",
+  sequential: "顺序优先",
+  sticky_project: "同项目亲和",
+  quota_first: "额度重置优先",
+  drain: "即将重置优先",
 };
+
+// The model picker is its own chunk, fetched the first time a form asks
+// for models: nothing of it loads, and no list is fetched, until then.
+const loadModelPicker = () => import("./agent-model-picker");
 
 function formatCooldown(secondsLeft) {
   if (secondsLeft <= 0) return "即将恢复";
@@ -103,6 +103,248 @@ function AgentQuotaMeters({ quota, accentColor, now }) {
   );
 }
 
+function hostOf(url) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url || "";
+  }
+}
+
+function ModelsField({ agentId, request, initialProtocol, disabled, onChange }) {
+  const [Picker, setPicker] = useState(null);
+  const [failed, setFailed] = useState("");
+  useEffect(() => {
+    let live = true;
+    loadModelPicker().then(
+      (mod) => { if (live) setPicker(() => mod.AgentModelPicker); },
+      (e) => { if (live) setFailed(e.message); },
+    );
+    return () => { live = false; };
+  }, []);
+  if (failed) return <div className="error-message" role="alert">{failed}</div>;
+  if (!Picker) return <p className="claude-profile-note"><LoaderCircle size={14} className="spin" /> 正在加载…</p>;
+  return <Picker agentId={agentId} request={request} initialProtocol={initialProtocol} disabled={disabled} onChange={onChange} />;
+}
+
+function EnvVarField({ envVars, value, onChange }) {
+  if (envVars.length === 1) return null;
+  return (
+    <label>
+      环境变量
+      {envVars.length > 1 ? (
+        <InlineSelect aria-label="环境变量" value={value} onValueChange={onChange}>
+          {envVars.map((v) => <option key={v} value={v}>{v}</option>)}
+        </InlineSelect>
+      ) : (
+        <input required value={value} onChange={(e) => onChange(e.target.value)} placeholder="OPENAI_API_KEY" spellCheck="false" />
+      )}
+    </label>
+  );
+}
+
+function AddAPIKeyForm({ spec, busy, submitting, onSubmit, onCancel }) {
+  const envVars = spec.auth?.api_key_env_vars || [];
+  const [label, setLabel] = useState("");
+  const [key, setKey] = useState("");
+  const [envVar, setEnvVar] = useState(envVars[0] || "");
+  const [baseURL, setBaseURL] = useState("");
+  const [modelsOpen, setModelsOpen] = useState(false);
+  const [picked, setPicked] = useState(null);
+  const request = useMemo(
+    () => ({ api_key: key.trim(), base_url: baseURL.trim(), env_var: envVar.trim() }),
+    [key, baseURL, envVar],
+  );
+  // A list belongs to the key and address it was fetched with.
+  const edit = (set) => (value) => { set(value); setModelsOpen(false); setPicked(null); };
+
+  const submit = async (e) => {
+    e.preventDefault();
+    if (!request.api_key) return;
+    const body = { action: "add_api_key", label: label.trim(), ...request };
+    if (modelsOpen && picked) Object.assign(body, { models: picked.models, model: picked.model, protocol: picked.protocol });
+    try {
+      await onSubmit(body);
+    } catch {
+      // The panel shows the error; the form keeps what was typed.
+    }
+  };
+
+  return (
+    <form className="agent-apikey-form" onSubmit={submit} aria-label="添加 API Key">
+      <div className="agent-apikey-grid">
+        <label>
+          名称
+          <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="可选" maxLength={64} />
+        </label>
+        <label>
+          API Key
+          <input
+            required
+            type="password"
+            autoComplete="new-password"
+            value={key}
+            onChange={(e) => edit(setKey)(e.target.value)}
+            placeholder="sk-…"
+          />
+        </label>
+        <EnvVarField envVars={envVars} value={envVar} onChange={edit(setEnvVar)} />
+        <label>
+          Base URL
+          <input
+            value={baseURL}
+            onChange={(e) => edit(setBaseURL)(e.target.value)}
+            placeholder="可选，例如 https://api.example.com/v1"
+            spellCheck="false"
+          />
+        </label>
+      </div>
+      {modelsOpen ? (
+        <ModelsField agentId={spec.id} request={request} disabled={busy} onChange={setPicked} />
+      ) : (
+        <button type="button" className="agent-models-open" disabled={busy || !request.api_key} onClick={() => setModelsOpen(true)}>
+          <Layers size={14} />
+          获取模型
+        </button>
+      )}
+      <div className="agent-form-actions">
+        <button type="button" onClick={onCancel}>取消</button>
+        <button type="submit" className="primary" disabled={busy || !request.api_key}>
+          {submitting ? <LoaderCircle size={14} className="spin" /> : <Plus size={14} />}
+          保存
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function AccountEditForm({ account, spec, isAPIKey, cooling, busy, onMutate, onConfirm, onClose, displayName }) {
+  const envVars = spec.auth?.api_key_env_vars || [];
+  const [label, setLabel] = useState(account.label || "");
+  const [weight, setWeight] = useState(String(account.weight || 10));
+  const [maxConc, setMaxConc] = useState(String(account.max_concurrency || 0));
+  const [group, setGroup] = useState(account.handoff_group || "");
+  const [newKey, setNewKey] = useState("");
+  const [baseURL, setBaseURL] = useState(account.base_url || "");
+  const [envVar, setEnvVar] = useState(account.env_var || envVars[0] || "");
+
+  const save = async (e) => {
+    e.preventDefault();
+    const payload = {
+      action: "update",
+      id: account.id,
+      label: label.trim(),
+      weight: Math.max(1, Math.min(100, Number(weight) || 10)),
+      max_concurrency: Math.max(0, Math.min(64, Number(maxConc) || 0)),
+      handoff_group: group.trim(),
+    };
+    if (isAPIKey) {
+      // The default model and provider are kept as they are; models are picked under 模型.
+      Object.assign(payload, {
+        env_var: envVar.trim() || account.env_var || envVars[0] || "",
+        base_url: baseURL.trim(),
+        model: account.model || "",
+        provider: account.provider || "",
+      });
+      if (newKey.trim()) payload.api_key = newKey.trim();
+    }
+    try {
+      await onMutate(payload);
+      onClose();
+    } catch {
+      // Shown by the panel.
+    }
+  };
+
+  const remove = async () => {
+    if (!await onConfirm({
+      title: `移除 ${displayName}？`,
+      body: isAPIKey ? "将从调度池移除该账号并清理其隔离 API Key 凭证文件。" : "将从调度池移除该账号。客机中的独立登录目录会保留。",
+      confirm: "移除账号",
+    })) return;
+    await onMutate({ action: "remove", id: account.id }).catch(() => {});
+  };
+
+  return (
+    <form className="agent-account-edit" onSubmit={save} aria-label={`${displayName} 的设置`}>
+      <div className="agent-apikey-grid">
+        <label>
+          名称
+          <input aria-label="账号备注" maxLength={64} value={label} onChange={(e) => setLabel(e.target.value)} />
+        </label>
+        <label>
+          权重
+          <input type="number" min={1} max={100} value={weight} onChange={(e) => setWeight(e.target.value)} />
+        </label>
+        <label>
+          并发上限
+          <input type="number" min={0} max={64} value={maxConc} onChange={(e) => setMaxConc(e.target.value)} placeholder="0 为不限" />
+        </label>
+        <label>
+          分组
+          <input maxLength={64} value={group} onChange={(e) => setGroup(e.target.value)} placeholder="可选" />
+        </label>
+        {isAPIKey && (
+          <>
+            <label>
+              新 API Key
+              <input type="password" autoComplete="new-password" value={newKey} onChange={(e) => setNewKey(e.target.value)} placeholder="留空不变" />
+            </label>
+            <label>
+              Base URL
+              <input value={baseURL} onChange={(e) => setBaseURL(e.target.value)} placeholder="可选" spellCheck="false" />
+            </label>
+            <EnvVarField envVars={envVars} value={envVar} onChange={setEnvVar} />
+          </>
+        )}
+      </div>
+      <div className="agent-form-actions">
+        <button
+          type="button"
+          className="text-button"
+          disabled={busy}
+          onClick={() => onMutate(cooling
+            ? { action: "cooldown", id: account.id, cooldown_seconds: -1 }
+            : { action: "cooldown", id: account.id, error_kind: "rate_limit", cooldown_seconds: 300 }).catch(() => {})}
+        >
+          <Timer size={14} />
+          {cooling ? "结束冷却" : "冷却 5 分钟"}
+        </button>
+        <button type="button" className="text-button agent-remove" disabled={busy} onClick={remove}>
+          <Trash2 size={14} />
+          移除
+        </button>
+        <span className="agent-form-spacer" />
+        <button type="button" onClick={onClose}>取消</button>
+        <button type="submit" className="primary" disabled={busy}>保存</button>
+      </div>
+    </form>
+  );
+}
+
+function AccountModels({ spec, account, busy, onMutate, onClose }) {
+  const [picked, setPicked] = useState(null);
+  const request = useMemo(() => ({ account_id: account.id }), [account.id]);
+  const save = async () => {
+    try {
+      await onMutate({ action: "set_models", id: account.id, models: picked.models, model: picked.model, protocol: picked.protocol });
+      onClose();
+    } catch {
+      // Shown by the panel.
+    }
+  };
+  return (
+    <div className="agent-account-models">
+      <ModelsField agentId={spec.id} request={request} initialProtocol={account.protocol || ""} disabled={busy} onChange={setPicked} />
+      <div className="agent-form-actions">
+        <span className="agent-form-spacer" />
+        <button type="button" onClick={onClose}>取消</button>
+        <button type="button" className="primary" disabled={busy || !picked?.touched} onClick={save}>保存</button>
+      </div>
+    </div>
+  );
+}
+
 function AgentAccountCard({
   account,
   index,
@@ -115,126 +357,42 @@ function AgentAccountCard({
   onStartLogin,
   onConfirm,
 }) {
-  const [renaming, setRenaming] = useState(false);
-  const [label, setLabel] = useState(account.label || "");
-  const [tuningOpen, setTuningOpen] = useState(false);
-  const [weight, setWeight] = useState(String(account.weight || 10));
-  const [maxConc, setMaxConc] = useState(String(account.max_concurrency || 0));
-  const [group, setGroup] = useState(account.handoff_group || "");
-  const [newKey, setNewKey] = useState("");
-  const [newBaseURL, setNewBaseURL] = useState(account.base_url || "");
-  const [newModel, setNewModel] = useState(account.model || "");
-  const [newProvider, setNewProvider] = useState(account.provider || "");
-  const [newEnvVar, setNewEnvVar] = useState(account.env_var || spec.auth?.api_key_env_vars?.[0] || "");
-
-  useEffect(() => {
-    setLabel(account.label || "");
-    setWeight(String(account.weight || 10));
-    setMaxConc(String(account.max_concurrency || 0));
-    setGroup(account.handoff_group || "");
-    setNewBaseURL(account.base_url || "");
-    setNewModel(account.model || "");
-    setNewProvider(account.provider || "");
-    setNewEnvVar(account.env_var || spec.auth?.api_key_env_vars?.[0] || "");
-  }, [
-    account.id,
-    account.label,
-    account.weight,
-    account.max_concurrency,
-    account.handoff_group,
-    account.base_url,
-    account.model,
-    account.provider,
-    account.env_var,
-    spec.auth?.api_key_env_vars,
-  ]);
-
+  const [panel, setPanel] = useState("");
   const displayName = account.label || account.email || account.username || account.provider || account.key_hint || `账号 ${index + 1}`;
   const cooldownLeft = (account.cooldown_until || 0) - now;
   const cooling = cooldownLeft > 0;
   const isAPIKey = account.auth_mode === "api_key" || account.source === "api_key";
   const hasHealth = typeof account.health_ewma === "number" && Number.isFinite(account.health_ewma);
-  const healthPct = hasHealth ? Math.round(Math.max(0, Math.min(1, account.health_ewma)) * 100) : 0;
+  const healthPct = hasHealth ? Math.round(Math.max(0, Math.min(1, account.health_ewma)) * 100) : 100;
   const healthTier = healthPct >= 80 ? "good" : healthPct >= 50 ? "warn" : "bad";
-
-  const saveTuning = async (e) => {
-    e.preventDefault();
-    const w = Math.max(1, Math.min(100, Number(weight) || 10));
-    const mc = Math.max(0, Math.min(64, Number(maxConc) || 0));
-    const payload = {
-      action: "update",
-      id: account.id,
-      weight: w,
-      max_concurrency: mc,
-      handoff_group: group.trim(),
-    };
-    if (isAPIKey) {
-      payload.env_var = newEnvVar.trim() || account.env_var || spec.auth?.api_key_env_vars?.[0] || "";
-      payload.base_url = newBaseURL.trim();
-      payload.model = newModel.trim();
-      payload.provider = newProvider.trim();
-      if (newKey.trim()) {
-        payload.api_key = newKey.trim();
-      }
-    }
-    await onMutate(payload);
-    setNewKey("");
-    setTuningOpen(false);
-  };
+  const toggle = (name) => setPanel((open) => (open === name ? "" : name));
+  const details = [
+    account.email && account.email !== displayName && account.email,
+    account.username && account.username !== displayName && `@${account.username}`,
+    !isAPIKey && account.provider,
+    account.key_hint,
+    account.base_url && hostOf(account.base_url),
+    account.model && `默认 ${account.model}`,
+    activeCount > 0 && `${activeCount}${account.max_concurrency > 0 ? ` / ${account.max_concurrency}` : ""} 个终端`,
+    (account.weight || 10) !== 10 && `权重 ${account.weight}`,
+    account.handoff_group && `分组 ${account.handoff_group}`,
+  ].filter(Boolean).join(" · ");
 
   return (
-    <article
-      className="agent-account-card"
-      data-cooling={cooling}
-      data-enabled={account.enabled}
-      aria-label={displayName}
-    >
+    <article className="agent-account-card" data-cooling={cooling} data-enabled={account.enabled} aria-label={displayName}>
       <div className="claude-profile-heading">
         <span className="claude-profile-avatar" style={{ background: `color-mix(in srgb, ${spec.accent_color || "var(--accent)"} 13%, var(--paper))` }}>
           <AgentIcon agentId={spec.id} accountNumber={index + 1} accentColor={spec.accent_color} size={28} />
         </span>
         <div className="claude-profile-identity">
-          {renaming ? (
-            <form
-              className="claude-profile-rename"
-              onSubmit={async (e) => {
-                e.preventDefault();
-                if (!label.trim()) return;
-                await onMutate({ action: "update", id: account.id, label: label.trim() });
-                setRenaming(false);
-              }}
-            >
-              <input
-                autoFocus
-                aria-label="账号备注"
-                maxLength={64}
-                value={label}
-                onChange={(e) => setLabel(e.target.value)}
-              />
-              <button disabled={busy || !label.trim()} aria-label="保存备注"><Check size={15} /></button>
-              <button type="button" disabled={busy} onClick={() => setRenaming(false)}>取消</button>
-            </form>
-          ) : (
-            <div className="claude-profile-name">
-              <h4 title={displayName}>{displayName}</h4>
-              <span className="claude-profile-plan">{isAPIKey ? "API Key" : "OAuth"}</span>
-              {account.plan && <span className="claude-profile-plan">{account.plan}</span>}
-              {account.handoff_group && <span className="claude-profile-plan">分组: {account.handoff_group}</span>}
-              <button
-                type="button"
-                className="icon-button"
-                disabled={busy}
-                aria-label={`修改 ${displayName} 的备注`}
-                onClick={() => { setLabel(account.label || ""); setRenaming(true); }}
-              >
-                <Pencil size={14} />
-              </button>
-            </div>
-          )}
+          <div className="claude-profile-name">
+            <h4 title={displayName}>{displayName}</h4>
+            <span className="claude-profile-plan">{isAPIKey ? "API Key" : account.plan || "OAuth"}</span>
+          </div>
           <div className="claude-profile-meta">
             <span className="claude-profile-status" data-ready={!cooling && account.status === "ready"}>
               {cooling
-                ? `冷却中 · 剩余 ${formatCooldown(cooldownLeft)}`
+                ? `冷却 ${formatCooldown(cooldownLeft)}`
                 : account.status === "ready"
                   ? "就绪"
                   : account.status === "signed_out"
@@ -242,195 +400,89 @@ function AgentAccountCard({
                     : "待检查"}
             </span>
             {cooling && account.last_error_kind && (
-              <span className="agent-cooldown-badge">
-                <ShieldAlert size={12} />
-                {account.last_error_kind}
-              </span>
+              <span className="agent-cooldown-badge"><ShieldAlert size={12} />{account.last_error_kind}</span>
             )}
-            {hasHealth && (
-              <span
-                className="agent-health-badge"
-                data-tier={healthTier}
-                title="实时 EWMA 健康度评分（根据成功调用与限流异常动态衰减恢复）"
-              >
-                <Activity size={11} aria-hidden="true" />
-                健康度 {healthPct}%
-              </span>
+            {healthPct < 100 && (
+              <span className="agent-health-badge" data-tier={healthTier} title="健康度">健康 {healthPct}%</span>
             )}
-            <span className="claude-profile-email">
-              {[
-                account.email && account.email !== displayName && account.email,
-                account.username && account.username !== displayName && `@${account.username}`,
-                account.provider,
-                account.key_hint && `密钥 ${account.key_hint}`,
-                account.base_url,
-                account.model && `模型 ${account.model}`,
-              ].filter(Boolean).join(" · ")}
-            </span>
+            {details && <span className="claude-profile-email" title={details}>{details}</span>}
           </div>
         </div>
-        <label className="check-line claude-participation">
-          <input
-            type="checkbox"
-            aria-label="参与自动调度"
-            checked={account.enabled}
+        <div className="claude-profile-actions">
+          <label className="check-line claude-participation">
+            <input
+              type="checkbox"
+              aria-label="参与自动调度"
+              checked={account.enabled}
+              disabled={busy}
+              onChange={(e) => onMutate({ action: "update", id: account.id, enabled: e.target.checked }).catch(() => {})}
+            />
+            <span className="claude-switch-track" aria-hidden="true" />
+            <span>{account.enabled ? "调度" : "停用"}</span>
+          </label>
+          {isAPIKey && (
+            <button type="button" className="quiet-button" aria-expanded={panel === "models"} disabled={busy} onClick={() => toggle("models")}>
+              <Layers size={14} />
+              {account.model_count > 0 ? `${account.model_count} 个模型` : "模型"}
+            </button>
+          )}
+          {!isAPIKey && account.source !== "default" && account.status === "signed_out" && (
+            <button type="button" className="quiet-button" disabled={busy} onClick={() => onStartLogin?.(spec.id, account.id, "")}>
+              <LogIn size={14} />
+              重新登录
+            </button>
+          )}
+          <button
+            type="button"
+            className="quiet-button claude-icon-action"
+            aria-label="用此账号打开终端"
+            title="用此账号打开终端"
             disabled={busy}
-            onChange={(e) => onMutate({ action: "update", id: account.id, enabled: e.target.checked })}
-          />
-          <span className="claude-switch-track" aria-hidden="true" />
-          <span>{account.enabled ? "自动调度" : "已停用"}</span>
-        </label>
+            onClick={() => onLaunchWithAccount?.(spec.id, account.id)}
+          >
+            <TerminalSquare size={15} />
+          </button>
+          <button
+            type="button"
+            className="quiet-button claude-icon-action"
+            aria-label="检查状态"
+            title="检查状态"
+            disabled={busy}
+            onClick={() => onMutate({ action: "refresh", id: account.id }).catch(() => {})}
+          >
+            <RefreshCw size={15} />
+          </button>
+          <button
+            type="button"
+            className="quiet-button claude-icon-action claude-profile-toggle"
+            aria-expanded={panel === "edit"}
+            aria-label={panel === "edit" ? "收起设置" : "账号设置"}
+            title="账号设置"
+            onClick={() => toggle("edit")}
+          >
+            <ChevronDown size={15} />
+          </button>
+        </div>
       </div>
 
       <AgentQuotaMeters quota={account.quota} accentColor={spec.accent_color} now={now} />
 
-      <div className="agent-account-metrics">
-        <span>活跃终端：{activeCount || 0}{account.max_concurrency > 0 ? ` / ${account.max_concurrency}` : ""}</span>
-        <span>调度权重：{account.weight || 10}</span>
-        <span>累计调度：{account.total_allocations || 0} 次</span>
-        {account.source === "default" && <span>来源：默认环境目录</span>}
-      </div>
-
-      {tuningOpen && (
-        <form className="agent-account-tuning" onSubmit={saveTuning}>
-          <label>
-            调度权重 (1-100)
-            <input type="number" min={1} max={100} value={weight} onChange={(e) => setWeight(e.target.value)} />
-          </label>
-          <label>
-            并发上限 (0=不限)
-            <input type="number" min={0} max={64} value={maxConc} onChange={(e) => setMaxConc(e.target.value)} />
-          </label>
-          <label>
-            账号分组名（可用于项目绑定）
-            <input maxLength={64} value={group} onChange={(e) => setGroup(e.target.value)} placeholder="例如 team-pro" />
-          </label>
-          {isAPIKey && (
-            <>
-              <label>
-                轮换 API Key（留空保持原密钥）
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  value={newKey}
-                  onChange={(e) => setNewKey(e.target.value)}
-                  placeholder="留空不改，输入新密钥可替换"
-                />
-              </label>
-              <label>
-                Base URL（可选）
-                <input value={newBaseURL} onChange={(e) => setNewBaseURL(e.target.value)} placeholder="https://..." spellCheck="false" />
-              </label>
-              <label>
-                默认模型（可选）
-                <input value={newModel} onChange={(e) => setNewModel(e.target.value)} placeholder="例如 o3" spellCheck="false" />
-              </label>
-              <label>
-                供应商标识（可选）
-                <input value={newProvider} onChange={(e) => setNewProvider(e.target.value)} placeholder="例如 OpenRouter / Azure" />
-              </label>
-              {(spec.auth?.api_key_env_vars?.length || 0) > 1 && (
-                <label>
-                  注入环境变量名
-                  <InlineSelect
-                    aria-label="注入环境变量名"
-                    value={newEnvVar}
-                    onValueChange={setNewEnvVar}
-                  >
-                    {spec.auth.api_key_env_vars.map((v) => (
-                      <option key={v} value={v}>{v}</option>
-                    ))}
-                  </InlineSelect>
-                </label>
-              )}
-            </>
-          )}
-          <div style={{ gridColumn: "1 / -1", display: "flex", gap: 8, justifyContent: "flex-end" }}>
-            <button type="button" onClick={() => setTuningOpen(false)}>取消</button>
-            <button type="submit" className="primary" disabled={busy}>保存参数</button>
-          </div>
-        </form>
+      {panel === "edit" && (
+        <AccountEditForm
+          account={account}
+          spec={spec}
+          isAPIKey={isAPIKey}
+          cooling={cooling}
+          busy={busy}
+          onMutate={onMutate}
+          onConfirm={onConfirm}
+          onClose={() => setPanel("")}
+          displayName={displayName}
+        />
       )}
-
-      <div className="claude-profile-actions">
-        <button
-          type="button"
-          className="quiet-button"
-          disabled={busy}
-          onClick={() => onLaunchWithAccount?.(spec.id, account.id)}
-        >
-          <TerminalSquare size={14} />
-          用此账号打开终端
-        </button>
-        <button
-          type="button"
-          className="quiet-button"
-          disabled={busy}
-          onClick={() => setTuningOpen((v) => !v)}
-        >
-          <SlidersHorizontal size={14} />
-          {tuningOpen ? "收起权重与分组" : "权重 / 并发 / 分组"}
-        </button>
-        {cooling ? (
-          <button
-            type="button"
-            className="quiet-button"
-            disabled={busy}
-            onClick={() => onMutate({ action: "cooldown", id: account.id, cooldown_seconds: -1 })}
-          >
-            <ShieldCheck size={14} />
-            立即恢复健康
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="quiet-button"
-            disabled={busy}
-            onClick={() => onMutate({ action: "cooldown", id: account.id, error_kind: "rate_limit", cooldown_seconds: 300 })}
-          >
-            <Flame size={14} />
-            标记限流冷却 (5m)
-          </button>
-        )}
-        {!isAPIKey && account.source !== "default" && (
-          <button
-            type="button"
-            className="quiet-button"
-            disabled={busy}
-            onClick={() => onStartLogin?.(spec.id, account.id, "")}
-          >
-            <LogIn size={14} />
-            重新登录
-          </button>
-        )}
-        <button
-          type="button"
-          className="quiet-button"
-          disabled={busy}
-          onClick={() => onMutate({ action: "refresh", id: account.id })}
-        >
-          <RefreshCw size={14} />
-          检查状态
-        </button>
-        <button
-          type="button"
-          className="text-button"
-          disabled={busy}
-          onClick={async () => {
-            if (!await onConfirm({
-              title: `移除 ${displayName}？`,
-              body: isAPIKey
-                ? "将从调度池移除该账号并清理其隔离 API Key 凭证文件。"
-                : "将从调度池移除该账号。客机中的独立登录目录会保留。",
-              confirm: "移除账号",
-            })) return;
-            await onMutate({ action: "remove", id: account.id });
-          }}
-        >
-          <Trash2 size={14} />
-          移除
-        </button>
-      </div>
+      {panel === "models" && (
+        <AccountModels spec={spec} account={account} busy={busy} onMutate={onMutate} onClose={() => setPanel("")} />
+      )}
     </article>
   );
 }
@@ -456,16 +508,6 @@ export function AgentAccountsPanel({
   const [showAPIKeyForm, setShowAPIKeyForm] = useState(false);
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
 
-  const [keyLabel, setKeyLabel] = useState("");
-  const [apiKeyValue, setApiKeyValue] = useState("");
-  const [keyEnvVar, setKeyEnvVar] = useState("");
-  const [keyBaseURL, setKeyBaseURL] = useState("");
-  const [keyModel, setKeyModel] = useState("");
-  const [keyProvider, setKeyProvider] = useState("");
-  const [keyWeight, setKeyWeight] = useState("10");
-  const [keyMaxConc, setKeyMaxConc] = useState("0");
-  const [keyGroup, setKeyGroup] = useState("");
-
   const [sequencer] = useState(() => createAgentAccountsSequencer());
   const mounted = useRef(true);
   useEffect(() => {
@@ -481,7 +523,6 @@ export function AgentAccountsPanel({
       if (sequencer.isCurrent(req)) {
         setState(result);
         setError("");
-        setKeyEnvVar((prev) => prev || result.agent?.auth?.api_key_env_vars?.[0] || "");
       }
     } catch (e) {
       if (sequencer.isCurrent(req)) setError(e.message);
@@ -529,32 +570,9 @@ export function AgentAccountsPanel({
     }
   };
 
-  const addAPIKey = async (e) => {
-    e.preventDefault();
-    if (!apiKeyValue.trim()) return;
-    try {
-      await mutate({
-        action: "add_api_key",
-        label: keyLabel.trim(),
-        api_key: apiKeyValue.trim(),
-        env_var: keyEnvVar.trim(),
-        base_url: keyBaseURL.trim(),
-        model: keyModel.trim(),
-        provider: keyProvider.trim(),
-        weight: Math.max(1, Math.min(100, Number(keyWeight) || 10)),
-        max_concurrency: Math.max(0, Math.min(64, Number(keyMaxConc) || 0)),
-        handoff_group: keyGroup.trim(),
-      });
-      setApiKeyValue("");
-      setKeyLabel("");
-      setKeyBaseURL("");
-      setKeyModel("");
-      setKeyProvider("");
-      setKeyGroup("");
-      setShowAPIKeyForm(false);
-    } catch {
-      // Error is displayed via state.
-    }
+  const addAPIKey = async (body) => {
+    await mutate(body);
+    setShowAPIKeyForm(false);
   };
 
   const spec = state?.agent;
@@ -577,13 +595,13 @@ export function AgentAccountsPanel({
     const target = index + delta;
     if (target < 0 || target >= next.length) return;
     [next[index], next[target]] = [next[target], next[index]];
-    await mutate({ action: "scheduling", scheduling: schedulingBase, order: next });
+    await mutate({ action: "scheduling", scheduling: schedulingBase, order: next }).catch(() => {});
   };
 
   if (loading && !state) {
     return (
       <div className="agent-accounts-page">
-        <p className="claude-profile-note"><LoaderCircle size={15} className="spin" /> 正在加载账号与调度信息…</p>
+        <p className="claude-profile-note"><LoaderCircle size={15} className="spin" /> 正在加载…</p>
       </div>
     );
   }
@@ -597,275 +615,59 @@ export function AgentAccountsPanel({
   }
 
   const methods = spec.auth?.methods || [];
+  const next = preview?.account_id ? `下次使用 ${preview.label}` : accounts.length ? preview?.reason || "暂无可用账号" : "";
 
   return (
     <div className="agent-accounts-page">
       <section className="agent-accounts-hero" aria-label={`${spec.name} 概览`}>
         <div className="agent-accounts-hero-id">
-          <AgentIcon agentId={spec.id} glyph={spec.glyph} accentColor={spec.accent_color} size={38} />
+          <AgentIcon agentId={spec.id} glyph={spec.glyph} accentColor={spec.accent_color} size={34} />
           <div>
-            <h3>{spec.name} 账号与智能调度</h3>
-            <p>
-              启动命令：<code>{state.launch_command}</code> · 共 {accounts.length} 个已管理账号
-            </p>
+            <h3>{spec.name}</h3>
+            <p title={preview?.reason || undefined}>{[`${accounts.length} 个账号`, next].filter(Boolean).join(" · ")}</p>
           </div>
         </div>
         <div className="agent-accounts-hero-actions">
-          <button
-            type="button"
-            className="primary"
-            disabled={!running || busy}
-            onClick={() => onLaunchAgent?.(spec.id, "")}
-          >
+          <button type="button" className="primary" disabled={!running || busy} onClick={() => onLaunchAgent?.(spec.id, "")}>
             <TerminalSquare size={15} />
-            新建 {spec.short_name} 终端
+            新建终端
           </button>
-          <button type="button" onClick={() => onOpenSettings?.()}>
-            <Settings size={15} />
-            终端与安装设置
+          <button type="button" className="icon-button" aria-label="终端与安装设置" title="终端与安装设置" onClick={() => onOpenSettings?.()}>
+            <Settings size={16} />
           </button>
-          <button type="button" disabled={loading || busy} onClick={() => load(true)} title="刷新账号状态与配额">
-            <RefreshCw size={15} className={loading ? "spin" : undefined} />
+          <button type="button" className="icon-button" aria-label="刷新账号状态" title="刷新账号状态" disabled={loading || busy} onClick={() => load(true)}>
+            <RefreshCw size={16} className={loading ? "spin" : undefined} />
           </button>
         </div>
       </section>
 
-      <div className="agent-schedule-preview" role="status">
-        <strong>下次新建终端调度预测：</strong>
-        {preview?.account_id ? (
-          <>
-            <span className="agent-pill agent-pill--ok">{preview.label}</span>
-            <span>{preview.reason}</span>
-          </>
-        ) : (
-          <span>{accounts.length === 0 ? "尚未添加多账号，将使用环境默认登录。" : preview?.reason || "暂无可用健康账号"}</span>
-        )}
-      </div>
-
-      {state.login_notice && (
-        <p className="claude-profile-note" role="status">{state.login_notice}</p>
-      )}
+      {state.login_notice && <p className="claude-profile-note" role="status">{state.login_notice}</p>}
       {error && <div className="error-message" role="alert">{error}</div>}
 
       <div className="agent-auth-bar">
         {methods.includes("oauth") && (
-          <button
-            type="button"
-            className="primary"
-            disabled={!running || busy}
-            onClick={() => onStartLogin?.(spec.id, "", "")}
-          >
+          <button type="button" disabled={!running || busy} onClick={() => onStartLogin?.(spec.id, "", "")}>
             <LogIn size={15} />
-            浏览器 OAuth 登录新账号
+            登录新账号
           </button>
         )}
         {methods.includes("device_code") && (
-          <button
-            type="button"
-            disabled={!running || busy}
-            onClick={() => onStartLogin?.(spec.id, "", "device")}
-          >
+          <button type="button" disabled={!running || busy} onClick={() => onStartLogin?.(spec.id, "", "device")}>
             <Smartphone size={15} />
-            设备码登录新账号
+            设备码登录
           </button>
         )}
         {methods.includes("api_key") && (
-          <button
-            type="button"
-            aria-expanded={showAPIKeyForm}
-            disabled={!running || busy}
-            onClick={() => setShowAPIKeyForm((v) => !v)}
-          >
+          <button type="button" aria-expanded={showAPIKeyForm} disabled={!running || busy} onClick={() => setShowAPIKeyForm((v) => !v)}>
             <KeyRound size={15} />
-            {showAPIKeyForm ? "收起 API Key 表单" : "添加 API Key / 自定义网关"}
+            添加 API Key
           </button>
         )}
       </div>
 
       {showAPIKeyForm && (
-        <form className="agent-apikey-form" onSubmit={addAPIKey}>
-          <div className="agent-apikey-grid">
-            <label>
-              账号备注名称
-              <input
-                value={keyLabel}
-                onChange={(e) => setKeyLabel(e.target.value)}
-                placeholder={`例如 ${spec.short_name} 公司 Key`}
-                maxLength={64}
-              />
-            </label>
-            <label>
-              API Key（仅写入客机 0600 隔离文件，不落盘主机配置）
-              <input
-                required
-                type="password"
-                autoComplete="new-password"
-                value={apiKeyValue}
-                onChange={(e) => setApiKeyValue(e.target.value)}
-                placeholder="sk-..."
-              />
-            </label>
-            <label>
-              注入环境变量名
-              {(spec.auth?.api_key_env_vars?.length || 0) > 1 ? (
-                <InlineSelect
-                  aria-label="注入环境变量名"
-                  value={keyEnvVar}
-                  onValueChange={setKeyEnvVar}
-                >
-                  {spec.auth.api_key_env_vars.map((v) => (
-                    <option key={v} value={v}>{v}</option>
-                  ))}
-                </InlineSelect>
-              ) : (
-                <input
-                  required
-                  value={keyEnvVar}
-                  onChange={(e) => setKeyEnvVar(e.target.value)}
-                  placeholder="OPENAI_API_KEY"
-                  spellCheck="false"
-                />
-              )}
-            </label>
-            <label>
-              自定义 Base URL（可选，支持企业网关）
-              <input
-                value={keyBaseURL}
-                onChange={(e) => setKeyBaseURL(e.target.value)}
-                placeholder="https://api.example.com/v1"
-                spellCheck="false"
-              />
-            </label>
-            <label>
-              默认模型（可选）
-              <input
-                value={keyModel}
-                onChange={(e) => setKeyModel(e.target.value)}
-                placeholder="留空跟随 CLI 默认"
-                spellCheck="false"
-              />
-            </label>
-            <label>
-              供应商标识（可选）
-              <input
-                value={keyProvider}
-                onChange={(e) => setKeyProvider(e.target.value)}
-                placeholder="例如 OpenRouter / Azure"
-              />
-            </label>
-            <label>
-              调度权重 (1-100)
-              <input type="number" min={1} max={100} value={keyWeight} onChange={(e) => setKeyWeight(e.target.value)} />
-            </label>
-            <label>
-              最大并发终端数 (0=不限)
-              <input type="number" min={0} max={64} value={keyMaxConc} onChange={(e) => setKeyMaxConc(e.target.value)} />
-            </label>
-            <label>
-              账号分组（可选）
-              <input value={keyGroup} onChange={(e) => setKeyGroup(e.target.value)} placeholder="例如 prod" maxLength={64} />
-            </label>
-          </div>
-          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-            <button type="button" onClick={() => setShowAPIKeyForm(false)}>取消</button>
-            <button type="submit" className="primary" disabled={busy || !apiKeyValue.trim()}>
-              {submitting ? <LoaderCircle size={14} className="spin" /> : <Plus size={14} />}
-              安全保存并加入调度池
-            </button>
-          </div>
-        </form>
+        <AddAPIKeyForm spec={spec} busy={busy} submitting={submitting} onSubmit={addAPIKey} onCancel={() => setShowAPIKeyForm(false)} />
       )}
-
-      <details className="claude-scheduling">
-        <summary>调度设置 · {launchModeLabel(scheduling.mode, STRATEGY_LABELS)}</summary>
-        <div className="agent-scheduling-grid">
-          <LaunchAccountPolicy scheduling={scheduling} accounts={accounts} enabled={state.scheduling_api >= 1}
-            busy={busy} label="自动调度策略" legacyModes={STRATEGY_LABELS} change={body => mutate(body).catch(() => {})} />
-          <label>
-            同项目缓存亲和窗口
-            <InlineSelect
-              aria-label="同项目缓存亲和窗口"
-              value={String(scheduling.project_affinity_minutes ?? 120)}
-              disabled={busy}
-              onValueChange={(val) => mutate({
-                action: "scheduling",
-                scheduling: { ...schedulingBase, project_affinity_minutes: Number(val) },
-              })}
-            >
-              <option value="0">关闭项目亲和</option>
-              <option value="15">15 分钟</option>
-              <option value="30">30 分钟</option>
-              <option value="120">2 小时（推荐）</option>
-              <option value="360">6 小时</option>
-              <option value="1440">24 小时</option>
-            </InlineSelect>
-          </label>
-        </div>
-
-        <label className="check-line" style={{ marginTop: 10 }}>
-          <input
-            type="checkbox"
-            checked={scheduling.auto_cooldown !== false}
-            disabled={busy}
-            onChange={(e) => mutate({
-              action: "scheduling",
-              scheduling: { ...schedulingBase, auto_cooldown: e.target.checked },
-            })}
-          />
-          启用自动熔断冷却保护（限流/异常账号自动避让，指数退避后半开探测恢复）
-        </label>
-
-        {accounts.length > 1 && (
-          <div style={{ marginTop: 12 }}>
-            <strong style={{ fontSize: "0.84rem" }}>账号优先级顺序（用于顺序策略与同分决胜）</strong>
-            <div className="claude-account-order">
-              {accounts.map((a, idx) => (
-                <div key={a.id}>
-                  <span>{idx + 1}. {a.label || a.email || a.username || a.key_hint || a.id}</span>
-                  <button type="button" className="icon-button" disabled={busy || idx === 0} aria-label="上移" onClick={() => moveOrder(idx, -1)}>
-                    <ArrowUp size={14} />
-                  </button>
-                  <button type="button" className="icon-button" disabled={busy || idx === accounts.length - 1} aria-label="下移" onClick={() => moveOrder(idx, 1)}>
-                    <ArrowDown size={14} />
-                  </button>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {pinWorkspaces.length > 0 && accounts.length > 0 && (
-          <div className="agent-pins-list">
-            <strong style={{ fontSize: "0.84rem" }}>项目专属绑定（优先级高于全局策略）</strong>
-            {pinWorkspaces.map((ws) => {
-              const currentPin = scheduling.project_pins?.[ws] || "";
-              return (
-                <div key={ws} className="agent-pin-row">
-                  <span title={ws}>{projectName(ws, projectGroups)}</span>
-                  <InlineSelect
-                    aria-label={`${projectName(ws, projectGroups)} 绑定账号`}
-                    value={currentPin}
-                    disabled={busy}
-                    onValueChange={(pinTarget) => mutate({ action: "pin_project", workspace: ws, pin_target: pinTarget })}
-                  >
-                    <option value="">跟随自动调度</option>
-                    {accounts.map((a) => (
-                      <option key={a.id} value={`account:${a.id}`}>
-                        绑定账号：{a.label || a.email || a.username || a.key_hint}
-                      </option>
-                    ))}
-                    {groups.map((g) => (
-                      <option key={g} value={`group:${g}`}>
-                        绑定分组：{g}
-                      </option>
-                    ))}
-                  </InlineSelect>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </details>
 
       {state.detected && (
         <article className="claude-profile claude-detected" aria-label="已发现的默认登录">
@@ -879,43 +681,35 @@ export function AgentAccountsPanel({
                 {state.detected.plan && <span className="claude-profile-plan">{state.detected.plan}</span>}
               </div>
               <div className="claude-profile-meta">
-                <span className="claude-profile-status" data-ready="true">默认环境已登录 · 未加入调度池</span>
+                <span className="claude-profile-status" data-ready="true">普通终端 · 已登录，未加入</span>
               </div>
             </div>
-          </div>
-          <div className="claude-profile-actions">
-            <button
-              type="button"
-              className="quiet-button"
-              disabled={busy}
-              onClick={() => mutate({ action: "join" })}
-            >
-              <Plus size={14} />
-              加入智能调度池
-            </button>
-            <button
-              type="button"
-              className="quiet-button"
-              disabled={busy}
-              onClick={() => mutate({ action: "refresh_default" })}
-            >
-              <RefreshCw size={14} />
-              重新检测
-            </button>
+            <div className="claude-profile-actions">
+              <button type="button" className="quiet-button" disabled={busy} onClick={() => mutate({ action: "join" }).catch(() => {})}>
+                <Plus size={14} />
+                加入调度
+              </button>
+              <button
+                type="button"
+                className="quiet-button claude-icon-action"
+                aria-label="重新检测"
+                title="重新检测"
+                disabled={busy}
+                onClick={() => mutate({ action: "refresh_default" }).catch(() => {})}
+              >
+                <RefreshCw size={15} />
+              </button>
+            </div>
           </div>
         </article>
       )}
 
       {accounts.length === 0 ? (
         <div className="claude-profile-empty">
-          <AgentIcon agentId={spec.id} glyph={spec.glyph} accentColor={spec.accent_color} size={42} />
-          <p>还没有登记 {spec.name} 账号</p>
-          <small>
-            你可以点击上方按钮通过浏览器 OAuth 登录、设备码登录或添加独立隔离 API Key，即可自动享受负载均衡、项目缓存亲和与限流熔断保护。
-          </small>
+          <p>还没有 {spec.short_name} 账号</p>
         </div>
       ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <div className="agent-account-list">
           {accounts.map((acc, idx) => (
             <AgentAccountCard
               key={acc.id}
@@ -932,6 +726,100 @@ export function AgentAccountsPanel({
             />
           ))}
         </div>
+      )}
+
+      {accounts.length > 0 && (
+        <details className="claude-scheduling">
+          <summary>调度 · {launchModeLabel(scheduling.mode, STRATEGY_LABELS)}</summary>
+          <div className="agent-scheduling-grid">
+            <LaunchAccountPolicy scheduling={scheduling} accounts={accounts} enabled={state.scheduling_api >= 1}
+              busy={busy} label="调度策略" legacyModes={STRATEGY_LABELS} change={body => mutate(body).catch(() => {})} />
+            <label>
+              项目亲和
+              <InlineSelect
+                aria-label="项目亲和"
+                value={String(scheduling.project_affinity_minutes ?? 120)}
+                disabled={busy}
+                onValueChange={(val) => mutate({
+                  action: "scheduling",
+                  scheduling: { ...schedulingBase, project_affinity_minutes: Number(val) },
+                }).catch(() => {})}
+              >
+                <option value="0">关闭</option>
+                <option value="15">15 分钟</option>
+                <option value="30">30 分钟</option>
+                <option value="120">2 小时</option>
+                <option value="360">6 小时</option>
+                <option value="1440">24 小时</option>
+              </InlineSelect>
+            </label>
+          </div>
+
+          <label className="check-line agent-scheduling-check">
+            <input
+              type="checkbox"
+              aria-label="限流时自动冷却"
+              checked={scheduling.auto_cooldown !== false}
+              disabled={busy}
+              onChange={(e) => mutate({
+                action: "scheduling",
+                scheduling: { ...schedulingBase, auto_cooldown: e.target.checked },
+              }).catch(() => {})}
+            />
+            限流时自动冷却
+          </label>
+
+          {accounts.length > 1 && (
+            <div className="agent-scheduling-block">
+              <strong>账号顺序</strong>
+              <div className="claude-account-order">
+                {accounts.map((a, idx) => (
+                  <div key={a.id}>
+                    <span>{idx + 1}. {a.label || a.email || a.username || a.key_hint || a.id}</span>
+                    <button type="button" className="icon-button" disabled={busy || idx === 0} aria-label="上移" onClick={() => moveOrder(idx, -1)}>
+                      <ArrowUp size={14} />
+                    </button>
+                    <button type="button" className="icon-button" disabled={busy || idx === accounts.length - 1} aria-label="下移" onClick={() => moveOrder(idx, 1)}>
+                      <ArrowDown size={14} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {pinWorkspaces.length > 0 && (
+            <div className="agent-pins-list agent-scheduling-block">
+              <strong>项目绑定</strong>
+              {pinWorkspaces.map((ws) => {
+                const currentPin = scheduling.project_pins?.[ws] || "";
+                return (
+                  <div key={ws} className="agent-pin-row">
+                    <span title={ws}>{projectName(ws, projectGroups)}</span>
+                    <InlineSelect
+                      aria-label={`${projectName(ws, projectGroups)} 绑定账号`}
+                      value={currentPin}
+                      disabled={busy}
+                      onValueChange={(pinTarget) => mutate({ action: "pin_project", workspace: ws, pin_target: pinTarget }).catch(() => {})}
+                    >
+                      <option value="">跟随调度</option>
+                      {accounts.map((a) => (
+                        <option key={a.id} value={`account:${a.id}`}>
+                          {a.label || a.email || a.username || a.key_hint}
+                        </option>
+                      ))}
+                      {groups.map((g) => (
+                        <option key={g} value={`group:${g}`}>
+                          分组 {g}
+                        </option>
+                      ))}
+                    </InlineSelect>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </details>
       )}
     </div>
   );

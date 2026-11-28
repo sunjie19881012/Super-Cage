@@ -216,7 +216,7 @@ async function loadJSXExports(filename, { React, api, writeClipboard, useWindowV
     ...Object.fromEntries(
       [
         "Activity", "ArrowDown", "ArrowRight", "ArrowUp", "Check", "ChevronDown",
-        "CircleHelp", "Copy", "Download", "ExternalLink", "Flame", "KeyRound",
+        "CircleHelp", "Copy", "Download", "ExternalLink", "Flame", "KeyRound", "Layers",
         "LoaderCircle", "LogIn", "Monitor", "Network", "Pencil", "Plus",
         "RefreshCw", "Route", "Search", "Server", "Settings", "ShieldAlert",
         "ShieldCheck", "SlidersHorizontal", "Smartphone", "Square", "Terminal",
@@ -512,7 +512,7 @@ test("F13: AgentAccountsPanel clears submitting when load() supersedes an in-fli
   harness.mount(AgentAccountsPanel, baseProps);
   await settle();
 
-  const toggleInput = () => findNodes(harness.tree(), (n) => n.type === "input" && n.props?.type === "checkbox")[0];
+  const toggleInput = () => findNodes(harness.tree(), (n) => n.type === "input" && n.props?.["aria-label"] === "限流时自动冷却")[0];
   assert.ok(toggleInput(), "expected scheduling auto_cooldown checkbox");
   assert.equal(toggleInput().props.disabled, false);
 
@@ -531,4 +531,43 @@ test("F13: AgentAccountsPanel clears submitting when load() supersedes an in-fli
 
   assert.equal(toggleInput().props.disabled, false, "submitting must clear even when load() supersedes mutate()");
   assert.equal(toggleInput().props.checked, true, "stale superseded mutate() response must not overwrite newer load() state");
+});
+
+// An API key account's model list is fetched when the user asks for it
+// (获取模型 / 模型), never when the panel or a card mounts or re-renders.
+test("AgentAccountsPanel asks for no model list until a picker is opened", async (t) => {
+  const harness = createHooksHarness();
+  const calls = [];
+  const api = async (url, body) => {
+    calls.push(url);
+    return {
+      agent: { id: "pi", name: "Pi Agent", short_name: "Pi", auth: { methods: ["oauth", "api_key"], api_key_env_vars: ["OPENAI_API_KEY"] }, isolation: { mode: "env_dir" } },
+      accounts: [{ id: "k".repeat(24), label: "Gateway", source: "api_key", auth_mode: "api_key", enabled: true, status: "ready", weight: 10, model_count: 3, model: "vendor-pro" }],
+      scheduling: { mode: "smart", project_affinity_minutes: 120, auto_cooldown: true, project_pins: {} },
+      schedule_preview: { account_id: "k".repeat(24), label: "Gateway" },
+      active_counts: {},
+    };
+  };
+  const { AgentAccountsPanel } = await loadJSXExports("agent-accounts.jsx", {
+    React: harness.React,
+    api,
+    useWindowVisibility: harness.useWindowVisibility,
+  });
+  t.after(() => harness.unmount());
+  harness.mount(AgentAccountsPanel, { agentId: "pi", workspace: "/ws", projects: [], running: true, environmentBusy: false, onConfirm: async () => true });
+  await settle();
+  // The harness renders the panel alone: its cards and the add form are
+  // elements here, and none of them is a picker until a click opens one.
+  const named = (name) => findNodes(harness.tree(), (n) => typeof n.type === "function" && n.type.name === name);
+  assert.equal(named("AgentAccountCard").length, 1, "the API key account has its card");
+  assert.equal(named("ModelsField").length, 0, "no picker is mounted with the panel");
+  const addButton = findNodes(harness.tree(), (n) => n.type === "button" && nodeText(n).includes("添加 API Key"))[0];
+  addButton.props.onClick();
+  await settle();
+  assert.equal(named("AddAPIKeyForm").length, 1, "the add form opens");
+  harness.setVisible(false);
+  harness.setVisible(true);
+  await settle();
+  assert.deepEqual(calls.filter((url) => url.includes("/models")), [], "no model list is fetched before a picker opens");
+  assert.ok(calls.every((url) => url.startsWith("/agent-clis/pi/accounts")), calls.join(", "));
 });
