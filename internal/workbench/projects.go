@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -250,7 +251,11 @@ func (s *Server) ensureProjectShare(path string) (returned error) {
 	quoted := shellescape.Quote(guestPath(path))
 	// Stale FUSE mounts can remain after a control-service restart. Only reconnect
 	// this explicitly authorized path, without changing other projects' mounts.
-	if _, err = s.guest(ctx, "if mountpoint -q "+quoted+"; then fusermount3 -uz "+quoted+"; fi; sudo mkdir -p "+quoted+" && sudo chown \"$(id -u):$(id -g)\" "+quoted); err != nil {
+	prepare := "if mountpoint -q " + quoted + "; then fusermount3 -uz " + quoted + "; fi; sudo mkdir -p " + quoted + " && sudo chown \"$(id -u):$(id -g)\" " + quoted
+	if git := projectGitScript(guestPath(path)); git != "" {
+		prepare += " && { (" + git + ") >/dev/null 2>&1 || true; }"
+	}
+	if _, err = s.guest(ctx, prepare); err != nil {
 		return errors.New("无法在 Super Cage 中准备项目目录")
 	}
 	probe, err := os.CreateTemp(path, ".cage-mount-probe-*")
@@ -327,13 +332,56 @@ const projectFileCacheSeconds = 20
 // The options leave out remember and noforget, which would keep sshfs's inode
 // numbers stable: with them, libfuse 3.17 aborts on an assertion when the
 // guest renames onto a name the host removed meanwhile, and the project
-// folder is gone until it reconnects.
+// folder is gone until it reconnects. projectGitScript deals with the inode
+// numbers instead.
 func projectShareOptions(cache bool) string {
 	options := `slave,allow_other,cache=no,nodev,nosuid,uid="$(id -u)",gid="$(id -g)"`
 	if cache {
 		options += fmt.Sprintf(",entry_timeout=%d,attr_timeout=%d,negative_timeout=%d", projectFileCacheSeconds, projectFileCacheSeconds, projectFileCacheSeconds)
 	}
 	return options
+}
+
+// projectGitConfig is the file in a Linux guest that projectGitScript points
+// Git at for shared folders.
+const projectGitConfig = "/etc/claude-cage/project-share.gitconfig"
+
+// projectGitScript makes Git in a Linux guest compare the files of the shared
+// folder at guestPath by size and whole-second modification time only
+// (core.checkStat=minimal). SFTP has no inode numbers, so sshfs makes them up
+// and gives a path a new one whenever the guest kernel forgets it: under
+// memory pressure, or after refreshProjectFiles. An index written by Git on
+// the host holds the host's numbers. Git compares inode numbers by default, so
+// in either case each status read every tracked file back from the host, and
+// Claude Code's status (--no-optional-locks) never rewrites the index that
+// would end it. What minimal leaves out carries nothing on the share: sshfs
+// reports whole seconds, a ctime equal to the mtime and the guest user as
+// owner. The setting is in the guest's system Git config, limited to the
+// folder with includeIf, so the project's .git/config and the user's own Git
+// config stay as they are. It is best effort: a guest without Git, or a path
+// Git's pattern cannot spell, keeps Git's default.
+func projectGitScript(guestPath string) string {
+	if strings.ContainsAny(guestPath, "\n\x00") {
+		return ""
+	}
+	var pattern strings.Builder
+	for _, r := range strings.TrimRight(guestPath, "/") + "/" {
+		if strings.ContainsRune(`\*?[`, r) {
+			pattern.WriteByte('\\')
+		}
+		pattern.WriteRune(r)
+	}
+	return `command -v git >/dev/null 2>&1 || exit 0
+f=` + shellescape.Quote(projectGitConfig) + `; k=` + shellescape.Quote("includeIf.gitdir:"+pattern.String()+".path") + `
+if [ "$(cat "$f" 2>/dev/null)" != "$(printf '[core]\n\tcheckStat = minimal')" ]; then
+  sudo mkdir -p "${f%/*}" && printf '[core]\n\tcheckStat = minimal\n' | sudo tee "$f" >/dev/null || exit 0
+fi
+# Projects that connect at once take turns at the config's lock.
+for i in 1 2 3 4 5; do
+  [ "$(git config --system --get "$k")" = "$f" ] && exit 0
+  sudo git config --system "$k" "$f" && exit 0
+  sleep 0.2
+done`
 }
 
 // refreshProjectFiles makes the guest forget what it cached about shared
