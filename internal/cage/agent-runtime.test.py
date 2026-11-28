@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -2194,6 +2195,310 @@ class AgentRuntimeTests(unittest.TestCase):
         self.run_rt("orca-uninstall", {"purge_data": True})
         self.assertFalse((self.home / ".local/share/cage/orca/data").exists())
 
+
+
+class _ModelProvider:
+    """A local stand-in for vendors' model lists: OpenAI-style (paged),
+    Anthropic and Gemini. Nothing here reaches a real model service."""
+
+    def __init__(self, key="sk-mock-key-1234"):
+        import http.server
+
+        provider = self
+        self.key = key
+        self.hits = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, status, body, headers=()):
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                for name, value in headers:
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                from urllib.parse import parse_qs, urlsplit
+                url = urlsplit(self.path)
+                query = parse_qs(url.query)
+                provider.hits.append((url.path, {k.lower(): v for k, v in self.headers.items()}))
+                if url.path == "/elsewhere/v1/models":
+                    self.send_response(302)
+                    self.send_header("Location", "http://localhost:9/v1/models")
+                    self.end_headers()
+                    return
+                if url.path == "/v1beta/models":
+                    if self.headers.get("x-goog-api-key") != provider.key:
+                        return self.reply(403, {"error": {"message": "API key not valid"}})
+                    if query.get("pageToken") == ["p2"]:
+                        return self.reply(200, {"models": [
+                            {"name": "models/gemini-2.5-pro", "displayName": "Gemini 2.5 Pro", "inputTokenLimit": 1048576,
+                             "outputTokenLimit": 65536, "supportedGenerationMethods": ["generateContent"], "thinking": True}]})
+                    return self.reply(200, {"nextPageToken": "p2", "models": [
+                        {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+                        {"name": "models/gemini-2.5-flash", "displayName": "Gemini 2.5 Flash",
+                         "supportedGenerationMethods": ["generateContent", "countTokens"]}]})
+                if url.path == "/v1/models":
+                    auth = self.headers.get("Authorization", "")
+                    if self.headers.get("anthropic-version"):
+                        if self.headers.get("x-api-key") != provider.key:
+                            return self.reply(401, {"error": {"type": "authentication_error", "message": "invalid x-api-key"}})
+                        return self.reply(200, {"data": [
+                            {"type": "model", "id": "claude-sonnet-4-5", "display_name": "Claude Sonnet 4.5"},
+                            {"type": "model", "id": "claude-haiku-4-5", "display_name": "Claude Haiku 4.5",
+                             "max_input_tokens": 200000, "max_tokens": 64000}],
+                            "has_more": False, "first_id": "claude-sonnet-4-5", "last_id": "claude-haiku-4-5"})
+                    if auth != f"Bearer {provider.key}":
+                        return self.reply(401, {"error": {"message": "Incorrect API key provided"}})
+                    if query.get("after_id") == ["vendor-pro"]:
+                        return self.reply(200, {"object": "list", "has_more": False, "data": [
+                            {"id": "my-coder-128k", "object": "model"},
+                            {"id": "big-out", "context_length": 8192, "max_output_tokens": 65536},
+                            {"id": "tiny-512", "context_length": 512},
+                            {"id": "openai/gpt-image-1", "architecture": {"output_modalities": ["image"]}}]})
+                    return self.reply(200, {"object": "list", "has_more": True, "last_id": "vendor-pro", "data": [
+                        {"id": "text-embedding-3-small", "object": "model"},
+                        {"id": "anthropic/claude-sonnet-4-5", "name": "Anthropic: Claude Sonnet 4.5"},
+                        {"id": "vendor-pro", "display_name": "Vendor Pro", "context_length": 262144, "max_output_tokens": 32768,
+                         "modalities": {"input": ["text", "image"]}, "supported_reasoning_levels": ["low", "high"]}]})
+                return self.reply(404, {"error": {"message": "no route"}})
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class AgentModelListTests(unittest.TestCase):
+    """API key model lists, picks and the CLI configs they are written into."""
+
+    PI = {
+        "id": "pi", "name": "Pi Agent", "binary": "pi",
+        "isolation": {"mode": "env_dir", "env_var": "PI_CODING_AGENT_DIR", "default_config_paths": ["~/.pi/agent"]},
+        "auth": {"api_key_env_vars": ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"]},
+    }
+    CODEX = {
+        "id": "codex", "name": "OpenAI Codex", "binary": "codex",
+        "isolation": {"mode": "env_dir", "env_var": "CODEX_HOME", "default_config_paths": ["~/.codex"]},
+        "auth": {"api_key_env_vars": ["OPENAI_API_KEY"], "base_url_env_var": "OPENAI_BASE_URL", "model_env_var": "OPENAI_MODEL"},
+    }
+    OPENCODE = {
+        "id": "opencode", "name": "OpenCode", "binary": "opencode",
+        "isolation": {"mode": "xdg", "env_var": "OPENCODE_CONFIG_DIR", "extra_env": {"OPENCODE_CONFIG_DIR": "{config}"},
+                      "default_config_paths": ["~/.config/opencode"]},
+        "auth": {"api_key_env_vars": ["OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"], "base_url_env_var": "OPENAI_BASE_URL"},
+    }
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.env = {**os.environ, "HOME": str(self.home), "NO_PROXY": "*", "no_proxy": "*"}
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
+            self.env.pop(name, None)
+        self.mock = _ModelProvider()
+        self.base = f"http://127.0.0.1:{self.mock.port}"
+
+    def tearDown(self):
+        self.mock.close()
+        self.tmp.cleanup()
+
+    def run_rt(self, subcmd, payload, check=True):
+        res = subprocess.run([sys.executable, "-I", str(RUNTIME), subcmd], input=json.dumps(payload), text=True,
+                             capture_output=True, env=self.env, timeout=30)
+        if check and res.returncode != 0:
+            self.fail(f"{subcmd} failed ({res.returncode}): stdout={res.stdout} stderr={res.stderr}")
+        return res
+
+    def account(self, spec, account_id, env_var, base_url, **extra):
+        payload = {"spec": spec, "account_id": account_id, "api_key": self.mock.key, "env_var": env_var,
+                   "base_url": base_url, **extra}
+        return json.loads(self.run_rt("set-api-key", payload).stdout)
+
+    def profile(self, spec, account_id):
+        return self.home / ".local/share/cage/agent-accounts" / spec["id"] / account_id
+
+    def test_openai_list_follows_pages_filters_and_caches(self):
+        account_id = "a" * 24
+        self.account(self.PI, account_id, "OPENROUTER_API_KEY", self.base + "/v1")
+        listed = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id}).stdout)
+        self.assertEqual(listed["protocol"], "openai")
+        self.assertFalse(listed["cached"])
+        self.assertEqual(listed["list_url"], self.base + "/v1/models")
+        self.assertGreater(listed["bytes"], 0)
+        rows = {r["id"]: r for r in listed["rows"]}
+        # the embedding, the image model and nothing else left out; both pages read
+        self.assertEqual(sorted(rows), sorted(["anthropic/claude-sonnet-4-5", "vendor-pro", "my-coder-128k", "big-out", "tiny-512"]))
+        self.assertEqual(rows["vendor-pro"], {"id": "vendor-pro", "name": "Vendor Pro", "context": 262144, "output": 32768,
+                                              "reasoning": True, "images": True})
+        # OpenRouter's "Vendor: Model" names are left to the catalog; nothing filled in here
+        self.assertEqual(rows["anthropic/claude-sonnet-4-5"]["name"], "anthropic/claude-sonnet-4-5")
+        self.assertEqual(rows["anthropic/claude-sonnet-4-5"]["context"], 0)
+        self.assertEqual(rows["tiny-512"]["context"], 512)
+        pages = [path for path, headers in self.mock.hits if path == "/v1/models"]
+        self.assertEqual(len(pages), 2)
+        self.assertNotIn(self.mock.key, json.dumps(listed))
+        cache = self.profile(self.PI, account_id) / "models-cache.json"
+        self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o600)
+
+        again = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id}).stdout)
+        self.assertTrue(again["cached"])
+        self.assertEqual(again["rows"], listed["rows"])
+        self.assertEqual(len([p for p, _ in self.mock.hits if p == "/v1/models"]), 2)
+        fresh = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id, "refresh": True}).stdout)
+        self.assertFalse(fresh["cached"])
+        self.assertEqual(len([p for p, _ in self.mock.hits if p == "/v1/models"]), 4)
+
+    def test_draft_lists_anthropic_and_gemini_with_their_headers(self):
+        anthropic = json.loads(self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key,
+                                                            "env_var": "ANTHROPIC_API_KEY", "base_url": self.base}).stdout)
+        self.assertEqual(anthropic["protocol"], "anthropic")
+        self.assertEqual([r["id"] for r in anthropic["rows"]], ["claude-sonnet-4-5", "claude-haiku-4-5"])
+        self.assertEqual(anthropic["rows"][1]["context"], 200000)
+        self.assertEqual(anthropic["rows"][1]["output"], 64000)
+        asked = [h for p, h in self.mock.hits if p == "/v1/models"][-1]
+        self.assertEqual(asked.get("anthropic-version"), "2023-06-01")
+        self.assertEqual(asked.get("x-api-key"), self.mock.key)
+        # a draft keeps nothing on disk
+        self.assertFalse((self.home / ".local/share/cage/agent-accounts").exists())
+
+        gemini = json.loads(self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key,
+                                                         "env_var": "GEMINI_API_KEY", "base_url": self.base + "/v1beta"}).stdout)
+        self.assertEqual(gemini["protocol"], "gemini")
+        self.assertEqual([r["id"] for r in gemini["rows"]], ["gemini-2.5-flash", "gemini-2.5-pro"])
+        self.assertEqual(gemini["rows"][1], {"id": "gemini-2.5-pro", "name": "Gemini 2.5 Pro", "context": 1048576,
+                                             "output": 65536, "reasoning": True, "images": None})
+
+    def test_refusals_name_the_url_and_never_the_key(self):
+        res = self.run_rt("list-models", {"spec": self.PI, "api_key": "sk-wrong-key-0000", "env_var": "OPENAI_API_KEY",
+                                          "base_url": self.base + "/v1"}, check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("HTTP 401", res.stderr)
+        self.assertIn("Incorrect API key provided", res.stderr)
+        self.assertNotIn("sk-wrong-key-0000", res.stderr + res.stdout)
+        moved = self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key, "env_var": "OPENAI_API_KEY",
+                                            "base_url": self.base + "/elsewhere/v1"}, check=False)
+        self.assertNotEqual(moved.returncode, 0)
+        self.assertIn("重定向到其他主机", moved.stderr)
+        nobase = self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key, "env_var": "CUSTOM_KEY"}, check=False)
+        self.assertIn("请先填写 Base URL", nobase.stderr)
+
+    def test_pi_models_json_holds_the_picks_and_their_limits(self):
+        account_id = "b" * 24
+        config = self.profile(self.PI, account_id) / "config"
+        config.mkdir(parents=True)
+        (config / "models.json").write_text(json.dumps({"providers": {"ollama": {"baseUrl": "http://localhost:11434/v1",
+                                                                                   "api": "openai-completions", "models": [{"id": "q"}]}}}))
+        (config / "settings.json").write_text(json.dumps({"theme": "dark", "enabledModels": ["ollama/q"]}))
+        self.account(self.PI, account_id, "OPENROUTER_API_KEY", self.base + "/v1")
+        picks = [
+            {"id": "vendor-pro", "name": "Vendor Pro", "context_window": 262144, "max_tokens": 32768, "reasoning": True, "images": True},
+            {"id": "big-out", "name": "big-out", "context_window": 8192, "max_tokens": 65536, "reasoning": False, "images": False},
+            {"id": "my-local", "name": "my-local", "context_window": 0, "max_tokens": 0, "reasoning": False, "images": False},
+        ]
+        applied = json.loads(self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "models": picks,
+                                                           "model": "vendor-pro"}).stdout)
+        self.assertEqual(applied["model"], "vendor-pro")
+        self.assertEqual(applied["model_count"], 3)
+        doc = json.loads((config / "models.json").read_text())
+        self.assertIn("ollama", doc["providers"])
+        cage = doc["providers"]["cage"]
+        self.assertEqual(cage["baseUrl"], self.base + "/v1")
+        self.assertEqual(cage["api"], "openai-completions")
+        self.assertEqual(cage["apiKey"], "$OPENROUTER_API_KEY")
+        self.assertEqual(cage["models"][0], {"id": "vendor-pro", "name": "Vendor Pro", "reasoning": True,
+                                             "input": ["text", "image"], "contextWindow": 262144, "maxTokens": 32768})
+        self.assertEqual(cage["models"][1]["maxTokens"], 8192)
+        self.assertNotIn("contextWindow", cage["models"][2])
+        self.assertNotIn("maxTokens", cage["models"][2])
+        self.assertNotIn(self.mock.key, json.dumps(doc))
+        settings = json.loads((config / "settings.json").read_text())
+        self.assertEqual(settings["defaultProvider"], "cage")
+        self.assertEqual(settings["defaultModel"], "vendor-pro")
+        self.assertEqual(settings["enabledModels"], ["ollama/q", "cage/vendor-pro"])
+        self.assertEqual(settings["theme"], "dark")
+        self.assertEqual(stat.S_IMODE((config / "models.json").stat().st_mode), 0o600)
+        meta = json.loads(self.run_rt("snapshot", {"spec": self.PI, "account_id": account_id}).stdout)
+        self.assertEqual(meta["model_count"], 3)
+
+        # a new key keeps the picks and writes them again
+        self.run_rt("set-api-key", {"spec": self.PI, "account_id": account_id, "api_key": "sk-rotated-5678",
+                                    "env_var": "OPENROUTER_API_KEY", "base_url": self.base + "/v1", "model": "vendor-pro"})
+        self.assertEqual(len(json.loads((config / "models.json").read_text())["providers"]["cage"]["models"]), 3)
+        # an Anthropic gateway: the SDK adds /v1 itself
+        self.run_rt("update-api-key-meta", {"spec": self.PI, "account_id": account_id, "env_var": "ANTHROPIC_API_KEY",
+                                            "base_url": self.base + "/v1", "model": "big-out"})
+        cage = json.loads((config / "models.json").read_text())["providers"]["cage"]
+        self.assertEqual((cage["api"], cage["baseUrl"], cage["apiKey"]), ("anthropic-messages", self.base, "$ANTHROPIC_API_KEY"))
+        self.assertEqual(json.loads((config / "settings.json").read_text())["defaultModel"], "big-out")
+        bad = self.run_rt("update-api-key-meta", {"spec": self.PI, "account_id": account_id, "model": "not-picked"}, check=False)
+        self.assertIn("默认模型必须是已选的模型之一", bad.stderr)
+
+        # none picked: the block and the defaults it set go, the user's stay
+        self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "models": [], "model": ""})
+        doc = json.loads((config / "models.json").read_text())
+        self.assertEqual(list(doc["providers"]), ["ollama"])
+        settings = json.loads((config / "settings.json").read_text())
+        self.assertNotIn("defaultProvider", settings)
+        self.assertEqual(settings["enabledModels"], ["ollama/q"])
+
+        # a file that doesn't parse is never written over
+        (config / "models.json").write_text("{ not json")
+        broken = self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "models": picks[:1], "model": "vendor-pro"}, check=False)
+        self.assertNotEqual(broken.returncode, 0)
+        self.assertIn("不是有效的 JSON", broken.stderr)
+        self.assertEqual((config / "models.json").read_text(), "{ not json")
+        self.assertEqual(json.loads((self.profile(self.PI, account_id) / "credentials.json").read_text())["models"], [])
+
+    def test_codex_config_and_opencode_json(self):
+        account_id = "c" * 24
+        config = self.profile(self.CODEX, account_id) / "config"
+        config.mkdir(parents=True)
+        (config / "config.toml").write_text('model = "gpt-5.5"\n\n[projects."/work"]\ntrust_level = "trusted"\n')
+        self.account(self.CODEX, account_id, "OPENAI_API_KEY", self.base + "/v1")
+        picks = [{"id": "vendor-pro", "name": "Vendor Pro", "context_window": 262144, "max_tokens": 32768, "reasoning": True, "images": True}]
+        self.run_rt("apply-models", {"spec": self.CODEX, "account_id": account_id, "models": picks, "model": "vendor-pro"})
+        text = (config / "config.toml").read_text()
+        self.assertIn('model = "vendor-pro"\n', text)
+        self.assertIn("model_context_window = 262144\n", text)
+        self.assertIn('cli_auth_credentials_store = "file"', text)
+        self.assertIn('[projects."/work"]\ntrust_level = "trusted"\n', text)
+        self.assertEqual(text.count("model = "), 1)
+        self.assertLess(text.index("model_context_window"), text.index("[projects"))
+        try:
+            import tomllib
+        except ImportError:
+            tomllib = None
+        if tomllib:
+            parsed = tomllib.loads(text)
+            self.assertEqual((parsed["model"], parsed["model_context_window"]), ("vendor-pro", 262144))
+        profile_env = (self.profile(self.CODEX, account_id) / "profile.env").read_text()
+        self.assertIn("export OPENAI_MODEL=vendor-pro", profile_env)
+        self.run_rt("clear-credentials", {"spec": self.CODEX, "account_id": account_id})
+        text = (config / "config.toml").read_text()
+        self.assertNotIn("model = ", text)
+        self.assertNotIn("model_context_window", text)
+        self.assertIn('[projects."/work"]', text)
+
+        oc_id = "d" * 24
+        self.account(self.OPENCODE, oc_id, "ANTHROPIC_API_KEY", self.base)
+        self.run_rt("apply-models", {"spec": self.OPENCODE, "account_id": oc_id, "models": picks, "model": "vendor-pro"})
+        oc = json.loads((self.profile(self.OPENCODE, oc_id) / "config/opencode.json").read_text())
+        self.assertEqual(oc["model"], "cage/vendor-pro")
+        provider = oc["provider"]["cage"]
+        self.assertEqual(provider["npm"], "@ai-sdk/anthropic")
+        self.assertEqual(provider["options"], {"baseURL": self.base + "/v1", "apiKey": "{env:ANTHROPIC_API_KEY}"})
+        self.assertEqual(provider["models"]["vendor-pro"], {"name": "Vendor Pro",
+                                                             "modalities": {"input": ["text", "image"], "output": ["text"]},
+                                                             "limit": {"context": 262144, "output": 32768}, "reasoning": True})
 
 if __name__ == "__main__":
     unittest.main()

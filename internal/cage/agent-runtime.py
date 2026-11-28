@@ -41,6 +41,9 @@ import tempfile
 import threading
 import time
 import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
 from urllib.parse import urlparse
 import uuid
 
@@ -920,16 +923,7 @@ def read_api_key_meta(base):
     cred = read_json(base / "credentials.json")
     if not isinstance(cred, dict) or not cred.get("api_key"):
         return None
-    return {
-        "logged_in": True,
-        "auth_mode": "api_key",
-        "provider": str(cred.get("provider") or ""),
-        "base_url": str(cred.get("base_url") or ""),
-        "model": str(cred.get("model") or ""),
-        "key_hint": str(cred.get("key_hint") or ""),
-        "key_fingerprint": str(cred.get("key_fingerprint") or ""),
-        "env_var": str(cred.get("env_var") or ""),
-    }
+    return _api_key_snapshot(cred)
 
 
 def snapshot_account(spec, account_id):
@@ -1400,7 +1394,12 @@ def set_api_key(payload):
     hint = f"{prefix}...{suffix}" if prefix else f"***{suffix}"
     fingerprint = hashlib.sha256(f"{spec['id']}\n{env_var}\n{base_url}\n{api_key}".encode("utf-8")).hexdigest()[:24]
 
+    picks = _model_picks(payload["models"]) if payload.get("models") is not None else None
+    requested = str(payload.get("protocol") or "")
+
     with _profile_lock(base):
+        previous = read_json(base / "credentials.json")
+        previous = previous if isinstance(previous, dict) else {}
         record = {
             "api_key": api_key,
             "env_var": env_var,
@@ -1411,18 +1410,21 @@ def set_api_key(payload):
             "key_fingerprint": fingerprint,
             "updated_at": int(time.time()),
         }
+        # a new key keeps the models picked for the old one
+        record["models"] = picks if picks is not None else (previous.get("models") or [])
+        ids = [m["id"] for m in record["models"] if isinstance(m, dict)]
+        if ids and record["model"] not in ids:
+            record["model"] = ids[0]
+        protocol = requested if requested in MODEL_PROTOCOLS else str(previous.get("protocol") or "")
+        if protocol:
+            record["protocol"] = protocol
+        record["native_default"] = str(previous.get("native_default") or "")
+        files = native_model_files(spec, account_id, record)
+        record["native_default"] = record["model"] if ids else ""
         atomic_write_json(base / "credentials.json", record, mode=0o600)
+        _commit_model_files(files)
         write_profile_env(spec, account_id)
-    return {
-        "logged_in": True,
-        "auth_mode": "api_key",
-        "provider": provider,
-        "base_url": base_url,
-        "model": model,
-        "key_hint": hint,
-        "key_fingerprint": fingerprint,
-        "env_var": env_var,
-    }
+    return _api_key_snapshot(record)
 
 
 def update_api_key_meta(payload):
@@ -1454,26 +1456,24 @@ def update_api_key_meta(payload):
         api_key = str(cred["api_key"])
         fingerprint = hashlib.sha256(f"{spec['id']}\n{env_var}\n{base_url}\n{api_key}".encode("utf-8")).hexdigest()[:24]
 
+        picked = [m["id"] for m in cred.get("models") or [] if isinstance(m, dict)]
+        if picked and model and model not in picked:
+            raise ValueError("默认模型必须是已选的模型之一")
         cred.update({
             "env_var": env_var,
             "base_url": base_url,
-            "model": model,
+            "model": model or (picked[0] if picked else ""),
             "provider": provider,
             "key_fingerprint": fingerprint,
             "updated_at": int(time.time()),
         })
+        # a new gateway or variable is written into the CLI's config too
+        files = native_model_files(spec, account_id, cred)
+        cred["native_default"] = cred["model"] if picked else ""
         atomic_write_json(cred_path, cred, mode=0o600)
+        _commit_model_files(files)
         write_profile_env(spec, account_id)
-    return {
-        "logged_in": True,
-        "auth_mode": "api_key",
-        "provider": provider,
-        "base_url": base_url,
-        "model": model,
-        "key_hint": str(cred.get("key_hint") or ""),
-        "key_fingerprint": fingerprint,
-        "env_var": env_var,
-    }
+    return _api_key_snapshot(cred, fingerprint)
 
 
 def clear_credentials(payload):
@@ -1484,9 +1484,747 @@ def clear_credentials(payload):
     base = profile_root(spec["id"], account_id)
     with _profile_lock(base):
         cred = base / "credentials.json"
+        saved = read_json(cred)
+        if isinstance(saved, dict) and saved.get("models"):
+            # take the account's models out of its CLI's config; a config the
+            # user broke by hand is left as it is
+            try:
+                _commit_model_files(native_model_files(spec, account_id, {**saved, "models": []}))
+            except (ValueError, OSError):
+                pass
         cred.unlink(missing_ok=True)
+        (base / MODELS_CACHE_NAME).unlink(missing_ok=True)
         write_profile_env(spec, account_id)
     return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# API key model lists and the models an account offers its CLI
+#
+# A list is fetched only when the user asks (the accounts page), the way
+# magpie 0.1.4823 fetches a provider's (internal/catalog/live.go,
+# gemini_list.go): the same URLs in the same order, the same headers, pages
+# followed to the end. The key never leaves this guest: a saved account's is
+# read from its 0600 credentials.json, a draft's is used in memory only. The
+# rows carry what the vendor said and nothing else; the host fills the rest
+# in. The models the user picks are kept in credentials.json and written into
+# the CLI's own config in the account's isolated directory.
+# ---------------------------------------------------------------------------
+
+MODEL_LIST_TIMEOUT = 8.0
+MODEL_LIST_DEADLINE = 20.0
+MODEL_LIST_MAX_BYTES = 8 << 20
+MODEL_LIST_PAGES = 20
+MODEL_LIST_PAGE_LIMIT = 1000
+MODEL_LIST_MAX_ROWS = 4000
+MODEL_PICKS_MAX = 256
+MODEL_FACT_MAX = 10_000_000
+MODELS_CACHE_NAME = "models-cache.json"
+NATIVE_PROVIDER_ID = "cage"
+NATIVE_PROVIDER_NAME = "Super Cage"
+MODEL_PROTOCOLS = ("openai", "anthropic", "gemini")
+MODEL_PROTOCOL_BY_ENV = {
+    "ANTHROPIC_API_KEY": "anthropic",
+    "ANTHROPIC_AUTH_TOKEN": "anthropic",
+    "GEMINI_API_KEY": "gemini",
+    "GOOGLE_API_KEY": "gemini",
+}
+MODEL_BASE_BY_ENV = {
+    "OPENAI_API_KEY": "https://api.openai.com/v1",
+    "OPENROUTER_API_KEY": "https://openrouter.ai/api/v1",
+    "ANTHROPIC_API_KEY": "https://api.anthropic.com",
+    "ANTHROPIC_AUTH_TOKEN": "https://api.anthropic.com",
+    "GEMINI_API_KEY": "https://generativelanguage.googleapis.com/v1beta",
+    "GOOGLE_API_KEY": "https://generativelanguage.googleapis.com/v1beta",
+    "DEEPSEEK_API_KEY": "https://api.deepseek.com",
+    "MISTRAL_API_KEY": "https://api.mistral.ai/v1",
+    "MOONSHOT_API_KEY": "https://api.moonshot.ai/v1",
+    "DASHSCOPE_API_KEY": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+}
+# What magpie strips off a base to find the root it also asks (listURLs).
+MODEL_ROOT_SUFFIXES = ("/anthropic", "/apps/anthropic", "/api/anthropic", "/v1", "/api", "/api/v1")
+# Not chat models: magpie's ServesOf, DrawsID, FilmsID and textModel words.
+MODEL_NOT_CHAT_WORDS = ("embed", "-tts", "image", "audio", "-live", "robotics", "computer-use", "deep-research",
+                        "transcribe", "realtime", "moderation", "whisper", "dall-e", "sora", "rerank", "imagen",
+                        "imagine", "flux", "seedream", "cogview", "stable-diffusion", "sdxl", "wanx", "kolors", "hidream")
+MODEL_NOT_CHAT_TYPES = ("embedding", "embeddings", "rerank", "reranking", "image", "video", "speech", "audio",
+                        "transcription", "transcribe", "moderation", "realtime", "evaluation")
+
+
+def _clip_bytes(text, limit):
+    data = str(text).encode("utf-8")
+    if len(data) <= limit:
+        return str(text)
+    return data[: limit - 3].decode("utf-8", "ignore") + "..."
+
+
+class _ModelListError(ValueError):
+    """Why a list wasn't had, short enough for the host's one error line
+    (it shows at most 240 bytes of a helper's stderr)."""
+
+    def __init__(self, reason, url=""):
+        self.reason, self.url = reason, url
+        super().__init__(_clip_bytes(reason, 110) + (f"（{_clip_bytes(url, 80)}）" if url else ""))
+
+
+class _SameHostRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow a list's redirect on its own host only: the key goes in headers,
+    and a redirect elsewhere would carry it there."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlparse(newurl).netloc != urlparse(req.full_url).netloc:
+            raise _ModelListError("重定向到其他主机，已停止", req.full_url)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _model_protocol(env_var, base_url, requested=""):
+    if requested in MODEL_PROTOCOLS:
+        return requested
+    host = (urlparse(base_url).hostname or "").lower() if base_url else ""
+    if host == "api.anthropic.com" or host.endswith(".anthropic.com"):
+        return "anthropic"
+    if host == "generativelanguage.googleapis.com":
+        return "gemini"
+    return MODEL_PROTOCOL_BY_ENV.get(env_var, "openai")
+
+
+def _model_base(protocol, env_var, base_url):
+    base = (base_url or "").strip().rstrip("/")
+    if base:
+        return base
+    base = MODEL_BASE_BY_ENV.get(env_var, "")
+    if not base:
+        raise _ModelListError("这个密钥没有默认的模型列表地址，请先填写 Base URL")
+    if protocol != _model_protocol(env_var, base):
+        return {"anthropic": "https://api.anthropic.com",
+                "gemini": "https://generativelanguage.googleapis.com/v1beta"}.get(protocol, base)
+    return base
+
+
+def _base_versioned(base):
+    rest = base.split("://", 1)[-1]
+    path = rest.split("/", 1)[1] if "/" in rest else ""
+    path = re.split(r"[?#]", path, maxsplit=1)[0]
+    return any(len(seg) >= 2 and seg[0] in "vV" and seg[1].isdigit() for seg in path.split("/"))
+
+
+def _model_list_urls(base, anthropic):
+    """magpie's listURLs: base/models, and around a base with no version in
+    its path (or any Anthropic base) the /v1 that may have been left out."""
+    urls = []
+
+    def add(url):
+        if url not in urls:
+            urls.append(url)
+
+    add(base + "/models")
+    if anthropic or not _base_versioned(base):
+        add(base + "/v1/models")
+        root = base
+        for suffix in MODEL_ROOT_SUFFIXES:
+            if root.endswith(suffix):
+                root = root[: -len(suffix)]
+        add(root + "/v1/models")
+        add(root + "/models")
+        if base.endswith("/openai") and not _base_versioned(base):
+            add(base[: -len("/openai")] + "/api/v1/models")
+    return urls
+
+
+def _model_list_get(url, headers, deadline, counter):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise _ModelListError("获取模型列表超时", url)
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    opener = urllib.request.build_opener(_SameHostRedirects)
+    status = 0
+    try:
+        with opener.open(request, timeout=min(MODEL_LIST_TIMEOUT, left)) as response:
+            status = response.status
+            body = response.read(MODEL_LIST_MAX_BYTES + 1)
+    except urllib.error.HTTPError as error:
+        status = error.code
+        try:
+            body = error.read(65536)
+        except OSError:
+            body = b""
+    except _ModelListError:
+        raise
+    except (urllib.error.URLError, OSError, ValueError) as error:
+        reason = getattr(error, "reason", None) or error
+        raise _ModelListError(str(reason), url) from None
+    counter["bytes"] += len(body)
+    if len(body) > MODEL_LIST_MAX_BYTES:
+        raise _ModelListError("模型列表超过 8 MiB", url)
+    if status != 200:
+        message = ""
+        try:
+            data = json.loads(body.decode("utf-8", "replace"))
+            error = data.get("error") if isinstance(data, dict) else None
+            if isinstance(error, dict):
+                message = str(error.get("message") or "")
+            elif isinstance(error, str):
+                message = error
+            elif isinstance(data, dict):
+                message = str(data.get("message") or "")
+        except (ValueError, AttributeError):
+            pass
+        message = " ".join(message.split())
+        raise _ModelListError(f"HTTP {status}" + (f" {message}" if message else ""), url)
+    try:
+        return json.loads(body.decode("utf-8"))
+    except ValueError:
+        raise _ModelListError("返回的不是模型列表", url) from None
+
+
+def _positive_int(*values):
+    for value in values:
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)) and value > 0:
+            return min(int(value), MODEL_FACT_MAX)
+        if isinstance(value, str) and value.strip().isdigit():
+            return min(int(value.strip()), MODEL_FACT_MAX)
+    return 0
+
+
+def _row_field(row, *keys):
+    value = row
+    for key in keys:
+        if not isinstance(value, dict):
+            return None
+        value = value.get(key)
+    return value
+
+
+def _string_list(value):
+    return [str(item).lower() for item in value] if isinstance(value, list) else None
+
+
+def _chat_model(model_id, row):
+    kind = str(row.get("kind") or "").lower()
+    kind_type = str(row.get("type") or "").lower()
+    if kind in ("image", "video", "decision") or kind_type in MODEL_NOT_CHAT_TYPES:
+        return False
+    outputs = (_string_list(_row_field(row, "modalities", "output"))
+               or _string_list(_row_field(row, "modalities", "output_modalities"))
+               or _string_list(_row_field(row, "architecture", "output_modalities")))
+    if outputs and "text" not in outputs:
+        return False
+    lowered = model_id.lower()
+    bare = lowered.rsplit("/", 1)[-1]
+    if bare.startswith(("bge-", "voyage-", "tts-")):
+        return False
+    return not any(word in lowered for word in MODEL_NOT_CHAT_WORDS)
+
+
+def _model_row(model_id, row):
+    """One chat model as the vendor's list says it, nothing filled in.
+    magpie reads context_length, max_output_tokens, supported_reasoning_levels
+    and modalities.input; the other fields are Super Cage's additions for
+    lists that say the same thing under another name (OpenRouter's
+    top_provider and architecture, Anthropic's max_input_tokens)."""
+    name = row.get("display_name") or row.get("label") or ""
+    if not name:
+        listed = row.get("name")
+        if isinstance(listed, str) and ": " not in listed:
+            name = listed
+    context = _positive_int(row.get("context_length"), row.get("context_window"), row.get("max_context_length"),
+                            row.get("max_input_tokens"), _row_field(row, "top_provider", "context_length"))
+    output = _positive_int(row.get("max_output_tokens"), row.get("max_completion_tokens"), row.get("max_tokens"),
+                           _row_field(row, "top_provider", "max_completion_tokens"))
+    inputs = (_string_list(_row_field(row, "modalities", "input"))
+              or _string_list(_row_field(row, "modalities", "input_modalities"))
+              or _string_list(_row_field(row, "architecture", "input_modalities"))
+              or _string_list(row.get("input_modalities")))
+    images = None if inputs is None else "image" in inputs
+    capabilities = row.get("capabilities") if isinstance(row.get("capabilities"), dict) else {}
+    if images is None and isinstance(capabilities.get("vision"), bool):
+        images = capabilities["vision"]
+    reasoning = None
+    levels = row.get("supported_reasoning_levels")
+    if isinstance(levels, list) and levels:
+        reasoning = True
+    elif isinstance(row.get("reasoning"), bool):
+        reasoning = row["reasoning"]
+    elif isinstance(row.get("thinking"), bool):
+        reasoning = row["thinking"]
+    elif isinstance(capabilities.get("reasoning"), bool) or isinstance(capabilities.get("thinking"), bool):
+        reasoning = bool(capabilities.get("reasoning") or capabilities.get("thinking"))
+    elif isinstance(row.get("supported_parameters"), list):
+        reasoning = "reasoning" in row["supported_parameters"] or "include_reasoning" in row["supported_parameters"]
+    return {"id": model_id, "name": str(name)[:128] if name else model_id, "context": context, "output": output,
+            "reasoning": reasoning, "images": images}
+
+
+def _openai_list_rows(data):
+    if isinstance(data, list):
+        return data, False, ""
+    if not isinstance(data, dict):
+        return None, False, ""
+    rows = data.get("data")
+    if not isinstance(rows, list) or not rows:
+        rows = data.get("models") if isinstance(data.get("models"), list) else rows
+    if not isinstance(rows, list):
+        return None, False, ""
+    return rows, data.get("has_more") is True, str(data.get("last_id") or "")
+
+
+def _fetch_openai_list(url, headers, deadline, counter):
+    """One list asked to its end: has_more pages followed with after_id and
+    limit, as magpie's Paged does. Half a list is no answer."""
+    rows, after, pages = [], "", 0
+    while True:
+        at = url
+        if after:
+            joiner = "&" if "?" in url else "?"
+            at = f"{url}{joiner}after_id={urllib.parse.quote(after, safe='')}&limit={MODEL_LIST_PAGE_LIMIT}"
+        page_rows, more, last = _openai_list_rows(_model_list_get(at, headers, deadline, counter))
+        if page_rows is None:
+            raise _ModelListError("返回的不是模型列表", url)
+        rows.extend(page_rows)
+        pages += 1
+        if not more:
+            return rows
+        if not last or last == after:
+            raise _ModelListError("列表说还有下一页，却没给出 last_id", url)
+        if pages >= MODEL_LIST_PAGES:
+            raise _ModelListError(f"翻了 {MODEL_LIST_PAGES} 页仍未结束", url)
+        after = last
+
+
+def _fetch_gemini_list(base, key, deadline, counter):
+    url = base + "/models"
+    headers = {"Accept": "application/json", "User-Agent": "super-cage", "x-goog-api-key": key}
+    rows, token = [], ""
+    for _ in range(MODEL_LIST_PAGES):
+        at = f"{url}?pageSize={MODEL_LIST_PAGE_LIMIT}"
+        if token:
+            at += "&pageToken=" + urllib.parse.quote(token, safe="")
+        data = _model_list_get(at, headers, deadline, counter)
+        if not isinstance(data, dict) or not isinstance(data.get("models", []), list):
+            raise _ModelListError("返回的不是模型列表", url)
+        for row in data.get("models", []):
+            if not isinstance(row, dict):
+                continue
+            model_id = str(row.get("name") or "").removeprefix("models/")
+            methods = row.get("supportedGenerationMethods")
+            if not model_id or (isinstance(methods, list) and methods and "generateContent" not in methods):
+                continue
+            entry = _model_row(model_id, {"display_name": row.get("displayName"), "thinking": row.get("thinking")})
+            entry["context"] = _positive_int(row.get("inputTokenLimit"))
+            entry["output"] = _positive_int(row.get("outputTokenLimit"))
+            rows.append(entry)
+        token = str(data.get("nextPageToken") or "")
+        if not token:
+            return url, rows
+    raise _ModelListError(f"翻了 {MODEL_LIST_PAGES} 页仍未结束", url)
+
+
+def fetch_model_rows(protocol, base, key):
+    """Ask the vendor for its models. Returns (list_url, rows, bytes)."""
+    deadline = time.monotonic() + MODEL_LIST_DEADLINE
+    counter = {"bytes": 0}
+    if protocol == "gemini":
+        url, rows = _fetch_gemini_list(base, key, deadline, counter)
+        if not rows:
+            raise _ModelListError("没有可对话的模型", url)
+        return url, rows[:MODEL_LIST_MAX_ROWS], counter["bytes"]
+    anthropic = protocol == "anthropic"
+    headers = {"Accept": "application/json", "User-Agent": "super-cage", "Authorization": f"Bearer {key}", "x-api-key": key}
+    if anthropic:
+        headers["anthropic-version"] = "2023-06-01"
+    errors = []
+    for url in _model_list_urls(base, anthropic):
+        try:
+            listed = _fetch_openai_list(url, headers, deadline, counter)
+        except _ModelListError as error:
+            errors.append(error)
+            if time.monotonic() >= deadline:
+                break
+            continue
+        rows, seen = [], set()
+        for row in listed:
+            if not isinstance(row, dict):
+                continue
+            model_id = str(row.get("id") or row.get("name") or "").strip()
+            if not model_id or model_id in seen or len(model_id) > 128 or any(ord(ch) < 32 for ch in model_id):
+                continue
+            seen.add(model_id)
+            if _chat_model(model_id, row):
+                rows.append(_model_row(model_id, row))
+        if rows:
+            return url, rows[:MODEL_LIST_MAX_ROWS], counter["bytes"]
+        errors.append(_ModelListError("没有可对话的模型", url))
+    # the telling one of the URLs tried: a refused key, else any answer but 404
+    best = (next((e for e in errors if e.reason.startswith(("HTTP 401", "HTTP 403"))), None)
+            or next((e for e in errors if not e.reason.startswith("HTTP 404")), None) or errors[0])
+    raise _ModelListError("无法获取模型列表：" + best.reason, best.url)
+
+
+def _models_cache_key(protocol, base, key):
+    return hashlib.sha256(f"{protocol}\n{base}\n{key}".encode("utf-8")).hexdigest()[:32]
+
+
+def list_models(payload):
+    spec = payload["spec"]
+    account_id = payload.get("account_id") or ""
+    requested = str(payload.get("protocol") or "")
+    picks, default_model, cache_path, cred = [], "", None, None
+    if account_id:
+        if account_id == "default":
+            raise ValueError("只有 API Key 账号可以获取模型列表")
+        base_dir = profile_root(spec["id"], account_id)
+        cred = read_json(base_dir / "credentials.json")
+        if not isinstance(cred, dict) or not cred.get("api_key"):
+            raise ValueError("未找到已保存的 API Key 凭据")
+        key, env_var, base_url = str(cred["api_key"]), str(cred.get("env_var") or ""), str(cred.get("base_url") or "")
+        requested = requested or str(cred.get("protocol") or "")
+        picks = [m for m in cred.get("models") or [] if isinstance(m, dict) and m.get("id")]
+        default_model = str(cred.get("model") or "")
+        cache_path = base_dir / MODELS_CACHE_NAME
+    else:
+        key = str(payload.get("api_key") or "").strip()
+        if not key or len(key) > 4096 or any(ch in key for ch in ("\x00", "\r", "\n")):
+            raise ValueError("API Key 格式无效")
+        env_var = str(payload.get("env_var") or "").strip()
+        if not env_var:
+            candidates = (spec.get("auth") or {}).get("api_key_env_vars") or []
+            env_var = candidates[0] if candidates else ""
+        base_url = _validate_base_url(payload.get("base_url"))
+    protocol = _model_protocol(env_var, base_url, requested)
+    base = _model_base(protocol, env_var, base_url)
+    _validate_base_url(base)
+    fingerprint = _models_cache_key(protocol, base, key)
+    if cache_path is not None and not payload.get("refresh"):
+        cached = read_json(cache_path)
+        if isinstance(cached, dict) and cached.get("key") == fingerprint and isinstance(cached.get("rows"), list):
+            return {**{k: cached.get(k) for k in ("rows", "list_url", "fetched_at", "fetch_ms", "bytes")},
+                    "protocol": protocol, "cached": True, "picks": picks, "model": default_model}
+    started = time.monotonic()
+    list_url, rows, size = fetch_model_rows(protocol, base, key)
+    record = {"key": fingerprint, "rows": rows, "list_url": list_url, "fetched_at": int(time.time()),
+              "fetch_ms": int((time.monotonic() - started) * 1000), "bytes": size}
+    if cache_path is not None and cache_path.parent.is_dir():
+        with _profile_lock(cache_path.parent):
+            # an account removed meanwhile keeps no cache
+            if (cache_path.parent / "credentials.json").is_file():
+                atomic_write_json(cache_path, record, mode=0o600)
+    return {**{k: record[k] for k in ("rows", "list_url", "fetched_at", "fetch_ms", "bytes")},
+            "protocol": protocol, "cached": False, "picks": picks, "model": default_model}
+
+
+def _model_picks(raw):
+    """The models a user picked, as the host sends them: bounded, one each."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > MODEL_PICKS_MAX:
+        raise ValueError(f"最多选择 {MODEL_PICKS_MAX} 个模型")
+    picks, seen = [], set()
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("模型选择格式无效")
+        model_id = _validate_model(item.get("id"))
+        if not model_id or model_id in seen:
+            continue
+        seen.add(model_id)
+        name = " ".join(str(item.get("name") or "").split())[:128] or model_id
+
+        def size(field):
+            value = item.get(field)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > MODEL_FACT_MAX:
+                return 0
+            return value
+
+        picks.append({"id": model_id, "name": name, "context_window": size("context_window"),
+                      "max_tokens": size("max_tokens"), "reasoning": item.get("reasoning") is True,
+                      "images": item.get("images") is True})
+    return picks
+
+
+def _read_config_object(path, label):
+    """A CLI's JSON config as a dict: {} when missing; never one written over
+    when it doesn't parse."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except OSError as error:
+        raise ValueError(f"无法读取 {label}：{error.strerror or error}") from None
+    if not text.strip():
+        return {}
+    try:
+        value = json.loads(text)
+    except ValueError:
+        raise ValueError(f"{label} 不是有效的 JSON，未覆盖：{path}") from None
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} 格式不是对象，未覆盖：{path}")
+    return value
+
+
+def _json_text(value):
+    return json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+
+
+def _picked_default(cred, picks):
+    model = str(cred.get("model") or "")
+    ids = [m["id"] for m in picks]
+    return model if model in ids else (ids[0] if ids else "")
+
+
+def _pi_model_files(dirs, cred, protocol, base, env_var):
+    """pi's models.json (providers.cage, magpie's piModelOn fields) and
+    settings.json (defaultProvider/defaultModel; enabledModels only extended
+    when the user keeps such a list)."""
+    picks = cred.get("models") or []
+    models_path, settings_path = dirs["config"] / "models.json", dirs["config"] / "settings.json"
+    doc = _read_config_object(models_path, "pi 的 models.json")
+    settings = _read_config_object(settings_path, "pi 的 settings.json")
+    providers = doc.get("providers")
+    if providers is None:
+        providers = {}
+    if not isinstance(providers, dict):
+        raise ValueError(f"pi 的 models.json 中 providers 格式无效，未覆盖：{models_path}")
+    default = _picked_default(cred, picks)
+    if picks:
+        if protocol == "anthropic":
+            api, url = "anthropic-messages", re.sub(r"/v1$", "", base)
+        elif protocol == "gemini":
+            api, url = "google-generative-ai", base
+        elif (urlparse(base).hostname or "") == "api.openai.com":
+            api, url = "openai-responses", base
+        else:
+            api, url = "openai-completions", base
+        entries = []
+        for m in picks:
+            entry = {"id": m["id"], "name": m["name"], "reasoning": m["reasoning"]}
+            if m["images"]:
+                entry["input"] = ["text", "image"]
+            if m["context_window"] > 0:
+                entry["contextWindow"] = m["context_window"]
+            if m["max_tokens"] > 0:
+                entry["maxTokens"] = min(m["max_tokens"], m["context_window"]) if m["context_window"] > 0 else m["max_tokens"]
+            entries.append(entry)
+        providers[NATIVE_PROVIDER_ID] = {"name": NATIVE_PROVIDER_NAME, "baseUrl": url, "api": api,
+                                         "apiKey": "$" + env_var, "models": entries}
+        settings["defaultProvider"] = NATIVE_PROVIDER_ID
+        settings["defaultModel"] = default
+        scope = settings.get("enabledModels")
+        ref = f"{NATIVE_PROVIDER_ID}/{default}"
+        if isinstance(scope, list) and scope and all(isinstance(p, str) for p in scope):
+            if not any(p.split(":", 1)[0].strip().lower() == ref.lower() for p in scope):
+                settings["enabledModels"] = scope + [ref]
+    else:
+        providers.pop(NATIVE_PROVIDER_ID, None)
+        if settings.get("defaultProvider") == NATIVE_PROVIDER_ID:
+            settings.pop("defaultProvider", None)
+            settings.pop("defaultModel", None)
+        scope = settings.get("enabledModels")
+        if isinstance(scope, list):
+            kept = [p for p in scope if not (isinstance(p, str) and p.lower().startswith(NATIVE_PROVIDER_ID + "/"))]
+            if not kept:
+                settings.pop("enabledModels", None)
+            elif len(kept) != len(scope):
+                settings["enabledModels"] = kept
+    if providers:
+        doc["providers"] = providers
+    else:
+        doc.pop("providers", None)
+    files = [(models_path, _json_text(doc) if doc else None), (settings_path, _json_text(settings) if settings else None)]
+    return files
+
+
+def _toml_top_set(text, values):
+    """Set (or, for None, take out) top-level single-line keys of a TOML
+    document, before its first table; the rest is left as written."""
+    lines = text.splitlines(keepends=True)
+    first_table = len(lines)
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("["):
+            first_table = index
+            break
+    head = [line for line in lines[:first_table]
+            if not any(re.match(rf"^\s*{re.escape(k)}\s*=", line) for k in values)]
+    if head and not head[-1].endswith("\n"):
+        head[-1] += "\n"
+    while head and not head[-1].strip():
+        head.pop()
+    added = [f"{k} = {v}\n" for k, v in values.items() if v is not None]
+    rest = lines[first_table:]
+    out = head + added
+    if rest:
+        out += ["\n"] if out else []
+        out += rest
+    return "".join(out)
+
+
+def _toml_top_string(text, key):
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            return None
+        match = re.match(rf'^{re.escape(key)}\s*=\s*"((?:[^"\\]|\\.)*)"\s*(?:#.*)?$', stripped)
+        if match:
+            try:
+                return json.loads(f'"{match.group(1)}"')
+            except ValueError:
+                return match.group(1)
+    return None
+
+
+def _codex_model_files(dirs, cred, protocol, base, env_var):
+    """Codex's config.toml: the default model and its window. 0.172 reads
+    model_context_window (an i64); model_max_output_tokens is not a key of
+    its; base URL and key stay in the environment as before."""
+    picks = cred.get("models") or []
+    path = dirs["config"] / "config.toml"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        text = ""
+    default = _picked_default(cred, picks)
+    window = next((m["context_window"] for m in picks if m["id"] == default), 0)
+    if picks:
+        values = {"model": json.dumps(default, ensure_ascii=False),
+                  "model_context_window": str(window) if window > 0 else None}
+    else:
+        # only what Super Cage wrote goes: a model the user set by hand stays
+        previous = str(cred.get("native_default") or "")
+        if not previous:
+            return []
+        values = {"model_context_window": None}
+        if _toml_top_string(text, "model") == previous:
+            values["model"] = None
+    updated = _toml_top_set(text, values)
+    return [] if updated == text else [(path, updated)]
+
+
+def _opencode_model_files(dirs, cred, protocol, base, env_var):
+    """OpenCode's opencode.json in OPENCODE_CONFIG_DIR: provider.cage and the
+    model, with limit/modalities/reasoning as magpie writes them."""
+    picks = cred.get("models") or []
+    path = dirs["config"] / "opencode.json"
+    doc = _read_config_object(path, "OpenCode 的 opencode.json")
+    providers = doc.get("provider")
+    if providers is None:
+        providers = {}
+    if not isinstance(providers, dict):
+        raise ValueError(f"OpenCode 的 opencode.json 中 provider 格式无效，未覆盖：{path}")
+    default = _picked_default(cred, picks)
+    if picks:
+        npm = {"anthropic": "@ai-sdk/anthropic", "gemini": "@ai-sdk/google"}.get(protocol, "@ai-sdk/openai-compatible")
+        url = base + "/v1" if protocol == "anthropic" and not base.endswith("/v1") else base
+        models = {}
+        for m in picks:
+            entry = {"name": m["name"]}
+            if m["images"]:
+                entry["modalities"] = {"input": ["text", "image"], "output": ["text"]}
+            if m["context_window"] > 0:
+                entry["limit"] = {"context": m["context_window"], "output": min(m["max_tokens"], m["context_window"])}
+            if m["reasoning"]:
+                entry["reasoning"] = True
+            models[m["id"]] = entry
+        providers[NATIVE_PROVIDER_ID] = {"npm": npm, "name": NATIVE_PROVIDER_NAME,
+                                         "options": {"baseURL": url, "apiKey": "{env:" + env_var + "}"}, "models": models}
+        doc["model"] = f"{NATIVE_PROVIDER_ID}/{default}"
+    else:
+        providers.pop(NATIVE_PROVIDER_ID, None)
+        if str(doc.get("model") or "").startswith(NATIVE_PROVIDER_ID + "/"):
+            doc.pop("model", None)
+    if providers:
+        doc["provider"] = providers
+    else:
+        doc.pop("provider", None)
+    return [(path, _json_text(doc) if doc else None)]
+
+
+NATIVE_MODEL_WRITERS = {"pi": _pi_model_files, "codex": _codex_model_files, "opencode": _opencode_model_files}
+
+
+def native_model_files(spec, account_id, cred):
+    """The files an API key account's CLI reads its models from, as they
+    should be: [(path, text or None to remove)]. Nothing for a CLI whose
+    model only travels in its environment variable."""
+    writer = NATIVE_MODEL_WRITERS.get(spec.get("id"))
+    if writer is None or account_id == "default" or not isinstance(cred, dict):
+        return []
+    env_var = str(cred.get("env_var") or "")
+    if not is_safe_env_name(env_var):
+        return []
+    picks = cred.get("models") or []
+    protocol = _model_protocol(env_var, str(cred.get("base_url") or ""), str(cred.get("protocol") or ""))
+    try:
+        base = _model_base(protocol, env_var, str(cred.get("base_url") or ""))
+    except _ModelListError:
+        if picks:
+            raise ValueError("请先填写 Base URL，再选择模型") from None
+        base = ""
+    dirs = resolve_dirs(spec, profile_root(spec["id"], account_id))
+    return writer(dirs, cred, protocol, base, env_var)
+
+
+def _commit_model_files(files):
+    written = []
+    for path, text in files:
+        if text is None:
+            try:
+                path.unlink()
+                written.append(str(path))
+            except FileNotFoundError:
+                pass
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic_write_text(path, text, mode=0o600)
+        written.append(str(path))
+    return written
+
+
+def _api_key_snapshot(cred, fingerprint=None):
+    picks = cred.get("models") or []
+    return {
+        "logged_in": True,
+        "auth_mode": "api_key",
+        "provider": str(cred.get("provider") or ""),
+        "base_url": str(cred.get("base_url") or ""),
+        "model": str(cred.get("model") or ""),
+        "key_hint": str(cred.get("key_hint") or ""),
+        "key_fingerprint": fingerprint if fingerprint is not None else str(cred.get("key_fingerprint") or ""),
+        "env_var": str(cred.get("env_var") or ""),
+        "protocol": str(cred.get("protocol") or ""),
+        "model_count": len(picks) if isinstance(picks, list) else 0,
+    }
+
+
+def apply_models(payload):
+    spec = payload["spec"]
+    account_id = payload["account_id"]
+    if account_id == "default":
+        raise ValueError("API key must use an isolated profile")
+    picks = _model_picks(payload.get("models"))
+    default = _validate_model(payload.get("model"))
+    if picks and default not in [m["id"] for m in picks]:
+        raise ValueError("默认模型必须是已选的模型之一")
+    requested = str(payload.get("protocol") or "")
+    base = profile_root(spec["id"], account_id)
+    with _profile_lock(base):
+        cred_path = base / "credentials.json"
+        cred = read_json(cred_path)
+        if not isinstance(cred, dict) or not cred.get("api_key"):
+            raise ValueError("未找到已保存的 API Key 凭据")
+        updated = dict(cred)
+        updated["models"] = picks
+        if picks or default:
+            updated["model"] = default
+        if requested in MODEL_PROTOCOLS:
+            updated["protocol"] = requested
+        files = native_model_files(spec, account_id, updated)
+        updated["native_default"] = default if picks else ""
+        updated["updated_at"] = int(time.time())
+        atomic_write_json(cred_path, updated, mode=0o600)
+        written = _commit_model_files(files)
+        write_profile_env(spec, account_id)
+    return {**_api_key_snapshot(updated), "written": written}
 
 
 def sync_shared_resources(spec, base, dirs):
@@ -6443,6 +7181,12 @@ def main(argv):
         return 0
     if cmd == "clear-credentials":
         print(json.dumps(clear_credentials(payload), ensure_ascii=False))
+        return 0
+    if cmd == "list-models":
+        print(json.dumps(list_models(payload), ensure_ascii=False))
+        return 0
+    if cmd == "apply-models":
+        print(json.dumps(apply_models(payload), ensure_ascii=False))
         return 0
     if cmd == "prepare-session":
         print(json.dumps(prepare_session(payload), ensure_ascii=False))
