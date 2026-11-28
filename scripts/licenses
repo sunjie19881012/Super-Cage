@@ -77,6 +77,11 @@ EOF
   cat internal/exitpolicy/data/LICENSE
   printf '\n'
   printf '================================================================================\n'
+  printf 'models.dev and magpie: model limits table and rules (MIT)\n'
+  printf '================================================================================\n\n'
+  cat internal/modellimits/NOTICE
+  printf '\n'
+  printf '================================================================================\n'
   printf 'Go standard library (BSD-3-Clause)\n'
   printf '================================================================================\n\n'
   go_license="$(go env GOROOT)/LICENSE"
