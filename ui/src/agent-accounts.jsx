@@ -165,7 +165,8 @@ function AddAPIKeyForm({ spec, busy, submitting, onSubmit, onCancel }) {
     if (modelsOpen && picked) {
       Object.assign(body, { models: picked.models, model: picked.model, protocol: picked.protocol });
       // the list answered under the typed base's /v1: the CLI is given that
-      if (picked.base_url) body.base_url = picked.base_url;
+      // (only that: editing the address closes the list, see edit above)
+      if (picked.base_url && picked.base_url === request.base_url.replace(/\/+$/, "") + "/v1") body.base_url = picked.base_url;
     }
     try {
       await onSubmit(body);

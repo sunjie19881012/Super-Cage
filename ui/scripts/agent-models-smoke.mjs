@@ -69,7 +69,9 @@ const { browser, page, errors } = await createWorkbench({
       modelRequests.push(body);
       const saved = body.account_id === accounts[0].id;
       // a refresh where the vendor dropped a model the user just picked
-      const rows = saved && body.refresh ? listed.filter((m) => m.id !== "google/gemini-2.5-pro") : listed;
+      // and another format whose list holds Claude alone
+      const rows = saved && body.protocol === "anthropic" ? listed.filter((m) => m.id.startsWith("anthropic/"))
+        : saved && body.refresh ? listed.filter((m) => m.id !== "google/gemini-2.5-pro") : listed;
       await new Promise((resolve) => setTimeout(resolve, 120));
       await route.fulfill({ json: {
         models: saved ? [...rows, { id: "retired-model", name: "retired-model", context_window: 32768, max_tokens: 8192, reasoning: false, images: false, unlisted: true }] : rows,
@@ -131,6 +133,22 @@ try {
   assert.equal(bareAdded.base_url, "https://gw.example/v1");
   assert.deepEqual(bareAdded.models.map((m) => m.id), ["z-ai/glm-4.6"]);
 
+  // Another address after the list: the list closes, the typed one is saved.
+  await page.getByRole("button", { name: "添加 API Key" }).click();
+  const moved = page.getByRole("form", { name: "添加 API Key" });
+  await moved.getByLabel("API Key").fill("sk-synthetic-not-a-key");
+  await moved.getByLabel("Base URL").fill("https://gw.example");
+  await moved.getByRole("button", { name: "获取模型" }).click();
+  await moved.getByText("Base URL 将保存为 https://gw.example/v1").waitFor();
+  await moved.getByLabel("Base URL").fill("https://other.example/v1");
+  await moved.getByRole("button", { name: "获取模型" }).waitFor();
+  assert.equal(await moved.getByText(/Base URL 将保存为/).count(), 0);
+  await moved.getByRole("button", { name: "保存" }).click();
+  await page.waitForTimeout(200);
+  const movedAdded = mutations.filter((m) => m.action === "add_api_key").at(-1);
+  assert.equal(movedAdded.base_url, "https://other.example/v1");
+  assert.equal(movedAdded.models, undefined);
+
   // A saved account: its list comes from the cache, an unlisted pick stays.
   const card = page.getByRole("article", { name: "OpenRouter 主力" });
   await card.getByRole("button", { name: "2 个模型" }).click();
@@ -144,6 +162,19 @@ try {
   await gone.getByText("不在列表").waitFor();
   assert.equal(await gone.getByRole("checkbox").isChecked(), true);
   assert.equal(await card.locator("li[data-picked=true]").count(), 3, "the count matches the checked rows");
+  // another format whose list holds Claude alone: the other picks stay too
+  const format = async (name) => {
+    await card.getByRole("combobox", { name: "接口类型" }).click();
+    await page.getByRole("listbox", { name: "接口类型选项" }).getByRole("option", { name, exact: true }).click();
+  };
+  await format("Anthropic");
+  await card.getByText("已选 3 / 3").waitFor();
+  assert.equal(await card.locator("li[data-picked=true]").count(), 3);
+  assert.equal(await card.locator("li").filter({ hasText: "不在列表" }).count(), 2);
+  await shot("models-anthropic");
+  await format("自动（OpenAI 兼容）");
+  await card.getByText("已选 3 / 10").waitFor();
+  assert.equal(await card.locator("li[data-picked=true]").count(), 3);
   await shot("models");
   await card.getByRole("button", { name: "保存" }).click();
   await page.waitForTimeout(200);
