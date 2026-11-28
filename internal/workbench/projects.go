@@ -358,9 +358,43 @@ const projectGitConfig = "/etc/claude-cage/project-share.gitconfig"
 // reports whole seconds, a ctime equal to the mtime and the guest user as
 // owner. The setting is in the guest's system Git config, limited to the
 // folder with includeIf, so the project's .git/config and the user's own Git
-// config stay as they are. It is best effort: a guest without Git, or a path
-// Git's pattern cannot spell, keeps Git's default.
+// config stay as they are; removing the project takes it out again
+// (projectGitForgetScript). It is best effort: a guest without Git, or a
+// path Git's pattern cannot spell, keeps Git's default.
 func projectGitScript(guestPath string) string {
+	k := projectGitKey(guestPath)
+	if k == "" {
+		return ""
+	}
+	return `command -v git >/dev/null 2>&1 || exit 0
+f=` + shellescape.Quote(projectGitConfig) + `; k=` + shellescape.Quote(k) + `
+if [ "$(cat "$f" 2>/dev/null)" != "$(printf '[core]\n\tcheckStat = minimal')" ]; then
+  # written whole beside it and renamed over it: a Git starting meanwhile
+  # reads the old file or the new one, never half of one
+  printf '[core]\n\tcheckStat = minimal\n' | sudo sh -c 'umask 022 && mkdir -p "${1%/*}" && t="$1.$$" && cat >"$t" && chmod 644 "$t" && mv -f "$t" "$1" || { rm -f "$t"; exit 1; }' sh "$f" || exit 0
+fi
+# Git stops at a config file it cannot read, in every repository if it is
+# the system one. sudo keeps a strict umask of the user's, so set one that
+# leaves new files readable, and include only a file this user can read. A
+# system config such a umask left owner-only (0600) is made readable again,
+# when root owns it.
+s=${GIT_CONFIG_SYSTEM:-/etc/gitconfig}
+if [ -n "$(find "$s" -prune -perm 600 2>/dev/null)" ]; then
+  sudo sh -c '[ -O "$1" ] && chmod 644 "$1"' sh "$s" || true
+fi
+[ -r "$f" ] || exit 0
+# Projects that connect at once take turns at the config's lock.
+for i in 1 2 3 4 5; do
+  [ "$(git config --system --get "$k")" = "$f" ] && exit 0
+  sudo sh -c 'umask 022 && git config --system "$1" "$2"' sh "$k" "$f" && exit 0
+  sleep 0.2
+done`
+}
+
+// projectGitKey is the system Git config key that points Git at
+// projectGitConfig for the shared folder at guestPath; "" for a path Git
+// cannot store or its pattern cannot spell.
+func projectGitKey(guestPath string) string {
 	if strings.ContainsAny(guestPath, "\n\x00") {
 		return ""
 	}
@@ -371,21 +405,69 @@ func projectGitScript(guestPath string) string {
 		}
 		pattern.WriteRune(r)
 	}
-	return `command -v git >/dev/null 2>&1 || exit 0
-f=` + shellescape.Quote(projectGitConfig) + `; k=` + shellescape.Quote("includeIf.gitdir:"+pattern.String()+".path") + `
-if [ "$(cat "$f" 2>/dev/null)" != "$(printf '[core]\n\tcheckStat = minimal')" ]; then
-  printf '[core]\n\tcheckStat = minimal\n' | sudo sh -c 'umask 022 && mkdir -p "${1%/*}" && cat >"$1"' sh "$f" || exit 0
+	return "includeIf.gitdir:" + pattern.String() + ".path"
+}
+
+// projectGitForgetScript takes the shared folders at guestPaths out of the
+// guest's system Git config, the includeIf projectGitScript wrote for each
+// and nothing else of the section, and the shared include file once no
+// folder points at it. Git leaves a section's header behind when its last
+// key goes, so an emptied section goes too. Best effort, as projectGitScript.
+func projectGitForgetScript(guestPaths []string) string {
+	var body strings.Builder
+	for _, guestPath := range guestPaths {
+		k := projectGitKey(guestPath)
+		if k == "" {
+			continue
+		}
+		section := strings.TrimSuffix(k, ".path")
+		// --list prints the section name in lower case, the subsection as written
+		listed := "includeif" + strings.TrimPrefix(section, "includeIf") + "."
+		body.WriteString("k=" + shellescape.Quote(k) + "; sec=" + shellescape.Quote(section) + "; p=" + shellescape.Quote(listed) + `
+if [ -n "$(git config --system --get-all "$k" "$v" 2>/dev/null)" ]; then
+  sudo sh -c 'umask 022 && git config --system --unset-all "$1" "$2"' sh "$k" "$v" || exit 0
+  if ! git config --system --name-only --list 2>/dev/null | P="$p" awk 'index($0, ENVIRON["P"]) == 1 { found = 1 } END { exit !found }'; then
+    sudo sh -c 'umask 022 && git config --system --remove-section "$1"' sh "$sec" >/dev/null 2>&1 || true
+  fi
 fi
-# Git stops at a config file it cannot read, in every repository if it is
-# the system one. sudo keeps a strict umask of the user's, so set one that
-# leaves new files readable, and include only a file this user can read.
-[ -r "$f" ] || exit 0
-# Projects that connect at once take turns at the config's lock.
-for i in 1 2 3 4 5; do
-  [ "$(git config --system --get "$k")" = "$f" ] && exit 0
-  sudo sh -c 'umask 022 && git config --system "$1" "$2"' sh "$k" "$f" && exit 0
-  sleep 0.2
-done`
+`)
+	}
+	if body.Len() == 0 {
+		return ""
+	}
+	// v matches the include file's path and nothing else (a value pattern is
+	// a regular expression; --fixed-value needs Git 2.30)
+	return `command -v git >/dev/null 2>&1 || exit 0
+f=` + shellescape.Quote(projectGitConfig) + `; v="^$(printf '%s' "$f" | sed 's|[][\.*^$]|\\&|g')\$"
+` + body.String() + `[ -n "$(git config --system --get-regexp '^includeif\..*\.path$' "$v" 2>/dev/null)" ] || sudo rm -f "$f"`
+}
+
+// forgetProjectGitConfig runs projectGitForgetScript for folders whose share
+// ended, in a running Linux guest; a stopped one keeps the entries, which
+// only name folders no longer mounted.
+func (s *Server) forgetProjectGitConfig(folders []string) {
+	if s.windowsGuest != nil || s.macosGuest != nil {
+		return
+	}
+	s.mu.Lock()
+	ready, closing := s.ready, s.closing
+	s.mu.Unlock()
+	if !ready || closing {
+		return
+	}
+	paths := make([]string, 0, len(folders))
+	for _, folder := range folders {
+		if folder != s.environmentDir() {
+			paths = append(paths, guestPath(folder))
+		}
+	}
+	script := projectGitForgetScript(paths)
+	if script == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.operationContext(), 10*time.Second)
+	defer cancel()
+	_, _ = s.guest(ctx, "{ ("+script+") >/dev/null 2>&1 || true; }")
 }
 
 // refreshProjectFiles makes the guest forget what it cached about shared
