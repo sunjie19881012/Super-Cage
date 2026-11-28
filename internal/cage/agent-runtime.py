@@ -106,6 +106,9 @@ PROBE_CACHE_FILE = CACHE_DIR / "agent-probe-cache.json"
 # npm pack files chosen in 安装来源: one per agent, pinned (pinned.json) until 恢复官方源.
 PACKAGES_ROOT = HOME / ".local/share/cage/agent-packages"
 PACKAGE_MAX_BYTES = 64 << 20
+# stage-package's exit for a file it refused (agent_manager.go
+# agentPackageRejectedExitCode): the workbench answers 400, not 502.
+PACKAGE_REJECTED_EXIT = 3
 PACKAGE_JSON_MAX_BYTES = 1 << 20
 PACKAGE_FILES_MAX = 20000
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -977,11 +980,14 @@ def probe_all(payload):
     def probe_one(spec):
         agent_id = spec.get("id", "")
         binary = find_binary(spec, path_str)
+        # A pin outlives its program (npm rm -g by hand): the page then
+        # offers what the guest takes, 恢复官方源 or the pinned file again.
+        pin = read_pin(agent_id)
+        pinned = {"pinned_sha256": pin["sha256"], "pinned_version": str(pin.get("version") or "")[:64]} if pin else {}
         if not binary:
-            return agent_id, {"installed": False, "binary_path": "", "version": "", "default_logged_in": False}, False
+            return agent_id, {"installed": False, "binary_path": "", "version": "", "default_logged_in": False, **pinned}, False
         version, updated = read_cli_version(binary, spec.get("version_args"), path_str, cache, cache_lock=cache_lock)
         logins, probed = probe_provider_logins(spec, binary, path_str, cache, cache_lock)
-        pin = read_pin(agent_id)
         default_logged = False
         if spec.get("isolation", {}).get("mode") != "claude_native":
             try:
@@ -997,9 +1003,7 @@ def probe_all(payload):
         }
         if logins:
             state["logins"] = logins
-        if pin:
-            state["pinned_sha256"] = pin["sha256"]
-            state["pinned_version"] = str(pin.get("version") or "")[:64]
+        state.update(pinned)
         return agent_id, state, updated or probed
 
     agents = {}
@@ -1209,7 +1213,7 @@ def stage_package(agent_id, package, binary, source):
         raise
     # At most the pinned file and this one stay.
     pin = read_pin(agent_id) or {}
-    for old in folder.glob("*.tgz"):
+    for old in _package_files(folder):
         if old.name not in (f"{sha}.tgz", f"{pin.get('sha256', '')}.tgz"):
             old.unlink(missing_ok=True)
     return {"sha256": sha, "size": size, "name": info["name"], "version": info["version"]}
@@ -1225,10 +1229,18 @@ def read_pin(agent_id):
     return None
 
 
+def _package_files(folder):
+    """The pack files kept in an agent's folder, each named <sha256>.tgz; a
+    file still coming in (.incoming-*.tgz, stage_package) is none of them."""
+    if not folder.is_dir():
+        return []
+    return [p for p in folder.glob("*.tgz") if SHA256_RE.match(p.name[: -len(".tgz")])]
+
+
 def clear_pin(agent_id):
     folder = _package_dir(agent_id)
     (folder / "pinned.json").unlink(missing_ok=True)
-    for old in folder.glob("*.tgz") if folder.is_dir() else ():
+    for old in _package_files(folder):
         old.unlink(missing_ok=True)
 
 
@@ -1240,9 +1252,60 @@ def local_channel(spec, pin):
     return {"id": "local-package", "kind": "npm-local", "label": f"本地包 · {pin['sha256'][:8]}", "package": npm.get("package", "")}
 
 
-def _npm_uninstall(npm, package, env):
-    subprocess.run([npm, "uninstall", "--prefix", str(HOME / ".local"), "--global", package],
-                   env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+@contextmanager
+def _replacing_install(spec, package):
+    """Let npm install package afresh with the program in place kept aside:
+    npm keeps an installed copy of an equal version, so a swap between a
+    pack file and the registry needs a clean slate. The package folder is
+    moved, not removed; if the body fails (npm, or the program not found
+    after it), the folder and its bin links go back as they were, so a
+    failed reinstall never leaves the CLI gone. Checked against npm 11:
+    with the folder moved away it installs anew, and a failed install
+    leaves the bin link in place."""
+    lib = HOME / ".local/lib"
+    root = lib / "node_modules" / package
+    keep = lib / (".cage-keep-" + hashlib.sha256(package.encode("utf-8")).hexdigest()[:16])
+    bin_dir = HOME / ".local/bin"
+    shutil.rmtree(keep, ignore_errors=True)
+    links = {}
+    moved = root.is_dir()
+    if moved:
+        inside = os.path.realpath(root) + os.sep
+        for link in bin_dir.iterdir() if bin_dir.is_dir() else ():
+            if link.is_symlink() and os.path.realpath(link).startswith(inside):
+                links[link] = os.readlink(link)
+        os.rename(root, keep)
+    try:
+        yield
+    except BaseException:
+        if moved:
+            shutil.rmtree(root, ignore_errors=True)
+            os.rename(keep, root)
+            for link, target in links.items():
+                if not (link.is_symlink() and os.readlink(link) == target):
+                    link.unlink(missing_ok=True)
+                    link.symlink_to(target)
+            print(f"Put the previous {package} back in place.", flush=True)
+        raise
+    if moved:
+        shutil.rmtree(keep, ignore_errors=True)
+
+
+def _npm_bin_present(spec):
+    """Whether npm linked the CLI into ~/.local/bin, where a global install
+    under that prefix puts it (another copy elsewhere on PATH is not it)."""
+    names = [spec.get("binary", ""), *(spec.get("fallback_binaries") or [])]
+    return any(name and "/" not in name and (HOME / ".local/bin" / name).exists() for name in names)
+
+
+def _npm_global_install(npm, spec_arg, env, prefer_offline=False):
+    """npm install --global of one spec into ~/.local; prefer_offline for a
+    second run right after a first one fetched everything it needs."""
+    command = [npm, "install", "--include=optional", "--registry=https://registry.npmjs.org"]
+    if prefer_offline:
+        command.append("--prefer-offline")
+    command += ["--prefix", str(HOME / ".local"), "--global", spec_arg]
+    return subprocess.run(command, env=env, stdin=subprocess.DEVNULL).returncode
 
 
 def install_pinned_package(spec, package, sha, npm, env):
@@ -1254,26 +1317,25 @@ def install_pinned_package(spec, package, sha, npm, env):
         raise ValueError("本地安装包校验失败（sha256 不符），请重新选择安装包")
     info = read_package_file(path, package, spec["binary"])
     print(f"Installing {package}@{info['version']} from local package {sha[:8]} (dependencies from the npm registry)...", flush=True)
-    for attempt in range(2):
-        res = subprocess.run(
-            [npm, "install", "--include=optional", "--registry=https://registry.npmjs.org",
-             "--prefix", str(HOME / ".local"), "--global", str(path)],
-            env=env, stdin=subprocess.DEVNULL,
-        )
-        if res.returncode != 0:
-            raise ValueError(f"npm 安装本地包失败（退出码 {res.returncode}）")
-        if _installed_matches(package, info["files"]):
-            break
-        if attempt == 0:
-            # A copy of the same version can stay in place: remove it and install once more.
-            print("The installed files differ from the package; reinstalling...", flush=True)
-            _npm_uninstall(npm, package, env)
-    else:
-        raise ValueError("安装后的程序与本地包内容不符，已停止")
+    code = _npm_global_install(npm, str(path), env)
+    if code != 0:
+        raise ValueError(f"npm 安装本地包失败（退出码 {code}）")
+    if not _installed_matches(package, info["files"]):
+        # A copy of the same version can stay in place: install once more on
+        # a clean slate, the program in place kept until that has worked.
+        print("The installed files differ from the package; reinstalling...", flush=True)
+        with _replacing_install(spec, package):
+            code = _npm_global_install(npm, str(path), env, prefer_offline=True)
+            if code != 0:
+                raise ValueError(f"npm 安装本地包失败（退出码 {code}），已恢复原来的程序")
+            if not _installed_matches(package, info["files"]):
+                raise ValueError("安装后的程序与本地包内容不符，已停止并恢复原来的程序")
+            if not _npm_bin_present(spec):
+                raise ValueError(f"安装后未找到 {spec['binary']}，已恢复原来的程序")
     pin = {"sha256": sha, "name": package, "version": info["version"], "entry": info["entry"],
            "files": len(info["files"]), "content_sha256": info["content_sha256"], "installed_at": int(time.time())}
     atomic_write_json(folder / "pinned.json", pin, mode=0o600)
-    for old in folder.glob("*.tgz"):
+    for old in _package_files(folder):
         if old.name != path.name:
             old.unlink(missing_ok=True)
     return pin
@@ -1376,25 +1438,27 @@ def install_agent(payload):
         if pkg == "@openai/codex" and spec["id"] == "codex":
             install_codex_npm(npm, env)
         else:
-            latest = [npm, "install", "--include=optional", "--registry=https://registry.npmjs.org", "--prefix", str(HOME / ".local"), "--global", f"{pkg}@latest"]
             local_files = {}
             if restore and pin and pin.get("name") == pkg:
                 try:
                     local_files = read_package_file(_package_dir(spec["id"]) / f"{pin['sha256']}.tgz", pkg, spec["binary"])["files"]
                 except ValueError:
                     local_files = {}
-            res = subprocess.run(latest, env=env, stdin=subprocess.DEVNULL)
-            if res.returncode != 0:
-                raise ValueError(f"npm 安装 {pkg} 失败（退出码 {res.returncode}）")
+            code = _npm_global_install(npm, f"{pkg}@latest", env)
+            if code != 0:
+                raise ValueError(f"npm 安装 {pkg} 失败（退出码 {code}）")
             if _installed_matches(pkg, local_files):
                 # The pinned file and the registry can carry the same version
-                # number, and npm then keeps what is installed: remove it and
-                # install the registry's copy on a clean slate.
+                # number, and npm then keeps what is installed: install the
+                # registry's copy on a clean slate, the pinned program kept
+                # (and the pin with it) until that has worked.
                 print("The local package is still in place; reinstalling from the registry...", flush=True)
-                _npm_uninstall(npm, pkg, env)
-                res = subprocess.run(latest, env=env, stdin=subprocess.DEVNULL)
-                if res.returncode != 0:
-                    raise ValueError(f"npm 安装 {pkg} 失败（退出码 {res.returncode}）")
+                with _replacing_install(spec, pkg):
+                    code = _npm_global_install(npm, f"{pkg}@latest", env, prefer_offline=True)
+                    if code != 0:
+                        raise ValueError(f"npm 安装 {pkg} 失败（退出码 {code}），本地包已放回原处，仍保持钉住")
+                    if not _npm_bin_present(spec):
+                        raise ValueError(f"安装后未找到 {spec['binary']}，本地包已放回原处，仍保持钉住")
     elif kind == "uv":
         pkg = channel.get("package", "")
         if not PY_PKG_RE.match(pkg):
@@ -7512,7 +7576,13 @@ def main(argv):
     if cmd == "stage-package":
         if len(argv) != 4:
             raise ValueError("用法: stage-package <agent> <npm 包名> <命令名>")
-        print(json.dumps(stage_package(argv[1], argv[2], argv[3], sys.stdin.buffer), ensure_ascii=False))
+        try:
+            staged = stage_package(argv[1], argv[2], argv[3], sys.stdin.buffer)
+        except ValueError as exc:
+            # the file itself was refused; any other failure exits 1
+            print(str(exc), file=sys.stderr)
+            return PACKAGE_REJECTED_EXIT
+        print(json.dumps(staged, ensure_ascii=False))
         return 0
 
     if cmd == "login":

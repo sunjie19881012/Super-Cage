@@ -2555,12 +2555,12 @@ PI_SPEC = {
 LOCAL_CHANNEL = {"id": "local-package", "kind": "npm-local", "label": "本地包", "package": PI_PACKAGE}
 
 
-def make_pack(name=PI_PACKAGE, version="1.7.0", text="local-pi", entry="dist/cli.js", extra=None):
+def make_pack(name=PI_PACKAGE, version="1.7.0", text="local-pi", entry="dist/cli.js", extra=None, binary="pi"):
     """An npm pack file: everything under package/, the CLI linked through bin."""
     import io
     import tarfile
     buf = io.BytesIO()
-    files = [("package.json", json.dumps({"name": name, "version": version, "bin": {"pi": entry}}).encode(), 0o644),
+    files = [("package.json", json.dumps({"name": name, "version": version, "bin": {binary: entry}}).encode(), 0o644),
              (entry, f"#!/bin/sh\necho {text} {version}\n".encode(), 0o755)]
     files += [(rel, data.encode(), 0o644) for rel, data in (extra or {}).items()]
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
@@ -2604,9 +2604,18 @@ class LocalPackageAndProviderLoginTests(unittest.TestCase):
         path = self.home / "npm.log"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
-    def stage(self, data):
-        res = self.run_rt("stage-package", args=("pi", PI_PACKAGE, "pi"), data=data)
+    def stage(self, data, binary="pi"):
+        res = self.run_rt("stage-package", args=("pi", PI_PACKAGE, binary), data=data)
         return json.loads(res.stdout)
+
+    def assert_clean_slate_reinstall(self):
+        # npm kept the equal version: the program was moved aside, not
+        # uninstalled, and installed once more from what npm just fetched
+        calls = self.npm_calls()
+        self.assertEqual([call[0] for call in calls[-2:]], ["install", "install"])
+        self.assertIn("--prefer-offline", calls[-1])
+        self.assertNotIn("uninstall", [call[0] for call in calls])
+        self.assertEqual(list((self.home / ".local/lib").glob(".cage-keep-*")), [])
 
     def installed_text(self):
         return subprocess.run([self.bin / "pi"], capture_output=True, text=True, env=self.env).stdout.strip()
@@ -2657,7 +2666,7 @@ class LocalPackageAndProviderLoginTests(unittest.TestCase):
         env = {**self.env, "FAKE_REGISTRY_VERSION": "1.7.0", "FAKE_NPM_KEEP_SAME": "1"}
         self.run_rt("install", {"spec": PI_SPEC, "channel": PI_SPEC["channels"][0], "restore": True}, env=env)
         self.assertEqual(self.installed_text(), "registry-pi 1.7.0")
-        self.assertEqual([call[0] for call in self.npm_calls()[-3:]], ["install", "uninstall", "install"])
+        self.assert_clean_slate_reinstall()
         self.assertFalse((self.packages / "pinned.json").exists())
         self.assertEqual(list(self.packages.glob("*.tgz")), [])
         probe = json.loads(self.run_rt("probe-all", {"specs": [PI_SPEC], "force": True}, env={**self.env, "FAKE_PI_PROVIDERS": ""}).stdout)
@@ -2672,7 +2681,7 @@ class LocalPackageAndProviderLoginTests(unittest.TestCase):
         sha = self.stage(make_pack(text="second-local"))["sha256"]
         self.run_rt("install", {"spec": PI_SPEC, "channel": LOCAL_CHANNEL, "local": {"sha256": sha}}, env=env)
         self.assertEqual(self.installed_text(), "second-local 1.7.0")
-        self.assertEqual([call[0] for call in self.npm_calls()[-3:]], ["install", "uninstall", "install"])
+        self.assert_clean_slate_reinstall()
         self.assertEqual(sorted(p.name for p in self.packages.glob("*.tgz")), [f"{sha}.tgz"])
         self.assertNotEqual(first, sha)
         # A changed file is refused before npm runs.
@@ -2695,7 +2704,7 @@ class LocalPackageAndProviderLoginTests(unittest.TestCase):
         self.run_rt("install", {"spec": PI_SPEC, "channel": LOCAL_CHANNEL, "local": {"sha256": sha}}, env=env)
         installed = self.home / ".local/lib/node_modules" / PI_PACKAGE
         self.assertTrue((installed / "dist/google-ai-plan.js").is_file())
-        self.assertEqual([call[0] for call in self.npm_calls()[-3:]], ["install", "uninstall", "install"])
+        self.assert_clean_slate_reinstall()
         pin = json.loads((self.packages / "pinned.json").read_text())
         self.assertEqual((pin["files"], len(pin["content_sha256"])), (2, 64))
         self.run_rt("install", {"spec": PI_SPEC, "channel": PI_SPEC["channels"][0], "restore": True}, env=env)
@@ -2808,6 +2817,72 @@ json.dump({{"login": os.environ.get("CAGE_CLAUDE_LOGIN", ""), "hosts": os.enviro
         # Another mode still starts the CLI's plain login.
         other = self.run_rt("login", {"spec": PI_SPEC, "account_id": "c" * 24, "login_mode": "oauth"}, env=env, check=False)
         self.assertIn("unsupported arguments", other.stderr.decode())
+
+    def test_the_pin_is_probed_without_the_program_and_still_has_a_way_back(self):
+        # a binary name of its own: the probe would find a pi elsewhere on PATH
+        spec = {**PI_SPEC, "binary": "cage-test-pi"}
+        local = {**LOCAL_CHANNEL}
+        self.fake_npm()
+        sha = self.stage(make_pack(binary="cage-test-pi"), binary="cage-test-pi")["sha256"]
+        self.run_rt("install", {"spec": spec, "channel": local, "local": {"sha256": sha}})
+        gone = lambda: (shutil.rmtree(self.home / ".local/lib/node_modules" / PI_PACKAGE), (self.bin / "cage-test-pi").unlink())
+        gone()  # npm rm -g by hand
+        probe = json.loads(self.run_rt("probe-all", {"specs": [spec], "force": True}).stdout)["agents"]["pi"]
+        self.assertEqual((probe["installed"], probe["pinned_sha256"], probe["pinned_version"]), (False, sha, "1.7.0"))
+        refused = self.run_rt("install", {"spec": spec, "channel": spec["channels"][0]}, check=False)
+        self.assertIn("恢复官方源", refused.stderr.decode())
+        # the pinned file again, or the registry with 恢复官方源
+        self.run_rt("install", {"spec": spec, "channel": local, "local": {"sha256": sha}})
+        self.assertEqual(subprocess.run([self.bin / "cage-test-pi"], capture_output=True, text=True).stdout.strip(), "local-pi 1.7.0")
+        gone()
+        registry = {**self.env, "FAKE_REGISTRY_BIN": "cage-test-pi"}
+        self.run_rt("install", {"spec": spec, "channel": spec["channels"][0], "restore": True}, env=registry)
+        self.assertFalse((self.packages / "pinned.json").exists())
+        probe = json.loads(self.run_rt("probe-all", {"specs": [spec], "force": True}, env=registry).stdout)["agents"]["pi"]
+        self.assertTrue(probe["installed"])
+        self.assertNotIn("pinned_sha256", probe)
+
+    def test_a_failed_reinstall_puts_the_program_in_place_back(self):
+        self.fake_npm()
+        env = {**self.env, "FAKE_REGISTRY_VERSION": "1.7.0", "FAKE_NPM_KEEP_SAME": "1"}
+        sha = self.stage(make_pack())["sha256"]
+        self.run_rt("install", {"spec": PI_SPEC, "channel": LOCAL_CHANNEL, "local": {"sha256": sha}}, env=env)
+        # 恢复官方源: npm keeps the equal version, and the clean install
+        # after it fails (the registry went away, or no bin link came out)
+        for mode in ("exit", "nobin"):
+            res = self.run_rt("install", {"spec": PI_SPEC, "channel": PI_SPEC["channels"][0], "restore": True},
+                              env={**env, "FAKE_NPM_FAIL_OFFLINE": mode}, check=False)
+            self.assertNotEqual(res.returncode, 0, mode)
+            self.assertIn("本地包已放回原处，仍保持钉住", res.stderr.decode())
+            self.assertEqual(self.installed_text(), "local-pi 1.7.0")
+            self.assertEqual(json.loads((self.packages / "pinned.json").read_text())["sha256"], sha)
+            self.assertTrue((self.packages / f"{sha}.tgz").is_file())
+            self.assertEqual(list((self.home / ".local/lib").glob(".cage-keep-*")), [])
+        self.run_rt("install", {"spec": PI_SPEC, "channel": PI_SPEC["channels"][0], "restore": True}, env=env)
+        self.assertEqual(self.installed_text(), "registry-pi 1.7.0")
+        # a local package over the registry's equal version, the same way
+        other = self.stage(make_pack(text="second-local"))["sha256"]
+        for mode in ("exit", "nobin"):
+            res = self.run_rt("install", {"spec": PI_SPEC, "channel": LOCAL_CHANNEL, "local": {"sha256": other}},
+                              env={**env, "FAKE_NPM_FAIL_OFFLINE": mode}, check=False)
+            self.assertNotEqual(res.returncode, 0, mode)
+            self.assertIn("已恢复原来的程序", res.stderr.decode())
+            self.assertEqual(self.installed_text(), "registry-pi 1.7.0")
+            self.assertFalse((self.packages / "pinned.json").exists())
+        self.run_rt("install", {"spec": PI_SPEC, "channel": LOCAL_CHANNEL, "local": {"sha256": other}}, env=env)
+        self.assertEqual(self.installed_text(), "second-local 1.7.0")
+
+    def test_an_upload_still_coming_in_is_not_cleaned_away(self):
+        self.fake_npm()
+        self.packages.mkdir(parents=True)
+        incoming = self.packages / ".incoming-abc123.tgz"
+        incoming.write_bytes(b"half a file")
+        first = self.stage(make_pack())["sha256"]
+        self.run_rt("install", {"spec": PI_SPEC, "channel": LOCAL_CHANNEL, "local": {"sha256": first}})
+        self.stage(make_pack(text="second"))
+        self.run_rt("install", {"spec": PI_SPEC, "channel": PI_SPEC["channels"][0], "restore": True})
+        self.assertEqual(incoming.read_bytes(), b"half a file")
+        self.assertEqual(sorted(p.name for p in self.packages.glob("*.tgz") if not p.name.startswith(".")), [])
 
 if __name__ == "__main__":
     unittest.main()

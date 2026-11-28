@@ -826,6 +826,9 @@ func (s *Server) launchAgentInstall(w http.ResponseWriter, spec agentcatalog.Age
 		payload := map[string]any{"spec": spec, "channel": ch}
 		maps.Copy(payload, extra)
 		if err := s.runAgentRuntimeJob(s.operationContext(), "install", payload); err != nil {
+			// A failed job can still have changed the guest (a program put
+			// back, a pin kept): the next read probes again.
+			s.invalidateAgentProbeCache()
 			return fmt.Errorf("安装 %s 失败，请查看操作详情排查网络或依赖问题", spec.Name)
 		}
 		s.invalidateAgentProbeCache()
@@ -849,7 +852,8 @@ const agentPackageLimit = 64 << 20
 //
 //	POST /api/agent-clis/{id}/package?name=FILE.tgz   application/octet-stream
 //	  200 Job (kind agent-install); 400 not an npm pack of this agent's package;
-//	  409 environment not ready, network paused or another job; 413 over 64 MB
+//	  409 environment not ready, network paused or another job; 413 over 64 MB,
+//	  by its length or by what was read; 502 the stream did not reach the guest
 func (s *Server) installAgentPackageHTTP(w http.ResponseWriter, r *http.Request) {
 	spec, _, ok := s.lookupAgentSpec(strings.TrimSpace(r.PathValue("id")))
 	if !ok {
@@ -881,13 +885,24 @@ func (s *Server) installAgentPackageHTTP(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "另一个操作仍在进行，请稍候", http.StatusConflict)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, agentPackageLimit)
+	// A body without a length stops at the limit: the guest then sees a cut
+	// stream, and the reply says why rather than what the guest made of it.
+	body := &overLimitReader{r: http.MaxBytesReader(w, r.Body, agentPackageLimit)}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
 	hasher := sha256.New()
-	out, err := s.stageAgentPackage(ctx, spec, npm.Package, io.TeeReader(r.Body, hasher))
+	out, err := s.stageAgentPackage(ctx, spec, npm.Package, io.TeeReader(body, hasher))
+	if body.over {
+		http.Error(w, "安装包不能超过 64 MB", http.StatusRequestEntityTooLarge)
+		return
+	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		code := http.StatusBadGateway
+		var rejected agentPackageRejected
+		if errors.As(err, &rejected) {
+			code = http.StatusBadRequest
+		}
+		http.Error(w, err.Error(), code)
 		return
 	}
 	var staged struct {
@@ -903,6 +918,32 @@ func (s *Server) installAgentPackageHTTP(w http.ResponseWriter, r *http.Request)
 	s.launchAgentInstall(w, spec, ch, map[string]any{"local": map[string]string{"sha256": sum}},
 		fmt.Sprintf("正在从本地包安装 %s %s（%s）…", spec.Name, staged.Version, shortSHA(sum)))
 }
+
+// overLimitReader notes that the body ran past http.MaxBytesReader's limit.
+type overLimitReader struct {
+	r    io.Reader
+	over bool
+}
+
+func (o *overLimitReader) Read(p []byte) (int, error) {
+	n, err := o.r.Read(p)
+	var limit *http.MaxBytesError
+	if errors.As(err, &limit) {
+		o.over = true
+	}
+	return n, err
+}
+
+// agentPackageRejectedExitCode is stage-package's exit for a file it refused
+// (agent-runtime PACKAGE_REJECTED_EXIT).
+const agentPackageRejectedExitCode = 3
+
+// agentPackageRejected is the guest's own refusal of a package (not an npm
+// pack, another package, no CLI entry, over 64 MB), as opposed to a stream
+// that never got there or a helper that failed.
+type agentPackageRejected struct{ reason string }
+
+func (e agentPackageRejected) Error() string { return e.reason }
 
 // stageAgentPackage streams body into the guest's private package folder and
 // returns stage-package's reply. A guard exit (helper missing) cannot be
@@ -925,10 +966,15 @@ func (s *Server) stageAgentPackage(ctx context.Context, spec agentcatalog.AgentS
 		out, err = cmd.Output()
 	}
 	if err != nil {
-		if exitCodeOf(err) == guestScriptMissingExitCode {
+		code := exitCodeOf(err)
+		if code == guestScriptMissingExitCode {
 			s.guestScripts.invalidate(agentRuntimeSpec.cacheKey())
 		}
-		if msg := strings.TrimSpace(diagnostics.Redact(string(stderr.data))); msg != "" && len(msg) <= 240 {
+		msg := strings.TrimSpace(diagnostics.Redact(string(stderr.data)))
+		if msg != "" && len(msg) <= 240 {
+			if code == agentPackageRejectedExitCode {
+				return nil, agentPackageRejected{msg}
+			}
 			return nil, errors.New(msg)
 		}
 		return nil, errors.New("安装包没有送进运行环境，请确认环境已启动后重试")

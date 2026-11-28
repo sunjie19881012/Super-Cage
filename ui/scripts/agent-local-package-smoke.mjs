@@ -21,10 +21,10 @@ const spec = {
   terminal: { image_paste_shortcut: true, shift_enter_mode: "bracketed_newline" },
 };
 const claude = { spec: { id: "claude", name: "Claude Code", short_name: "Claude", binary: "claude", built_in: true, category: "first-party", accent_color: "#cd745b", glyph: "CL", auth: { methods: ["oauth"] } }, runtime: { installed: true }, accounts: { total: 0, ready: 0 } };
-const guest = { pinned: false };
+const guest = { pinned: false, gone: false };
 const sent = { packages: [], installs: [] };
-const runtime = () => ({ installed: true, version: "1.7.0", binary_path: "/home/cage/.local/bin/pi",
-  ...(guest.pinned ? { pinned_sha256: sha, pinned_version: "1.7.0", logins: "google-ai-plan" } : {}) });
+const runtime = () => ({ ...(guest.gone ? { installed: false } : { installed: true, version: "1.7.0", binary_path: "/home/cage/.local/bin/pi" }),
+  ...(guest.pinned ? { pinned_sha256: sha, pinned_version: "1.7.0", ...(guest.gone ? {} : { logins: "google-ai-plan" }) } : {}) });
 const google = { id: "c0ffee00c0ffee00c0ffee00", label: "Google 账号", source: "managed", auth_mode: "oauth", enabled: true, status: "signed_out",
   provider: "google-ai-plan", provider_login: "google-ai-plan", plan: "Google AI Ultra", weight: 10, health_ewma: 1, checked_at: 1764300000 };
 const apiKey = { id: "a1b2c3d4e5f60718293a4b5c", label: "OpenRouter 主力", source: "api_key", auth_mode: "api_key", enabled: true, status: "ready",
@@ -144,6 +144,23 @@ try {
   await page.getByRole("button", { name: "重新检测" }).click();
   await piCard().locator(".agent-source").getByText("官方源", { exact: true }).waitFor();
   assert.equal(await piCard().getByRole("button", { name: "更新到新版" }).count(), 1);
+
+  // Pinned, the program gone (npm rm -g by hand): the card offers what the
+  // guest takes, the pinned file again or 恢复官方源, not a fresh install.
+  guest.pinned = true;
+  guest.gone = true;
+  await page.getByRole("button", { name: "重新检测" }).click();
+  const orphan = page.locator(".agent-catalog-grid article").filter({ hasText: "Pi Agent" });
+  await orphan.getByRole("button", { name: "收起终端设置" }).click();
+  await orphan.getByRole("button", { name: "重装本地包" }).waitFor();
+  await orphan.getByRole("button", { name: "恢复官方源" }).waitFor();
+  assert.equal(await orphan.getByRole("button", { name: "一键官方安装" }).count(), 0);
+  assert.equal(await orphan.getByRole("combobox").count(), 0);
+  if (shots) await orphan.screenshot({ path: shots + "-pinned-without-program.png" });
+  await orphan.getByRole("button", { name: "恢复官方源" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "恢复官方源" }).click();
+  await page.waitForTimeout(200);
+  assert.deepEqual(sent.installs.at(-1), { agent_id: "pi", channel: "npm-official", restore: true });
   assert.deepEqual(errors, []);
   console.log("agent local package smoke passed", JSON.stringify(sent));
 } finally {

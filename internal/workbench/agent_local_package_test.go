@@ -585,3 +585,111 @@ func TestPiGoogleLoginMockEndToEnd(t *testing.T) {
 	// the guest folder (only API key accounts clear their guest credentials).
 	t.Logf("login terminal to auth.json: %d ms; browser: %v; Google mock: %v; pool: %s (%s)", loginMS, visited, google, acc.Label, acc.ProviderLogin)
 }
+
+// The package route says what went wrong: a body without a length that runs
+// past 64 MB is 413 whatever the guest made of the cut stream, a file the
+// guest refused is 400, a stream that never got there is 502.
+func TestAgentPackageUploadErrorsSayWhy(t *testing.T) {
+	s := testServer(t)
+	newPiGuest(t, s)
+	r := httptest.NewRequest("POST", s.origin+"/api/agent-clis/pi/package?name=big.tgz", io.LimitReader(zeroReader{}, agentPackageLimit+1<<20))
+	r.ContentLength = -1
+	r.Header.Set("Origin", s.origin)
+	r.Header.Set("Content-Type", "application/octet-stream")
+	r.AddCookie(&http.Cookie{Name: s.cookieName(), Value: s.session})
+	w := httptest.NewRecorder()
+	s.handler().ServeHTTP(w, r)
+	if w.Code != http.StatusRequestEntityTooLarge || !strings.Contains(w.Body.String(), "64 MB") {
+		t.Fatalf("a chunked body over the limit: %d %s", w.Code, w.Body.String())
+	}
+	if w := uploadAgentPackage(s, "pi", "pi.tgz", piPack(t, "left-pad")); w.Code != http.StatusBadRequest {
+		t.Fatalf("a refused file: %d %s", w.Code, w.Body.String())
+	}
+	s.agentCLIs.stageHook = func(ctx context.Context, command string, stdin io.Reader, stderr io.Writer) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, "/bin/sh", "-c", "echo 'ssh: connect to host 127.0.0.1 port 22: Connection refused' >&2; exit 255")
+		cmd.Stderr = stderr
+		return cmd.Output()
+	}
+	if w := uploadAgentPackage(s, "pi", "pi.tgz", piPack(t, "@earendil-works/pi-coding-agent")); w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "Connection refused") {
+		t.Fatalf("a stream that never got there: %d %s", w.Code, w.Body.String())
+	}
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+// A pin whose program is gone still shows, with the ways out the guest
+// takes; a job that fails leaves the probe to be read again, and the
+// program the failed reinstall replaced is back in place.
+func TestAgentPinnedPackageWithoutItsProgram(t *testing.T) {
+	s := testServer(t)
+	g := newPiGuest(t, s)
+	sum := installPiPackage(t, s, piPack(t, "@earendil-works/pi-coding-agent"))
+	gone := func() {
+		t.Helper()
+		if err := os.RemoveAll(filepath.Join(g.home, ".local/lib/node_modules/@earendil-works/pi-coding-agent")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(g.bin, "pi")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gone()
+	entry := piCatalog(t, s)
+	// On a Mac the runtime also looks in Homebrew's folders (enriched_path),
+	// where a pi of the host's own may be found instead.
+	elsewhere := ""
+	if runtime.GOOS == "darwin" {
+		for _, dir := range []string{"/usr/local/libexec/cage-cli/bin", "/opt/homebrew/bin", "/usr/local/bin"} {
+			if _, err := os.Stat(filepath.Join(dir, "pi")); err == nil {
+				elsewhere = filepath.Join(dir, "pi")
+			}
+		}
+	}
+	if entry.Runtime.Installed && entry.Runtime.BinaryPath != elsewhere || entry.Runtime.PinnedSHA256 != sum || entry.Runtime.PinnedVersion != "1.7.0" {
+		t.Fatalf("a pin without its program: %+v", entry.Runtime)
+	}
+	if elsewhere != "" {
+		t.Logf("this host has %s, so the probe found a pi; the pin is reported all the same", elsewhere)
+	}
+	if w := request(s, "POST", "/api/agent-clis/install", s.origin, `{"agent_id":"pi","channel":"npm-official"}`, true); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "恢复官方源") {
+		t.Fatalf("npm over a pin without its program: %d %s", w.Code, w.Body.String())
+	}
+	if w := request(s, "POST", "/api/agent-clis/install", s.origin, `{"agent_id":"pi","channel":"local-package"}`, true); w.Code != http.StatusOK {
+		t.Fatalf("the pinned file again: %d %s", w.Code, w.Body.String())
+	}
+	if job := waitAgentJob(t, s); job.Error != "" {
+		t.Fatalf("reinstall job: %+v", job)
+	}
+	if entry := piCatalog(t, s); !entry.Runtime.Installed || entry.Runtime.PinnedSHA256 != sum {
+		t.Fatalf("reinstalled: %+v", entry.Runtime)
+	}
+
+	// 恢复官方源 where npm keeps the equal version and the clean install
+	// after it fails: the job fails, the pinned program is back, the probe
+	// cache is dropped and the next read says so
+	g.extraEnv = []string{"FAKE_REGISTRY_VERSION=1.7.0", "FAKE_NPM_KEEP_SAME=1", "FAKE_NPM_FAIL_OFFLINE=exit"}
+	piCatalog(t, s)
+	if w := request(s, "POST", "/api/agent-clis/install", s.origin, `{"agent_id":"pi","channel":"npm-official","restore":true}`, true); w.Code != http.StatusOK {
+		t.Fatalf("restore: %d %s", w.Code, w.Body.String())
+	}
+	if job := waitAgentJob(t, s); job.Error == "" {
+		t.Fatalf("a failed restore reported success: %+v", job)
+	}
+	s.agentCLIs.mu.Lock()
+	dropped := s.agentCLIs.probeAt.IsZero()
+	s.agentCLIs.mu.Unlock()
+	if !dropped {
+		t.Fatal("a failed install left the probe cache in place")
+	}
+	if out, err := exec.Command(filepath.Join(g.bin, "pi"), "--version").Output(); err != nil || !strings.Contains(string(out), "1.7.0") {
+		t.Fatalf("the pinned program after a failed restore: %q %v", out, err)
+	}
+	if entry := piCatalog(t, s); !entry.Runtime.Installed || entry.Runtime.PinnedSHA256 != sum {
+		t.Fatalf("after a failed restore: %+v", entry.Runtime)
+	}
+}

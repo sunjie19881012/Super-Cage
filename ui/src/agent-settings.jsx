@@ -1153,6 +1153,13 @@ export function AgentSettings({
                     {source.local ? "重装本地包" : isInstalled ? "更新 / 重装" : "一键官方安装"}
                   </button>
                 )}
+                {!isInstalled && source.local && !expandedConfig[spec.id] && (
+                  // A pin whose program is gone: the guest takes the pinned file or
+                  // 恢复官方源, nothing else (the open settings show it in 安装来源).
+                  <button type="button" disabled={!envReady || busy} onClick={() => restoreOfficial(entry)}>
+                    恢复官方源
+                  </button>
+                )}
                 {isInstalled && spec.id !== "claude" && (
                   <button type="button" onClick={() => onOpenAccounts?.(spec.id)}>
                     <UsersRound size={14} />
