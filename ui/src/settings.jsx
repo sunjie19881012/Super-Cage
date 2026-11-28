@@ -684,7 +684,7 @@ export function SettingsPanel({
                 {typeof current.project_file_cache === "boolean" && linuxGuest && <label className="toggle-row">
                   <span>
                     <strong>项目文件缓存</strong>
-                    <small>减少读取项目文件时与本机的往返。在本机上所做的改动最多 20 秒后在环境中可见，也可以在项目栏点“刷新项目文件”立即同步。下次启动环境时生效。</small>
+                    <small>减少读取项目文件时与本机的往返。本机上新建或改动的文件最多 20 秒后在环境中可见，在项目栏点“刷新项目文件”立即可见。下次启动环境时生效。</small>
                   </span>
                   <input type="checkbox" role="switch" checked={draft.project_file_cache}
                     onChange={(event) => update("project_file_cache", event.target.checked)} />
