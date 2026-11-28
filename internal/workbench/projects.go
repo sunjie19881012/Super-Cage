@@ -313,15 +313,6 @@ func (s *Server) projectMountReady(ctx context.Context, quotedMount, probeGuestP
 // already knows about a shared file before asking the host again.
 const projectFileCacheSeconds = 20
 
-// projectInodeSeconds is how long sshfs keeps the inode number of a shared
-// path after the guest kernel has dropped it. SFTP has no inode numbers, so
-// sshfs hands out its own, and gives a path a new one once the kernel forgets
-// it: under memory pressure, or after refreshProjectFiles. Git compares inode
-// numbers with its index, so every file would then look changed and the next
-// status reads the whole tree back from the host. Keeping the numbers costs a
-// small entry per path used that day, swept at most once an hour.
-const projectInodeSeconds = 24 * 60 * 60
-
 // projectShareOptions are the sshfs options of a project folder in a Linux
 // guest. Every lookup and attribute read is otherwise a round trip to the
 // host, and tools repeat them constantly: a status check of a repository
@@ -332,8 +323,13 @@ const projectInodeSeconds = 24 * 60 * 60
 // and file contents are always read from the host. The cache is the kernel's
 // rather than sshfs's own because only the kernel's can be dropped on request
 // (refreshProjectFiles).
+//
+// The options leave out remember and noforget, which would keep sshfs's inode
+// numbers stable: with them, libfuse 3.17 aborts on an assertion when the
+// guest renames onto a name the host removed meanwhile, and the project
+// folder is gone until it reconnects.
 func projectShareOptions(cache bool) string {
-	options := fmt.Sprintf(`slave,allow_other,cache=no,nodev,nosuid,uid="$(id -u)",gid="$(id -g)",remember=%d`, projectInodeSeconds)
+	options := `slave,allow_other,cache=no,nodev,nosuid,uid="$(id -u)",gid="$(id -g)"`
 	if cache {
 		options += fmt.Sprintf(",entry_timeout=%d,attr_timeout=%d,negative_timeout=%d", projectFileCacheSeconds, projectFileCacheSeconds, projectFileCacheSeconds)
 	}
@@ -343,7 +339,7 @@ func projectShareOptions(cache bool) string {
 // refreshProjectFiles makes the guest forget what it cached about shared
 // files, names found missing included, so that changes made on the host are
 // visible at once. A file some process holds open keeps its cached attributes
-// until they expire. Inode numbers stay as they were (projectInodeSeconds).
+// until they expire.
 func (s *Server) refreshProjectFiles(w http.ResponseWriter, r *http.Request) {
 	if s.windowsGuest != nil || s.macosGuest != nil {
 		http.Error(w, "此环境的项目文件始终直接读取，无需刷新", 409)

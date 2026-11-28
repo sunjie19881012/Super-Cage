@@ -18,11 +18,11 @@ func TestProjectShareOptionsCacheNamesAndAttributes(t *testing.T) {
 	if on != off+",entry_timeout=20,attr_timeout=20,negative_timeout=20" {
 		t.Fatalf("cached share: %q", on)
 	}
-	// Inode numbers are no cache: both keep them, so Git's index stays valid
-	// after the guest kernel drops inodes.
+	// libfuse aborts with these when the host removes a name the guest then
+	// renames onto (projectShareOptions).
 	for _, options := range []string{off, on} {
-		if !strings.Contains(options, ",remember=86400") {
-			t.Fatalf("share forgets inode numbers: %q", options)
+		if strings.Contains(options, "remember") || strings.Contains(options, "noforget") {
+			t.Fatalf("share keeps forgotten inodes: %q", options)
 		}
 	}
 }
