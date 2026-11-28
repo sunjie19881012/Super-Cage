@@ -1414,7 +1414,8 @@ def set_api_key(payload):
         record["models"] = picks if picks is not None else (previous.get("models") or [])
         ids = [m["id"] for m in record["models"] if isinstance(m, dict)]
         if ids and record["model"] not in ids:
-            record["model"] = ids[0]
+            kept = str(previous.get("model") or "")
+            record["model"] = kept if kept in ids else ids[0]
         protocol = requested if requested in MODEL_PROTOCOLS else str(previous.get("protocol") or "")
         if protocol:
             record["protocol"] = protocol
@@ -1459,10 +1460,14 @@ def update_api_key_meta(payload):
         picked = [m["id"] for m in cred.get("models") or [] if isinstance(m, dict)]
         if picked and model and model not in picked:
             raise ValueError("默认模型必须是已选的模型之一")
+        if picked and not model:
+            # the default is the picker's: a form that leaves it out keeps it
+            kept = str(cred.get("model") or "")
+            model = kept if kept in picked else picked[0]
         cred.update({
             "env_var": env_var,
             "base_url": base_url,
-            "model": model or (picked[0] if picked else ""),
+            "model": model,
             "provider": provider,
             "key_fingerprint": fingerprint,
             "updated_at": int(time.time()),

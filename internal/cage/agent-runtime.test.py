@@ -2441,6 +2441,14 @@ class AgentModelListTests(unittest.TestCase):
         self.assertEqual(json.loads((config / "settings.json").read_text())["defaultModel"], "big-out")
         bad = self.run_rt("update-api-key-meta", {"spec": self.PI, "account_id": account_id, "model": "not-picked"}, check=False)
         self.assertIn("默认模型必须是已选的模型之一", bad.stderr)
+        # a form that leaves the model out keeps the picker's default (the second pick here)
+        kept = json.loads(self.run_rt("update-api-key-meta", {"spec": self.PI, "account_id": account_id, "env_var": "ANTHROPIC_API_KEY",
+                                                               "base_url": self.base + "/v1"}).stdout)
+        self.assertEqual(kept["model"], "big-out")
+        rotated = json.loads(self.run_rt("set-api-key", {"spec": self.PI, "account_id": account_id, "api_key": "sk-rotated-9999",
+                                                          "env_var": "ANTHROPIC_API_KEY", "base_url": self.base + "/v1"}).stdout)
+        self.assertEqual(rotated["model"], "big-out")
+        self.assertEqual(json.loads((config / "settings.json").read_text())["defaultModel"], "big-out")
 
         # none picked: the block and the defaults it set go, the user's stay
         self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "models": [], "model": ""})

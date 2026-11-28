@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -21,11 +22,14 @@ import (
 // vendor's window or, where it said nothing, the table's, and the roster
 // keeps only the count.
 func TestAgentAPIKeyModelsEndToEnd(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the guest runtime runs on Linux and macOS guests")
+	}
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		t.Skip("python3 unavailable")
 	}
-	runtime, err := filepath.Abs(filepath.Join("..", "cage", "agent-runtime.py"))
+	helper, err := filepath.Abs(filepath.Join("..", "cage", "agent-runtime.py"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +58,7 @@ func TestAgentAPIKeyModelsEndToEnd(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		cmd := exec.CommandContext(ctx, python, "-I", runtime, subcmd)
+		cmd := exec.CommandContext(ctx, python, "-I", helper, subcmd)
 		cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "NO_PROXY=*", "no_proxy=*"}
 		cmd.Stdin = bytes.NewReader(data)
 		var stderr bytes.Buffer

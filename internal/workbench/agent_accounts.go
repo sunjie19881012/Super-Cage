@@ -831,16 +831,17 @@ func (s *Server) addAgentAPIKeyAccount(ctx context.Context, spec agentcatalog.Ag
 		"model":    in.Model,
 		"provider": in.Provider,
 	}
+	protocol, err := agentModelProtocol(in.Protocol)
+	if err != nil {
+		return err
+	}
+	setKey["protocol"] = protocol
 	if in.Models != nil {
 		picks, model, err := agentModelSelection(in.Models, in.Model)
 		if err != nil {
 			return err
 		}
-		protocol, err := agentModelProtocol(in.Protocol)
-		if err != nil {
-			return err
-		}
-		setKey["models"], setKey["model"], setKey["protocol"] = picks, model, protocol
+		setKey["models"], setKey["model"] = picks, model
 	}
 	if !s.vmRunning() && s.agentCLIs.runtimeHook == nil {
 		return errors.New("请先启动 Cage 环境后再添加 API Key 账号")
@@ -849,8 +850,7 @@ func (s *Server) addAgentAPIKeyAccount(ctx context.Context, spec agentcatalog.Ag
 	id := randomToken()[:24]
 	setKey["account_id"] = id
 	var meta agentGuestSnapshot
-	err := s.runAgentRuntime(ctx, "set-api-key", setKey, &meta)
-	if err != nil {
+	if err := s.runAgentRuntime(ctx, "set-api-key", setKey, &meta); err != nil {
 		return err
 	}
 	if label == "" {
