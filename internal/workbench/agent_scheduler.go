@@ -65,6 +65,8 @@ type agentAccount struct {
 	KeyHint             string       `json:"key_hint,omitempty"`
 	KeyFingerprint      string       `json:"key_fingerprint,omitempty"`
 	EnvVar              string       `json:"env_var,omitempty"`
+	Protocol            string       `json:"protocol,omitempty"`    // API key: openai, anthropic, gemini; "" infers it
+	ModelCount          int          `json:"model_count,omitempty"` // API key: models picked for the CLI's config
 	ExpiresAt           int64        `json:"expires_at,omitempty"`
 	Weight              int          `json:"weight"`
 	MaxConcurrency      int          `json:"max_concurrency"`

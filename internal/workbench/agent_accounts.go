@@ -33,6 +33,8 @@ type agentGuestSnapshot struct {
 	KeyHint        string       `json:"key_hint,omitempty"`
 	KeyFingerprint string       `json:"key_fingerprint,omitempty"`
 	EnvVar         string       `json:"env_var,omitempty"`
+	Protocol       string       `json:"protocol,omitempty"`
+	ModelCount     int          `json:"model_count,omitempty"`
 	ExpiresAt      int64        `json:"expires_at,omitempty"`
 	Quota          *claudeQuota `json:"quota,omitempty"`
 }
@@ -107,6 +109,8 @@ type agentAccountMutation struct {
 	ErrorKind       string                `json:"error_kind"`
 	Workspace       string                `json:"workspace"`
 	PinTarget       string                `json:"pin_target"`
+	Models          []agentModelPick      `json:"models"`
+	Protocol        string                `json:"protocol"`
 }
 
 type agentSchedulingInput struct {
@@ -463,6 +467,9 @@ func applySnapshotToAccount(a *agentAccount, snap agentGuestSnapshot, now time.T
 	if snap.EnvVar != "" {
 		a.EnvVar = snap.EnvVar
 	}
+	if snap.AuthMode == "api_key" {
+		a.Protocol, a.ModelCount = snap.Protocol, snap.ModelCount
+	}
 	if snap.ExpiresAt > 0 {
 		a.ExpiresAt = snap.ExpiresAt
 	}
@@ -682,7 +689,7 @@ func (s *Server) mutateAgentAccountsHTTP(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var in agentAccountMutation
-	if !readJSON(w, r, &in) {
+	if !readJSON(w, r, &in, agentMutationLimit) {
 		return
 	}
 
@@ -694,6 +701,8 @@ func (s *Server) mutateAgentAccountsHTTP(w http.ResponseWriter, r *http.Request)
 		err = s.addAgentAPIKeyAccount(r.Context(), spec, in)
 	case "update":
 		err = s.updateAgentAccount(r.Context(), spec, in)
+	case "set_models":
+		err = s.setAgentAccountModels(r.Context(), spec, in)
 	case "scheduling":
 		err = s.updateAgentScheduling(spec.ID, in)
 	case "select":
@@ -814,21 +823,33 @@ func (s *Server) addAgentAPIKeyAccount(ctx context.Context, spec agentcatalog.Ag
 			return errors.New("分组名称最多 64 字节，不能含控制字符")
 		}
 	}
+	setKey := map[string]any{
+		"spec":     spec,
+		"api_key":  in.APIKey,
+		"env_var":  in.EnvVar,
+		"base_url": in.BaseURL,
+		"model":    in.Model,
+		"provider": in.Provider,
+	}
+	if in.Models != nil {
+		picks, model, err := agentModelSelection(in.Models, in.Model)
+		if err != nil {
+			return err
+		}
+		protocol, err := agentModelProtocol(in.Protocol)
+		if err != nil {
+			return err
+		}
+		setKey["models"], setKey["model"], setKey["protocol"] = picks, model, protocol
+	}
 	if !s.vmRunning() && s.agentCLIs.runtimeHook == nil {
 		return errors.New("请先启动 Cage 环境后再添加 API Key 账号")
 	}
 
 	id := randomToken()[:24]
+	setKey["account_id"] = id
 	var meta agentGuestSnapshot
-	err := s.runAgentRuntime(ctx, "set-api-key", map[string]any{
-		"spec":       spec,
-		"account_id": id,
-		"api_key":    in.APIKey,
-		"env_var":    in.EnvVar,
-		"base_url":   in.BaseURL,
-		"model":      in.Model,
-		"provider":   in.Provider,
-	}, &meta)
+	err := s.runAgentRuntime(ctx, "set-api-key", setKey, &meta)
 	if err != nil {
 		return err
 	}

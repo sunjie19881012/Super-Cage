@@ -452,6 +452,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("DELETE /api/agent-clis/custom/{id}", s.deleteCustomAgentHTTP)
 	mux.HandleFunc("GET /api/agent-clis/{id}/accounts", s.listAgentAccountsHTTP)
 	mux.HandleFunc("POST /api/agent-clis/{id}/accounts", s.mutateAgentAccountsHTTP)
+	mux.HandleFunc("POST /api/agent-clis/{id}/models", s.listAgentModelsHTTP)
 	mux.HandleFunc("GET /api/t3code", s.t3CodeStatusHTTP)
 	mux.HandleFunc("POST /api/t3code/config", s.t3CodeConfigHTTP)
 	mux.HandleFunc("POST /api/t3code/install", s.t3CodeInstallHTTP)
