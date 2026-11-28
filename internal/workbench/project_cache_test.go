@@ -15,8 +15,15 @@ func TestProjectShareOptionsCacheNamesAndAttributes(t *testing.T) {
 	if !strings.Contains(off, "cache=no") || strings.Contains(off, "timeout") {
 		t.Fatalf("uncached share: %q", off)
 	}
-	if on != off+",entry_timeout=20,attr_timeout=20" {
+	if on != off+",entry_timeout=20,attr_timeout=20,negative_timeout=20" {
 		t.Fatalf("cached share: %q", on)
+	}
+	// libfuse aborts with these when the host removes a name the guest then
+	// renames onto (projectShareOptions).
+	for _, options := range []string{off, on} {
+		if strings.Contains(options, "remember") || strings.Contains(options, "noforget") {
+			t.Fatalf("share keeps forgotten inodes: %q", options)
+		}
 	}
 }
 
