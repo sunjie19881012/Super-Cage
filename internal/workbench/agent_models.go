@@ -5,13 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/sylvinus/agent-vm/internal/agentcatalog"
+	"github.com/sylvinus/agent-vm/internal/cage"
 	"github.com/sylvinus/agent-vm/internal/modellimits"
 )
 
@@ -23,8 +26,9 @@ import (
 // this runs unless the accounts page asks.
 
 const (
-	// agentModelsTimeout covers the guest's 20 s for every URL it tries and
-	// the hop to it.
+	// agentModelsTimeout covers the guest's 18 s for every URL it tries,
+	// name lookups included (agent-runtime MODEL_LIST_DEADLINE), and the hop
+	// to it.
 	agentModelsTimeout = 25 * time.Second
 	agentModelPicksMax = 256
 	agentModelFactMax  = 10_000_000
@@ -38,8 +42,10 @@ type agentModelRequest struct {
 	APIKey    string `json:"api_key"`
 	BaseURL   string `json:"base_url"`
 	EnvVar    string `json:"env_var"`
-	Protocol  string `json:"protocol"`
-	Refresh   bool   `json:"refresh"`
+	// Protocol is the list format: "" or auto infers it from the address;
+	// left out, a saved account's own choice stands.
+	Protocol *string `json:"protocol"`
+	Refresh  bool    `json:"refresh"`
 }
 
 // agentListedModel is one row of list-models: what the vendor's list said,
@@ -75,7 +81,8 @@ type agentModel struct {
 }
 
 // agentModelPick is a model the user picked. Facts left out (0, null) are
-// filled in as for a listed model; ones sent are kept.
+// filled in as for a listed model; ones sent are kept, except a window under
+// 2048 tokens, which modellimits.Resolve takes for none and fills in.
 type agentModelPick struct {
 	ID            string `json:"id"`
 	Name          string `json:"name"`
@@ -98,6 +105,9 @@ type agentModelList struct {
 	// Error is why a saved account's list could not be had; its picks are
 	// still in Models (unlisted), so a gateway with no list keeps them.
 	Error string `json:"error,omitempty"`
+	// BaseURL is the base a CLI is given when it differs from the one typed:
+	// a base with no version whose list answered only under its /v1.
+	BaseURL string `json:"base_url,omitempty"`
 }
 
 func resolvedAgentModel(id, name string, up modellimits.Upstream) agentModel {
@@ -122,8 +132,61 @@ func agentModelProtocol(raw string) (string, error) {
 	return p, nil
 }
 
+// validAgentModelText is the rule for a model id or name, the same in the
+// guest (agent-runtime _model_text_ok) and on the page (typedModel): at
+// most 128 bytes of UTF-8 and no control character, C0, DEL and C1 alike.
 func validAgentModelText(s string) bool {
 	return len(s) <= 128 && utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0
+}
+
+// agentModelLabel names a model in an error line: quoted, escaped, clipped.
+func agentModelLabel(id string) string {
+	if len(id) > 60 {
+		cut := 60
+		for cut > 0 && !utf8.RuneStart(id[cut]) {
+			cut--
+		}
+		id = id[:cut] + "…"
+	}
+	return strconv.Quote(id)
+}
+
+// cleanAgentModelName is a listed name as a pick may carry it: one line, no
+// control characters, at most 128 bytes cut at a character.
+func cleanAgentModelName(name string) string {
+	name = strings.Join(strings.Fields(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == utf8.RuneError {
+			return ' '
+		}
+		return r
+	}, name)), " ")
+	for len(name) > 128 {
+		_, size := utf8.DecodeLastRuneInString(name)
+		name = name[:len(name)-size]
+	}
+	return strings.TrimSpace(name)
+}
+
+// agentModelsLoopback reports whether a base URL is the guest itself, which
+// a closed egress gate does not stop.
+func agentModelsLoopback(base string) bool {
+	u, err := url.Parse(strings.TrimSpace(base))
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(u.Hostname()) {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	}
+	return false
+}
+
+// agentModelsOffline reports that the guest's way out is known to be shut:
+// the network is paused, or the egress gate last said closed.
+func (s *Server) agentModelsOffline() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.networkPaused || s.safety.Gate != nil && s.safety.Gate.Mode == cage.GateClosed
 }
 
 // agentModelSelection checks the user's picks and default model, and fills
@@ -137,8 +200,11 @@ func agentModelSelection(raw []agentModelPick, model string) ([]agentModel, stri
 	seen := map[string]bool{}
 	for _, p := range raw {
 		id, name := strings.TrimSpace(p.ID), strings.Join(strings.Fields(p.Name), " ")
-		if id == "" || !validAgentModelText(id) || !validAgentModelText(name) {
-			return nil, "", errors.New("模型 ID 和名称最多 128 字节，不能含控制字符")
+		if id == "" {
+			return nil, "", errors.New("模型 ID 不能为空")
+		}
+		if !validAgentModelText(id) || !validAgentModelText(name) {
+			return nil, "", fmt.Errorf("模型 %s 的 ID 或名称无效：最多 128 字节，不能含控制字符", agentModelLabel(id))
 		}
 		if p.ContextWindow < 0 || p.ContextWindow > agentModelFactMax || p.MaxTokens < 0 || p.MaxTokens > agentModelFactMax {
 			return nil, "", errors.New("上下文窗口和最大输出须在 0 到 10000000 之间")
@@ -153,7 +219,7 @@ func agentModelSelection(raw []agentModelPick, model string) ([]agentModel, stri
 	}
 	model = strings.TrimSpace(model)
 	if !validAgentModelText(model) {
-		return nil, "", errors.New("模型名称无效")
+		return nil, "", fmt.Errorf("默认模型 %s 无效：最多 128 字节，不能含控制字符", agentModelLabel(model))
 	}
 	if len(picks) > 0 {
 		if model == "" {
@@ -212,23 +278,37 @@ func (s *Server) listAgentModels(parent context.Context, spec agentcatalog.Agent
 	if spec.ID == "claude" || !spec.SupportsAuth("api_key") {
 		return agentModelList{}, fmt.Errorf("%s 不支持 API Key 认证模式", spec.Name)
 	}
-	protocol, err := agentModelProtocol(in.Protocol)
-	if err != nil {
-		return agentModelList{}, err
+	payload := map[string]any{"spec": spec, "refresh": in.Refresh}
+	if in.Protocol != nil {
+		protocol, err := agentModelProtocol(*in.Protocol)
+		if err != nil {
+			return agentModelList{}, err
+		}
+		if protocol == "" {
+			protocol = "auto" // asked for: the address decides, not the saved choice
+		}
+		payload["protocol"] = protocol
 	}
-	payload := map[string]any{"spec": spec, "protocol": protocol, "refresh": in.Refresh}
+	offline := s.agentModelsOffline()
 	if in.AccountID != "" {
 		guestID, err := s.agentAPIKeyGuestID(spec.ID, in.AccountID)
 		if err != nil {
 			return agentModelList{}, err
 		}
 		payload["account_id"] = guestID
+		// The guest answers from its cache, or with the account's picks and
+		// why there is no list, so the picker never loses them.
+		payload["network_paused"] = offline
 	} else {
 		key := strings.TrimSpace(in.APIKey)
 		if key == "" {
 			return agentModelList{}, errors.New("请输入有效的 API Key")
 		}
-		payload["api_key"], payload["base_url"], payload["env_var"] = key, strings.TrimSpace(in.BaseURL), strings.TrimSpace(in.EnvVar)
+		base := strings.TrimSpace(in.BaseURL)
+		if offline && !agentModelsLoopback(base) {
+			return agentModelList{}, errors.New("外网未放行，无法获取模型列表")
+		}
+		payload["api_key"], payload["base_url"], payload["env_var"] = key, base, strings.TrimSpace(in.EnvVar)
 	}
 	if !s.vmRunning() && s.agentCLIs.runtimeHook == nil {
 		return agentModelList{}, errors.New("请先启动 Cage 环境后再获取模型列表")
@@ -246,22 +326,27 @@ func (s *Server) listAgentModels(parent context.Context, spec agentcatalog.Agent
 		FetchMS   int64              `json:"fetch_ms"`
 		Bytes     int64              `json:"bytes"`
 		Error     string             `json:"error"`
+		BaseURL   string             `json:"base_url"`
 	}
 	if err := s.runAgentRuntime(ctx, "list-models", payload, &out); err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) && parent.Err() == nil {
+			return agentModelList{}, errors.New("获取模型列表超时，请稍后重试")
+		}
 		return agentModelList{}, err
 	}
 	list := agentModelList{
 		Models: make([]agentModel, 0, len(out.Rows)+len(out.Picks)), Selected: []string{}, DefaultModel: out.Model,
 		Protocol: out.Protocol, ListURL: out.ListURL, FetchedAt: out.FetchedAt, Cached: out.Cached, FetchMS: out.FetchMS, Bytes: out.Bytes,
-		Error: out.Error,
+		Error: out.Error, BaseURL: out.BaseURL,
 	}
 	listed := map[string]bool{}
 	for _, row := range out.Rows {
-		if row.ID == "" || listed[row.ID] {
+		// only rows a pick can be saved from (the guest leaves the rest out too)
+		if row.ID == "" || listed[row.ID] || !validAgentModelText(row.ID) {
 			continue
 		}
 		listed[row.ID] = true
-		list.Models = append(list.Models, resolvedAgentModel(row.ID, row.Name, modellimits.Upstream{Context: row.Context, Output: row.Output, Reasoning: row.Reasoning, Images: row.Images}))
+		list.Models = append(list.Models, resolvedAgentModel(row.ID, cleanAgentModelName(row.Name), modellimits.Upstream{Context: row.Context, Output: row.Output, Reasoning: row.Reasoning, Images: row.Images}))
 	}
 	for _, p := range out.Picks {
 		list.Selected = append(list.Selected, p.ID)
@@ -294,10 +379,14 @@ func (s *Server) setAgentAccountModels(ctx context.Context, spec agentcatalog.Ag
 	if !s.vmRunning() && s.agentCLIs.runtimeHook == nil {
 		return errors.New("请先启动 Cage 环境后再选择模型")
 	}
+	apply := map[string]any{"spec": spec, "account_id": guestID, "models": picks, "model": model, "protocol": protocol}
+	if base := strings.TrimSpace(in.BaseURL); base != "" {
+		// the base the list answered at (agentModelList.BaseURL); the guest
+		// takes only the saved one with /v1 added
+		apply["base_url"] = base
+	}
 	var meta agentGuestSnapshot
-	if err := s.runAgentRuntime(ctx, "apply-models", map[string]any{
-		"spec": spec, "account_id": guestID, "models": picks, "model": model, "protocol": protocol,
-	}, &meta); err != nil {
+	if err := s.runAgentRuntime(ctx, "apply-models", apply, &meta); err != nil {
 		return err
 	}
 	s.agentCLIs.mu.Lock()

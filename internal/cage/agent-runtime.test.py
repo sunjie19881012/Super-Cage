@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 
 RUNTIME = Path(__file__).with_name("agent-runtime.py")
 
@@ -2197,6 +2198,88 @@ class AgentRuntimeTests(unittest.TestCase):
 
 
 
+def load_runtime(home):
+    """The runtime as a module, HOME at home, for what a subprocess cannot
+    reach: a name lookup that hangs, a redirect handler on its own."""
+    import importlib.util
+    from unittest import mock
+    with mock.patch.dict(os.environ, {"HOME": str(home)}):
+        spec = importlib.util.spec_from_file_location("agent_runtime_under_test", RUNTIME)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    return module
+
+
+class _RawServer:
+    """A TCP port that answers with reply once it has read the request, or,
+    with drip, sends a status line and then one byte at a time for good."""
+
+    def __init__(self, reply=b"", drip=0.0):
+        self.hits = 0
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+
+        def talk(conn):
+            try:
+                conn.recv(65536)
+                if drip:
+                    conn.sendall(b"HTTP/1.1 200 OK\r\n")
+                    for _ in range(400):
+                        time.sleep(drip)
+                        conn.sendall(b"X")
+                else:
+                    conn.sendall(reply)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+        def serve():
+            while True:
+                try:
+                    conn, _ = self.sock.accept()
+                except OSError:
+                    return
+                self.hits += 1
+                threading.Thread(target=talk, args=(conn,), daemon=True).start()
+
+        threading.Thread(target=serve, daemon=True).start()
+
+    def close(self):
+        self.sock.close()
+
+
+class _JSONServer:
+    """Fixed JSON answers by path; 404 elsewhere."""
+
+    def __init__(self, routes):
+        import http.server
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                path = self.path.split("?", 1)[0]
+                status, body = routes.get(path, (404, {"error": {"message": "no route"}}))
+                data = json.dumps(body, ensure_ascii=False).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
 class _ModelProvider:
     """A local stand-in for vendors' model lists: OpenAI-style (paged),
     Anthropic and Gemini. Nothing here reaches a real model service."""
@@ -2536,6 +2619,332 @@ class AgentModelListTests(unittest.TestCase):
         self.assertEqual(provider["models"]["vendor-pro"], {"name": "Vendor Pro",
                                                              "modalities": {"input": ["text", "image"], "output": ["text"]},
                                                              "limit": {"context": 262144, "output": 32768}, "reasoning": True})
+
+    def test_cli_configs_are_read_as_the_clis_read_them_and_left_alone_without_picks(self):
+        account_id = "f" * 24
+        config = self.profile(self.PI, account_id) / "config"
+        config.mkdir(parents=True)
+        dotfiles = self.home / "dotfiles"
+        dotfiles.mkdir()
+        # pi 1.7.0 takes a BOM, // comments and trailing commas in models.json
+        models_text = ("﻿// my local models\n{\n  \"providers\": {\n    \"ollama\": {\n"
+                       "      \"baseUrl\": \"http://localhost:11434/v1\", // after a URL\n"
+                       "      /* the api */ \"api\": \"openai-completions\",\n      \"models\": [{\"id\": \"q\"},],\n    },\n  },\n}\n")
+        (dotfiles / "models.json").write_text(models_text, encoding="utf-8")
+        (dotfiles / "models.json").chmod(0o644)
+        (config / "models.json").symlink_to(dotfiles / "models.json")
+        settings_text = "﻿{\"theme\": \"dark\", \"enabledModels\": [\"ollama/q\"]}\n"
+        (config / "settings.json").write_text(settings_text, encoding="utf-8")
+        (config / "settings.json").chmod(0o644)
+
+        def untouched():
+            self.assertTrue((config / "models.json").is_symlink())
+            self.assertEqual((dotfiles / "models.json").read_text(encoding="utf-8"), models_text)
+            self.assertEqual((config / "settings.json").read_text(encoding="utf-8"), settings_text)
+            for path in (dotfiles / "models.json", config / "settings.json"):
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+
+        # no models picked: a key, a new key and a new gateway leave both alone
+        self.account(self.PI, account_id, "OPENAI_API_KEY", self.base + "/v1")
+        untouched()
+        self.run_rt("set-api-key", {"spec": self.PI, "account_id": account_id, "api_key": "sk-rotated-5678",
+                                    "env_var": "OPENAI_API_KEY", "base_url": self.base + "/v1"})
+        self.run_rt("update-api-key-meta", {"spec": self.PI, "account_id": account_id, "base_url": self.base + "/v1",
+                                            "env_var": "OPENROUTER_API_KEY"})
+        untouched()
+
+        # models picked: the files are read as pi reads them; the link stays
+        # a link, its target keeps its mode
+        picks = [{"id": "vendor-pro", "name": "Vendor Pro", "context_window": 262144, "max_tokens": 32768,
+                  "reasoning": True, "images": True}]
+        self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "models": picks, "model": "vendor-pro"})
+        self.assertTrue((config / "models.json").is_symlink())
+        doc = json.loads((dotfiles / "models.json").read_text())
+        self.assertEqual(doc["providers"]["ollama"], {"baseUrl": "http://localhost:11434/v1", "api": "openai-completions",
+                                                      "models": [{"id": "q"}]})
+        self.assertEqual(doc["providers"]["cage"]["apiKey"], "$OPENROUTER_API_KEY")
+        self.assertEqual(stat.S_IMODE((dotfiles / "models.json").stat().st_mode), 0o644)
+        settings = json.loads((config / "settings.json").read_text())
+        self.assertEqual((settings["theme"], settings["enabledModels"]), ("dark", ["ollama/q", "cage/vendor-pro"]))
+        # the same gateway again: nothing changes, nothing is rewritten
+        stamps = [(p.stat().st_mtime_ns, p.stat().st_ino) for p in (dotfiles / "models.json", config / "settings.json")]
+        time.sleep(0.01)
+        self.run_rt("update-api-key-meta", {"spec": self.PI, "account_id": account_id, "base_url": self.base + "/v1"})
+        self.assertEqual([(p.stat().st_mtime_ns, p.stat().st_ino) for p in (dotfiles / "models.json", config / "settings.json")], stamps)
+        # none picked again: the block goes, the link and the user's provider stay
+        self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "models": [], "model": ""})
+        self.assertTrue((config / "models.json").is_symlink())
+        self.assertEqual(list(json.loads((dotfiles / "models.json").read_text())["providers"]), ["ollama"])
+
+        # a linked file whose document empties out holds {}
+        solo = "9" * 24
+        solo_config = self.profile(self.PI, solo) / "config"
+        solo_config.mkdir(parents=True)
+        (dotfiles / "solo.json").write_text("{}\n")
+        (solo_config / "models.json").symlink_to(dotfiles / "solo.json")
+        self.account(self.PI, solo, "OPENAI_API_KEY", self.base + "/v1", models=picks, model="vendor-pro")
+        self.assertIn("cage", json.loads((dotfiles / "solo.json").read_text())["providers"])
+        self.run_rt("apply-models", {"spec": self.PI, "account_id": solo, "models": [], "model": ""})
+        self.assertTrue((solo_config / "models.json").is_symlink())
+        self.assertEqual(json.loads((dotfiles / "solo.json").read_text()), {})
+
+        # OpenCode reads opencode.json as JSONC
+        oc = "8" * 24
+        oc_config = self.profile(self.OPENCODE, oc) / "config"
+        oc_config.mkdir(parents=True)
+        (oc_config / "opencode.json").write_text('{\n  // mine\n  "theme": "system", /* and */\n  "share": "manual",\n}\n')
+        self.account(self.OPENCODE, oc, "OPENAI_API_KEY", self.base + "/v1")
+        self.run_rt("apply-models", {"spec": self.OPENCODE, "account_id": oc, "models": picks, "model": "vendor-pro"})
+        oc_doc = json.loads((oc_config / "opencode.json").read_text())
+        self.assertEqual((oc_doc["theme"], oc_doc["share"], oc_doc["model"]), ("system", "manual", "cage/vendor-pro"))
+
+    def test_redirects_stay_on_https_and_the_typed_host(self):
+        rt = load_runtime(self.home)
+        handler = rt._SameHostRedirects()
+
+        def follow(old, new):
+            request = urllib.request.Request(old, headers={"Authorization": "Bearer sk-x"})
+            return handler.redirect_request(request, None, 302, "Found", {}, new)
+
+        # the host's case and a written default port are the same host
+        self.assertIsNotNone(follow("https://GW.example/v1/models", "https://gw.example:443/v1/models?page=2"))
+        self.assertIsNotNone(follow("http://127.0.0.1:8080/v1/models", "http://127.0.0.1:8080/models"))
+        self.assertIsNotNone(follow("http://localhost:8080/v1/models", "https://localhost:8080/models"))
+        for old, new, why in (
+                ("https://gw.example/v1/models", "http://gw.example/v1/models", "其他主机"),
+                ("https://gw.example/v1/models", "http://gw.example:443/v1/models", "非 HTTPS"),
+                ("https://gw.example/v1/models", "ftp://gw.example/v1/models", "其他主机"),
+                ("https://gw.example/v1/models", "https://gw.example:8443/v1/models", "其他主机"),
+                ("https://gw.example/v1/models", "https://other.example/v1/models", "其他主机"),
+                ("http://127.0.0.1:8080/v1/models", "http://localhost:8080/v1/models", "其他主机")):
+            with self.assertRaises(rt._ModelListError, msg=new) as caught:
+                follow(old, new)
+            self.assertIn(why, str(caught.exception))
+
+    def test_an_answer_that_is_not_http_tries_the_next_url_and_keeps_saved_picks(self):
+        ssh = _RawServer(b"SSH-2.0-OpenSSH_9.6\r\n")
+        self.addCleanup(ssh.close)
+        base = f"http://127.0.0.1:{ssh.port}"
+        res = self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key, "env_var": "OPENAI_API_KEY",
+                                          "base_url": base}, check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("返回的不是有效的 HTTP 响应", res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+        self.assertEqual(ssh.hits, 2, "both URLs of a base without a version were asked")
+        account_id = "7" * 24
+        self.account(self.PI, account_id, "OPENAI_API_KEY", base, models=[{"id": "house-coder"}], model="house-coder")
+        listed = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id}).stdout)
+        self.assertEqual(([m["id"] for m in listed["picks"]], listed["model"]), (["house-coder"], "house-coder"))
+        self.assertIn("返回的不是有效的 HTTP 响应", listed["error"])
+
+    def test_auto_infers_the_format_from_the_address_as_saving_does(self):
+        account_id = "6" * 24
+        self.account(self.PI, account_id, "OPENAI_API_KEY", self.base + "/v1", models=[{"id": "vendor-pro"}],
+                     model="vendor-pro", protocol="anthropic")
+        saved = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id}).stdout)
+        self.assertEqual(saved["protocol"], "anthropic")
+        for auto in ("auto", ""):
+            listed = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id,
+                                                             "protocol": auto, "refresh": True}).stdout)
+            self.assertEqual(listed["protocol"], "openai")
+            self.assertIn("vendor-pro", [r["id"] for r in listed["rows"]])
+        applied = json.loads(self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "protocol": "",
+                                                           "models": [{"id": "vendor-pro"}], "model": "vendor-pro"}).stdout)
+        self.assertEqual(applied["protocol"], "")
+        cage = json.loads((self.profile(self.PI, account_id) / "config/models.json").read_text())["providers"]["cage"]
+        self.assertEqual(cage["api"], "openai-completions")
+
+    def test_listed_rows_follow_the_rules_a_pick_is_saved_by(self):
+        long_name = "名" * 50
+        vendor = _JSONServer({
+            "/v1/models": (200, {"data": [
+                {"id": "ok-model", "display_name": long_name},
+                {"id": "fine", "display_name": "Fine\u0085Name\x7f  too"},
+                {"id": "del\x7fmodel"}, {"id": "c1\u0085model"}, {"id": "tab\tmodel"},
+                {"id": "x" * 129}, {"id": "名" * 43}, {"id": "名" * 42}]}),
+            "/v1beta/models": (200, {"models": [
+                {"name": "models/gem\x7fini", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-ok", "displayName": "G" * 200, "supportedGenerationMethods": ["generateContent"]}]}),
+        })
+        self.addCleanup(vendor.close)
+        listed = json.loads(self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key, "env_var": "OPENAI_API_KEY",
+                                                         "base_url": vendor.base + "/v1"}).stdout)
+        rows = {r["id"]: r for r in listed["rows"]}
+        self.assertEqual(sorted(rows), sorted(["ok-model", "fine", "名" * 42]))
+        self.assertEqual(rows["ok-model"]["name"], "名" * 42)
+        self.assertLessEqual(len(rows["ok-model"]["name"].encode()), 128)
+        self.assertEqual(rows["fine"]["name"], "Fine Name too")
+        gemini = json.loads(self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key, "env_var": "GEMINI_API_KEY",
+                                                         "base_url": vendor.base + "/v1beta"}).stdout)
+        self.assertEqual([(r["id"], r["name"]) for r in gemini["rows"]], [("gemini-ok", "G" * 128)])
+        # a pick that breaks the rules is refused by name
+        account_id = "5" * 24
+        self.account(self.PI, account_id, "OPENAI_API_KEY", self.base + "/v1")
+        for bad, shown in (("a\x7fb", "a\\x7fb"), ("c\u0085d", "c\\x85d"), ("名" * 43, "名名")):
+            res = self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "models": [{"id": bad}],
+                                               "model": bad}, check=False)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn(shown, res.stderr)
+            self.assertIn("最多 128 字节，不能含控制字符", res.stderr)
+
+    def test_codex_top_level_keys_go_at_the_top_or_not_at_all(self):
+        account_id = "4" * 24
+        config = self.profile(self.CODEX, account_id) / "config"
+        config.mkdir(parents=True)
+        text = ('# mine\nmatrix = [\n  [1, 2],\n  [3],\n]\nbanner = """\n[not a table]\n"""\n\n'
+                '[projects."/work"]\ntrust_level = "trusted"\n')
+        (config / "config.toml").write_text(text)
+        self.account(self.CODEX, account_id, "OPENAI_API_KEY", self.base + "/v1")
+        picks = [{"id": "vendor-pro", "name": "Vendor Pro", "context_window": 262144, "max_tokens": 32768}]
+        self.run_rt("apply-models", {"spec": self.CODEX, "account_id": account_id, "models": picks, "model": "vendor-pro"})
+        import tomllib
+        written = (config / "config.toml").read_text()
+        parsed = tomllib.loads(written)
+        self.assertEqual((parsed["model"], parsed["model_context_window"]), ("vendor-pro", 262144))
+        self.assertEqual((parsed["matrix"], parsed["banner"]), ([[1, 2], [3]], "[not a table]\n"))
+        self.assertEqual(parsed["projects"], {"/work": {"trust_level": "trusted"}})
+        self.assertEqual(parsed["cli_auth_credentials_store"], "file")
+        self.assertLess(written.index("model = "), written.index("[projects"))
+
+        # a line inside a multi-line string that reads like the key: writing
+        # would change the string, so nothing is written
+        other = "3" * 24
+        other_config = self.profile(self.CODEX, other) / "config"
+        other_config.mkdir(parents=True)
+        tricky = 'notes = """\nmodel = "inside a string"\n"""\n'
+        (other_config / "config.toml").write_text(tricky)
+        self.account(self.CODEX, other, "OPENAI_API_KEY", self.base + "/v1")
+        res = self.run_rt("apply-models", {"spec": self.CODEX, "account_id": other, "models": picks, "model": "vendor-pro"},
+                          check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("未覆盖", res.stderr)
+        after = (other_config / "config.toml").read_text()
+        self.assertTrue(after.startswith(tricky), after)
+        self.assertEqual(json.loads((self.profile(self.CODEX, other) / "credentials.json").read_text())["models"], [])
+
+    def test_a_closed_way_out_says_so_and_never_outlasts_the_workbench(self):
+        rt = load_runtime(self.home)
+        from unittest import mock
+        failed = socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+        with mock.patch.object(rt.socket, "getaddrinfo", side_effect=failed):
+            with self.assertRaises(rt._ModelListError) as caught:
+                rt.fetch_model_rows("openai", "https://gw.example/v1", "sk-x")
+        self.assertIn("外网可能未放行", str(caught.exception))
+        self.assertNotIn("sk-x", str(caught.exception))
+
+        # a name lookup that hangs, and a peer that drips one byte at a time:
+        # neither is bounded by a request's own timeout
+        rt.MODEL_LIST_DEADLINE = 0.6
+        with mock.patch.object(rt.socket, "getaddrinfo", side_effect=lambda *a, **k: time.sleep(5)):
+            started = time.monotonic()
+            with self.assertRaises(rt._ModelListError) as caught:
+                rt.fetch_model_rows("openai", "https://gw.example/v1", "sk-x")
+            self.assertLess(time.monotonic() - started, 2.0)
+        self.assertIn("获取模型列表超时", str(caught.exception))
+        drip = _RawServer(drip=0.05)
+        self.addCleanup(drip.close)
+        started = time.monotonic()
+        with self.assertRaises(rt._ModelListError) as caught:
+            rt.fetch_model_rows("openai", f"http://127.0.0.1:{drip.port}/v1", "sk-x")
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertIn("获取模型列表超时", str(caught.exception))
+
+        # the workbench says the gate is closed: nothing is asked, a saved
+        # account keeps its picks or its cached list
+        account_id = "2" * 24
+        gateway = "https://gw.example/v1"
+        self.account(self.PI, account_id, "OPENAI_API_KEY", gateway, models=[{"id": "house-coder"}], model="house-coder")
+        offline = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id, "network_paused": True}).stdout)
+        self.assertEqual(([m["id"] for m in offline["picks"]], offline["error"]), (["house-coder"], "外网未放行，无法获取模型列表"))
+        cache = self.profile(self.PI, account_id) / "models-cache.json"
+        cache.write_text(json.dumps({"key": rt._models_cache_key("openai", gateway, self.mock.key),
+                                     "rows": [{"id": "house-coder", "name": "house-coder"}], "list_url": gateway + "/models",
+                                     "fetched_at": 1, "fetch_ms": 5, "bytes": 10}))
+        cached = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id, "network_paused": True}).stdout)
+        self.assertTrue(cached["cached"])
+        self.assertNotIn("error", cached)
+        refreshed = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id, "network_paused": True,
+                                                            "refresh": True}).stdout)
+        self.assertEqual((refreshed["cached"], refreshed["error"]), (True, "外网未放行，列表未刷新"))
+        draft = self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key, "env_var": "OPENAI_API_KEY",
+                                            "base_url": gateway, "network_paused": True}, check=False)
+        self.assertIn("外网未放行，无法获取模型列表", draft.stderr)
+        # a gateway on this guest needs no way out
+        local = json.loads(self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key, "env_var": "OPENAI_API_KEY",
+                                                        "base_url": self.base + "/v1", "network_paused": True}).stdout)
+        self.assertTrue(local["rows"])
+
+    def test_a_base_without_a_version_is_saved_as_the_list_answered_it(self):
+        draft = json.loads(self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key, "env_var": "OPENAI_API_KEY",
+                                                        "base_url": self.base}).stdout)
+        self.assertEqual((draft["list_url"], draft["base_url"]), (self.base + "/v1/models", self.base + "/v1"))
+        versioned = json.loads(self.run_rt("list-models", {"spec": self.PI, "api_key": self.mock.key, "env_var": "OPENAI_API_KEY",
+                                                            "base_url": self.base + "/v1"}).stdout)
+        self.assertNotIn("base_url", versioned)
+        account_id = "1" * 24
+        before = self.account(self.PI, account_id, "OPENAI_API_KEY", self.base)
+        listed = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id}).stdout)
+        again = json.loads(self.run_rt("list-models", {"spec": self.PI, "account_id": account_id}).stdout)
+        self.assertEqual((listed["base_url"], again["cached"], again["base_url"]), (self.base + "/v1", True, self.base + "/v1"))
+        picks = [{"id": "vendor-pro", "name": "Vendor Pro", "context_window": 262144, "max_tokens": 32768}]
+        refused = self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "models": picks, "model": "vendor-pro",
+                                               "base_url": "https://elsewhere.example/v1"}, check=False)
+        self.assertIn("只能补上 /v1", refused.stderr)
+        applied = json.loads(self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "models": picks,
+                                                           "model": "vendor-pro", "base_url": self.base + "/v1"}).stdout)
+        self.assertEqual(applied["base_url"], self.base + "/v1")
+        self.assertNotEqual(applied["key_fingerprint"], before["key_fingerprint"])
+        cred = json.loads((self.profile(self.PI, account_id) / "credentials.json").read_text())
+        self.assertEqual((cred["base_url"], cred["key_fingerprint"]), (self.base + "/v1", applied["key_fingerprint"]))
+        cage = json.loads((self.profile(self.PI, account_id) / "config/models.json").read_text())["providers"]["cage"]
+        self.assertEqual(cage["baseUrl"], self.base + "/v1")
+
+    def test_address_rules_google_openai_and_bare_hosts(self):
+        rt = load_runtime(self.home)
+        self.assertEqual(rt._model_protocol("GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/openai"), "openai")
+        self.assertEqual(rt._model_protocol("GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/openai/"), "openai")
+        self.assertEqual(rt._model_protocol("GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta"), "gemini")
+        self.assertEqual(rt._model_list_urls("https://generativelanguage.googleapis.com/v1beta/openai", False),
+                         ["https://generativelanguage.googleapis.com/v1beta/openai/models"])
+        for base in ("https://api", "https://openai", "https://v1", "https://gw:8443/api", "https://anthropic"):
+            urls = rt._model_list_urls(base, base.endswith("anthropic"))
+            self.assertTrue(urls)
+            for url in urls:
+                self.assertEqual(rt._url_origin(url), rt._url_origin(base), url)
+        self.assertEqual(rt._model_list_urls("https://api", False), ["https://api/models", "https://api/v1/models"])
+        self.assertIn("https://gw:8443/v1/models", rt._model_list_urls("https://gw:8443/api", False))
+
+    def test_unpicking_every_model_clears_the_default(self):
+        account_id = "0" * 24
+        picks = [{"id": "vendor-pro", "name": "Vendor Pro"}, {"id": "big-out", "name": "big-out"}]
+        self.account(self.CODEX, account_id, "OPENAI_API_KEY", self.base + "/v1", models=picks, model="big-out")
+        profile = self.profile(self.CODEX, account_id)
+        self.assertIn("export OPENAI_MODEL=big-out", (profile / "profile.env").read_text())
+        cleared = json.loads(self.run_rt("apply-models", {"spec": self.CODEX, "account_id": account_id, "models": [], "model": ""}).stdout)
+        self.assertEqual((cleared["model"], cleared["model_count"]), ("", 0))
+        self.assertEqual(json.loads((profile / "credentials.json").read_text())["model"], "")
+        self.assertNotIn("OPENAI_MODEL", (profile / "profile.env").read_text())
+        self.assertNotIn("model = ", (profile / "config/config.toml").read_text())
+        # a default typed by hand, with nothing ever picked, stays
+        typed = "a1" * 12
+        self.account(self.CODEX, typed, "OPENAI_API_KEY", self.base + "/v1", model="house-model")
+        kept = json.loads(self.run_rt("apply-models", {"spec": self.CODEX, "account_id": typed, "models": [], "model": "",
+                                                        "protocol": "anthropic"}).stdout)
+        self.assertEqual(kept["model"], "house-model")
+
+    def test_pi_scope_matches_ids_with_colons(self):
+        account_id = "b1" * 12
+        config = self.profile(self.PI, account_id) / "config"
+        config.mkdir(parents=True)
+        (config / "settings.json").write_text(json.dumps({"enabledModels": ["ollama/q"]}))
+        self.account(self.PI, account_id, "OPENAI_API_KEY", self.base + "/v1")
+        picks = [{"id": "qwen3:32b", "name": "qwen3:32b"}]
+        for _ in range(2):
+            self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "models": picks, "model": "qwen3:32b"})
+        self.assertEqual(json.loads((config / "settings.json").read_text())["enabledModels"], ["ollama/q", "cage/qwen3:32b"])
+        (config / "settings.json").write_text(json.dumps({"enabledModels": ["ollama/q", "cage/qwen3:32b:high"]}))
+        self.run_rt("apply-models", {"spec": self.PI, "account_id": account_id, "models": picks, "model": "qwen3:32b"})
+        self.assertEqual(json.loads((config / "settings.json").read_text())["enabledModels"], ["ollama/q", "cage/qwen3:32b:high"])
 
 
 FIXTURES = Path(__file__).with_name("testdata") / "pi-google"

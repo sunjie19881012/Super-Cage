@@ -68,9 +68,13 @@ const { browser, page, errors } = await createWorkbench({
       const body = route.request().postDataJSON();
       modelRequests.push(body);
       const saved = body.account_id === accounts[0].id;
+      // a refresh where the vendor dropped a model the user just picked
+      const rows = saved && body.refresh ? listed.filter((m) => m.id !== "google/gemini-2.5-pro") : listed;
       await new Promise((resolve) => setTimeout(resolve, 120));
       await route.fulfill({ json: {
-        models: saved ? [...listed, { id: "retired-model", name: "retired-model", context_window: 32768, max_tokens: 8192, reasoning: false, images: false, unlisted: true }] : listed,
+        models: saved ? [...rows, { id: "retired-model", name: "retired-model", context_window: 32768, max_tokens: 8192, reasoning: false, images: false, unlisted: true }] : rows,
+        // a base typed without its version answered under /v1
+        ...(body.base_url === "https://gw.example" ? { base_url: "https://gw.example/v1", list_url: "https://gw.example/v1/models" } : {}),
         selected: saved ? ["anthropic/claude-sonnet-4.5", "retired-model"] : [],
         default_model: saved ? "anthropic/claude-sonnet-4.5" : "",
         protocol: "openai", list_url: "https://openrouter.ai/api/v1/models", fetched_at: 1764300000,
@@ -110,6 +114,22 @@ try {
   assert.equal(added.model, "deepseek/deepseek-v3.2");
   assert.deepEqual(added.models.map((m) => [m.id, m.context_window, m.max_tokens]), [["openai/gpt-5.1", 400000, 128000], ["deepseek/deepseek-v3.2", 163840, 65536]]);
   assert.equal(added.protocol, "");
+  assert.equal(added.base_url, "https://openrouter.ai/api/v1");
+
+  // A base without a version: saved as the list answered it, said in one line.
+  await page.getByRole("button", { name: "添加 API Key" }).click();
+  const bare = page.getByRole("form", { name: "添加 API Key" });
+  await bare.getByLabel("API Key").fill("sk-synthetic-not-a-key");
+  await bare.getByLabel("Base URL").fill("https://gw.example");
+  await bare.getByRole("button", { name: "获取模型" }).click();
+  await bare.getByText("Base URL 将保存为 https://gw.example/v1").waitFor();
+  await bare.getByRole("checkbox", { name: /GLM 4\.6/ }).check();
+  await shot("bare-base");
+  await bare.getByRole("button", { name: "保存" }).click();
+  await page.waitForTimeout(200);
+  const bareAdded = mutations.filter((m) => m.action === "add_api_key").at(-1);
+  assert.equal(bareAdded.base_url, "https://gw.example/v1");
+  assert.deepEqual(bareAdded.models.map((m) => m.id), ["z-ai/glm-4.6"]);
 
   // A saved account: its list comes from the cache, an unlisted pick stays.
   const card = page.getByRole("article", { name: "OpenRouter 主力" });
@@ -117,11 +137,20 @@ try {
   await card.getByText("已选 2 / 10").waitFor();
   assert.deepEqual(modelRequests.at(-1), { account_id: accounts[0].id, protocol: "", refresh: false });
   await card.getByRole("checkbox", { name: /Gemini 2\.5 Pro/ }).check();
+  // 刷新 drops it from the list: it stays in view, checked and counted
+  await card.getByRole("button", { name: "重新获取模型列表" }).click();
+  await card.getByText("已选 3 / 10").waitFor();
+  const gone = card.locator("li").filter({ hasText: "Gemini 2.5 Pro" });
+  await gone.getByText("不在列表").waitFor();
+  assert.equal(await gone.getByRole("checkbox").isChecked(), true);
+  assert.equal(await card.locator("li[data-picked=true]").count(), 3, "the count matches the checked rows");
   await shot("models");
   await card.getByRole("button", { name: "保存" }).click();
   await page.waitForTimeout(200);
   const set = mutations.find((m) => m.action === "set_models");
   assert.deepEqual(set.models.map((m) => m.id), ["anthropic/claude-sonnet-4.5", "retired-model", "google/gemini-2.5-pro"]);
+  assert.equal(set.models[2].context_window, 1048576, "a pick the refresh dropped keeps its facts");
+  assert.equal(set.base_url, undefined);
   assert.equal(set.model, "anthropic/claude-sonnet-4.5");
 
   // Settings keep the default model as it is.

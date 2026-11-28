@@ -162,7 +162,11 @@ function AddAPIKeyForm({ spec, busy, submitting, onSubmit, onCancel }) {
     e.preventDefault();
     if (!request.api_key) return;
     const body = { action: "add_api_key", label: label.trim(), ...request };
-    if (modelsOpen && picked) Object.assign(body, { models: picked.models, model: picked.model, protocol: picked.protocol });
+    if (modelsOpen && picked) {
+      Object.assign(body, { models: picked.models, model: picked.model, protocol: picked.protocol });
+      // the list answered under the typed base's /v1: the CLI is given that
+      if (picked.base_url) body.base_url = picked.base_url;
+    }
     try {
       await onSubmit(body);
     } catch {
@@ -327,7 +331,8 @@ function AccountModels({ spec, account, busy, onMutate, onClose }) {
   const request = useMemo(() => ({ account_id: account.id }), [account.id]);
   const save = async () => {
     try {
-      await onMutate({ action: "set_models", id: account.id, models: picked.models, model: picked.model, protocol: picked.protocol });
+      await onMutate({ action: "set_models", id: account.id, models: picked.models, model: picked.model, protocol: picked.protocol,
+        ...(picked.base_url ? { base_url: picked.base_url } : {}) });
       onClose();
     } catch {
       // Shown by the panel.

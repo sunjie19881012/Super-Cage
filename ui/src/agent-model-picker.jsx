@@ -7,7 +7,9 @@ import {
   agentModelsPath,
   formatBytes,
   formatTokens,
+  pickerModels,
   protocolLabel,
+  rememberModels,
   selectionFrom,
   selectionPayload,
   setDefaultModel,
@@ -20,10 +22,13 @@ import "./agent-model-picker.css";
 
 // The models of an API key: fetched once when this opens (the workbench
 // keeps a saved account's list until 刷新), picked, one of them the default.
-// It reports {models, model, protocol, touched} to the form that saves it.
+// It reports {models, model, protocol, base_url, touched} to the form that
+// saves it; base_url is the base the list answered at when the typed one
+// lacked its /v1, and saving it counts as a change.
 export function AgentModelPicker({ agentId, request, initialProtocol = "", disabled, onChange }) {
   const [protocol, setProtocol] = useState(initialProtocol);
   const [list, setList] = useState(null);
+  const [known, setKnown] = useState(() => new Map());
   const [typed, setTyped] = useState([]);
   const [selection, setSelection] = useState({ ids: [], model: "" });
   const [touched, setTouched] = useState(false);
@@ -43,6 +48,7 @@ export function AgentModelPicker({ agentId, request, initialProtocol = "", disab
       const result = await api(agentModelsPath(agentId), { ...JSON.parse(requestKey), protocol, refresh });
       if (current !== ticket.current) return;
       setList(result);
+      setKnown((prev) => rememberModels(prev, result.models));
       setError(result.error || "");
       if (!touchedRef.current) setSelection(selectionFrom(result));
     } catch (e) {
@@ -57,10 +63,11 @@ export function AgentModelPicker({ agentId, request, initialProtocol = "", disab
     return () => { ticket.current += 1; };
   }, [fetchList]);
 
-  const models = useMemo(() => [...(list?.models || []), ...typed], [list, typed]);
+  const models = useMemo(() => pickerModels(list?.models, typed, selection, known), [list, typed, selection, known]);
+  const baseURL = list?.base_url || "";
   useEffect(() => {
-    onChange?.({ ...selectionPayload(models, selection), protocol, touched });
-  }, [models, selection, protocol, touched, onChange]);
+    onChange?.({ ...selectionPayload(models, selection), protocol, base_url: baseURL, touched: touched || Boolean(baseURL) });
+  }, [models, selection, protocol, baseURL, touched, onChange]);
 
   const change = (next) => {
     touchedRef.current = true;
@@ -121,6 +128,7 @@ export function AgentModelPicker({ agentId, request, initialProtocol = "", disab
       </div>
 
       {error && <div className="error-message" role="alert">{error}</div>}
+      {baseURL && <p className="agent-models-note" title={baseURL}>Base URL 将保存为 {baseURL}</p>}
       {loading && !list && (
         <p className="agent-models-note"><LoaderCircle size={14} className="spin" /> 正在获取模型列表…</p>
       )}

@@ -238,3 +238,151 @@ func TestAgentAPIKeyModelsEndToEnd(t *testing.T) {
 		t.Fatalf("roster on disk: %v %s", err, disk)
 	}
 }
+
+// agentModelsTestServer is a workbench whose guest runtime runs here, under
+// a private HOME, for every runtime call.
+func agentModelsTestServer(t *testing.T) (*Server, string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the guest runtime runs on Linux and macOS guests")
+	}
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+	helper, err := filepath.Abs(filepath.Join("..", "cage", "agent-runtime.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	s := testServer(t)
+	s.agentCLIs.runtimeHook = func(ctx context.Context, subcmd string, input, output any) error {
+		data, err := json.Marshal(input)
+		if err != nil {
+			return err
+		}
+		cmd := exec.CommandContext(ctx, python, "-I", helper, subcmd)
+		cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "NO_PROXY=*", "no_proxy=*"}
+		cmd.Stdin = bytes.NewReader(data)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil {
+			return errors.New(strings.TrimSpace(stderr.String()))
+		}
+		if output != nil && len(bytes.TrimSpace(out)) > 0 {
+			return json.Unmarshal(out, output)
+		}
+		return nil
+	}
+	return s, home
+}
+
+// What the review of the model lists found, through the routes the page
+// uses: 自动 decides by the address for a saved account too; a closed way
+// out is said before anything is asked, and a saved account keeps its
+// picks; a base without a version is saved as the list answered it;
+// unpicking everything clears the default; a bad pick is named.
+func TestAgentModelsFollowTheAddressTheGateAndThePicks(t *testing.T) {
+	const key = "sk-mock-provider-key-8765"
+	vendor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" || r.Header.Get("Authorization") != "Bearer "+key {
+			http.Error(w, `{"error":{"message":"no"}}`, http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"vendor-pro","context_length":262144},{"id":"del\u007fmodel"},{"id":"plain","display_name":"Plain\u0085Name"}]}`))
+	}))
+	t.Cleanup(vendor.Close)
+	s, _ := agentModelsTestServer(t)
+	post := func(path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		w := request(s, "POST", path, s.origin, body, true)
+		if strings.Contains(w.Body.String(), key) {
+			t.Fatalf("%s answered with the key: %s", path, w.Body.String())
+		}
+		return w
+	}
+	list := func(body string) (l agentModelList) {
+		t.Helper()
+		w := post("/api/agent-clis/pi/models", body)
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &l) != nil {
+			t.Fatalf("models %s: %d %s", body, w.Code, w.Body.String())
+		}
+		return l
+	}
+	roster := func(w *httptest.ResponseRecorder) []agentAccount {
+		t.Helper()
+		var reply struct {
+			Accounts []agentAccount `json:"accounts"`
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &reply) != nil {
+			t.Fatalf("accounts: %d %s", w.Code, w.Body.String())
+		}
+		return reply.Accounts
+	}
+
+	// a base with no version: listed at its /v1, and that is the base offered
+	draft := list(`{"api_key":"` + key + `","env_var":"OPENAI_API_KEY","base_url":"` + vendor.URL + `"}`)
+	if draft.BaseURL != vendor.URL+"/v1" || draft.ListURL != vendor.URL+"/v1/models" {
+		t.Fatalf("unversioned base: %+v", draft)
+	}
+	ids := []string{}
+	for _, m := range draft.Models {
+		ids = append(ids, m.ID)
+	}
+	if strings.Join(ids, ",") != "vendor-pro,plain" || draft.Models[1].Name != "Plain Name" {
+		t.Fatalf("listed rows: %+v", draft.Models)
+	}
+	accounts := roster(post("/api/agent-clis/pi/accounts", `{"action":"add_api_key","label":"Gw","api_key":"`+key+`","env_var":"OPENAI_API_KEY","base_url":"`+vendor.URL+`","protocol":"anthropic"}`))
+	acc := accounts[0]
+	if acc.Protocol != "anthropic" {
+		t.Fatalf("saved protocol: %+v", acc)
+	}
+	// left out, the saved choice stands; 自动 ("" or auto) asks the address
+	if got := list(`{"account_id":"` + acc.ID + `"}`).Protocol; got != "anthropic" {
+		t.Fatalf("no protocol sent: %q", got)
+	}
+	for _, auto := range []string{"", "auto"} {
+		if got := list(`{"account_id":"` + acc.ID + `","protocol":"` + auto + `","refresh":true}`); got.Protocol != "openai" || got.BaseURL != vendor.URL+"/v1" {
+			t.Fatalf("自动 (%q): %+v", auto, got)
+		}
+	}
+	// saved with the base the list answered at, the default the second pick
+	accounts = roster(post("/api/agent-clis/pi/accounts", `{"action":"set_models","id":"`+acc.ID+`","protocol":"","base_url":"`+vendor.URL+`/v1","model":"plain","models":[{"id":"vendor-pro"},{"id":"plain"}]}`))
+	if a := accounts[0]; a.BaseURL != vendor.URL+"/v1" || a.Model != "plain" || a.ModelCount != 2 || a.Protocol != "" {
+		t.Fatalf("after set_models: %+v", a)
+	}
+	// every pick taken out: no default model is left behind
+	accounts = roster(post("/api/agent-clis/pi/accounts", `{"action":"set_models","id":"`+acc.ID+`","protocol":"","model":"","models":[]}`))
+	if a := accounts[0]; a.Model != "" || a.ModelCount != 0 {
+		t.Fatalf("after unpicking all: %+v", a)
+	}
+	// a pick that breaks the rules is named
+	if w := post("/api/agent-clis/pi/accounts", `{"action":"set_models","id":"`+acc.ID+`","models":[{"id":"a\u007fb"}]}`); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"a\x7fb"`) || !strings.Contains(w.Body.String(), "控制字符") {
+		t.Fatalf("a DEL in an id: %d %s", w.Code, w.Body.String())
+	}
+
+	// the network paused: a draft for a gateway outside is refused at once,
+	// one on the guest itself still lists; a saved account keeps its picks
+	accounts = roster(post("/api/agent-clis/pi/accounts", `{"action":"add_api_key","label":"Out","api_key":"`+key+`","env_var":"OPENAI_API_KEY","base_url":"https://gw.example/v1","model":"house","models":[{"id":"house"}]}`))
+	var outside agentAccount
+	for _, a := range accounts {
+		if a.Label == "Out" {
+			outside = a
+		}
+	}
+	s.mu.Lock()
+	s.networkPaused = true
+	s.mu.Unlock()
+	if w := post("/api/agent-clis/pi/models", `{"api_key":"`+key+`","env_var":"OPENAI_API_KEY","base_url":"https://gw.example/v1"}`); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "外网未放行，无法获取模型列表") {
+		t.Fatalf("draft with the network paused: %d %s", w.Code, w.Body.String())
+	}
+	if l := list(`{"api_key":"` + key + `","env_var":"OPENAI_API_KEY","base_url":"` + vendor.URL + `/v1"}`); len(l.Models) != 2 {
+		t.Fatalf("a gateway on the guest with the network paused: %+v", l)
+	}
+	saved := list(`{"account_id":"` + outside.ID + `"}`)
+	if saved.Error != "外网未放行，无法获取模型列表" || len(saved.Models) != 1 || !saved.Models[0].Unlisted || len(saved.Selected) != 1 {
+		t.Fatalf("saved account with the network paused: %+v", saved)
+	}
+}

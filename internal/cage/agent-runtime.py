@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 import errno
 import fcntl
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -40,6 +41,10 @@ import tarfile
 import tempfile
 import threading
 import time
+try:
+    import tomllib
+except ImportError:  # Python before 3.11; Super Cage's guests ship 3.13
+    tomllib = None
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -450,17 +455,19 @@ def ensure_codex_file_credentials_store(cfg_dir):
     except OSError:
         return
     lines = text.splitlines(keepends=True)
-    first_table_idx = None
-    for idx, line in enumerate(lines):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if stripped.startswith("["):
-            first_table_idx = idx
-            break
-        if re.match(r"^cli_auth_credentials_store\s*=", stripped):
+    before = None
+    if tomllib is not None:
+        try:
+            before = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            return  # a file the user broke is left as it is
+        if "cli_auth_credentials_store" in before:
             return
-    if first_table_idx is not None:
+    # the first real table: a [ line inside a multi-line value is none
+    first_table_idx = _toml_first_table(lines)
+    if any(re.match(r"^\s*cli_auth_credentials_store\s*=", line) for line in lines[:first_table_idx]):
+        return
+    if first_table_idx < len(lines):
         prefix = "".join(lines[:first_table_idx])
         suffix = "".join(lines[first_table_idx:])
         if prefix and not prefix.endswith("\n"):
@@ -471,6 +478,13 @@ def ensure_codex_file_credentials_store(cfg_dir):
         if body and not body.endswith("\n"):
             body += "\n"
         updated = body + setting_line
+    if before is not None:
+        try:
+            after = tomllib.loads(updated)
+        except tomllib.TOMLDecodeError:
+            return
+        if after.pop("cli_auth_credentials_store", None) != "file" or after != before:
+            return
     atomic_write_text(cfg_path, updated, mode=existing_mode or 0o600)
 
 
@@ -1693,21 +1707,43 @@ def uninstall_agent(payload):
     return {"ok": True}
 
 
+# The hosts a gateway may be reached at over plain HTTP: this guest itself.
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
 def _validate_base_url(base_url):
     base_url = (base_url or "").strip()
     if base_url:
         parsed = urlparse(base_url)
         if parsed.scheme not in ("https", "http") or not parsed.hostname or parsed.username or parsed.password:
             raise ValueError("自定义网关地址无效")
-        if parsed.scheme == "http" and parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+        if parsed.scheme == "http" and parsed.hostname not in LOOPBACK_HOSTS:
             raise ValueError("非本机网关必须使用 HTTPS 地址")
     return base_url
 
 
+def _model_text_ok(text):
+    """A model id or name as the workbench, this runtime and the page all
+    take it (agent_models.go validAgentModelText): at most 128 bytes of
+    UTF-8 and no control character, C0, DEL and C1 alike."""
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        return False
+    return size <= 128 and not any(unicodedata.category(ch) == "Cc" for ch in text)
+
+
+def _model_label(model_id):
+    """A model id for an error line: quoted, controls escaped, clipped."""
+    shown = "".join(f"\\x{ord(ch):02x}" if unicodedata.category(ch) == "Cc"
+                    else f"\\u{ord(ch):04x}" if unicodedata.category(ch) == "Cs" else ch for ch in str(model_id))
+    return '"' + _clip_bytes(shown, 60) + '"'
+
+
 def _validate_model(model):
     model = (model or "").strip()
-    if len(model) > 128 or any(ch in model for ch in ("\x00", "\r", "\n")):
-        raise ValueError("模型名称无效")
+    if not _model_text_ok(model):
+        raise ValueError(f"模型 {_model_label(model)} 无效：最多 128 字节，不能含控制字符")
     return model
 
 
@@ -1798,7 +1834,10 @@ def set_api_key(payload):
         if protocol:
             record["protocol"] = protocol
         record["native_default"] = str(previous.get("native_default") or "")
-        files = native_model_files(spec, account_id, record)
+        # an account with no models picked, now or before, leaves the CLI's
+        # own config files alone: not read, not rewritten
+        had_picks = any(isinstance(m, dict) for m in previous.get("models") or [])
+        files = native_model_files(spec, account_id, record) if ids or had_picks else []
         record["native_default"] = record["model"] if ids else ""
         atomic_write_json(base / "credentials.json", record, mode=0o600)
         _commit_model_files(files)
@@ -1850,8 +1889,9 @@ def update_api_key_meta(payload):
             "key_fingerprint": fingerprint,
             "updated_at": int(time.time()),
         })
-        # a new gateway or variable is written into the CLI's config too
-        files = native_model_files(spec, account_id, cred)
+        # a new gateway or variable is written into the CLI's config too;
+        # with no models picked there is nothing of Super Cage's in it
+        files = native_model_files(spec, account_id, cred) if picked else []
         cred["native_default"] = cred["model"] if picked else ""
         atomic_write_json(cred_path, cred, mode=0o600)
         _commit_model_files(files)
@@ -1895,7 +1935,9 @@ def clear_credentials(payload):
 # ---------------------------------------------------------------------------
 
 MODEL_LIST_TIMEOUT = 8.0
-MODEL_LIST_DEADLINE = 20.0
+# Every URL tried, name lookups included, within this; the workbench gives
+# the whole call 25 s (agent_models.go agentModelsTimeout).
+MODEL_LIST_DEADLINE = 18.0
 MODEL_LIST_MAX_BYTES = 8 << 20
 MODEL_LIST_PAGES = 20
 MODEL_LIST_PAGE_LIMIT = 1000
@@ -1950,13 +1992,29 @@ class _ModelListError(ValueError):
         super().__init__(_clip_bytes(reason, 110) + (f"（{_clip_bytes(url, 80)}）" if url else ""))
 
 
+def _url_origin(url):
+    """(scheme, host, port) of a URL, the host lowercased and the port the
+    scheme's default when none is written; None for a port that isn't one."""
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    return scheme, (parsed.hostname or "").lower(), port or {"https": 443, "http": 80}.get(scheme)
+
+
 class _SameHostRedirects(urllib.request.HTTPRedirectHandler):
-    """Follow a list's redirect on its own host only: the key goes in headers,
-    and a redirect elsewhere would carry it there."""
+    """Follow a list's redirect on its own host and port only, and to plain
+    HTTP only on this guest (as _validate_base_url): the key goes in headers,
+    and a redirect elsewhere or to HTTP would carry it there."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if urlparse(newurl).netloc != urlparse(req.full_url).netloc:
+        old, new = _url_origin(req.full_url), _url_origin(newurl)
+        if old is None or new is None or new[1:] != old[1:]:
             raise _ModelListError("重定向到其他主机，已停止", req.full_url)
+        if new[0] != "https" and not (new[0] == "http" and new[1] in LOOPBACK_HOSTS):
+            raise _ModelListError("重定向到非 HTTPS 地址，已停止", req.full_url)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -1970,6 +2028,9 @@ def _model_protocol(env_var, base_url, requested=""):
     if base_url:
         parsed = urlparse(base_url)
         host, path = (parsed.hostname or "").lower(), parsed.path.rstrip("/").lower()
+        if path.endswith("/openai"):
+            # an OpenAI-compatible endpoint, Google's .../v1beta/openai included
+            return "openai"
         if host == "api.anthropic.com" or host.endswith(".anthropic.com") or path.endswith("/anthropic") or "/anthropic/" in path + "/":
             return "anthropic"
         if host == "generativelanguage.googleapis.com" or path.endswith("/v1beta"):
@@ -2000,25 +2061,45 @@ def _base_versioned(base):
 
 def _model_list_urls(base, anthropic):
     """magpie's listURLs: base/models, and around a base with no version in
-    its path (or any Anthropic base) the /v1 that may have been left out."""
+    its path (or any Anthropic base) the /v1 that may have been left out.
+    The suffixes come off the path only, and every URL is on the base's own
+    scheme, host and port: the key goes to no other."""
+    parsed = urlparse(base)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    path = base[len(origin):] if base.startswith(origin) else ""
     urls = []
 
     def add(url):
-        if url not in urls:
+        if url not in urls and _url_origin(url) == _url_origin(base):
             urls.append(url)
 
     add(base + "/models")
     if anthropic or not _base_versioned(base):
         add(base + "/v1/models")
-        root = base
+        root = path
         for suffix in MODEL_ROOT_SUFFIXES:
             if root.endswith(suffix):
                 root = root[: -len(suffix)]
-        add(root + "/v1/models")
-        add(root + "/models")
-        if base.endswith("/openai") and not _base_versioned(base):
-            add(base[: -len("/openai")] + "/api/v1/models")
+        add(origin + root + "/v1/models")
+        add(origin + root + "/models")
+        if path.endswith("/openai") and not _base_versioned(base):
+            add(origin + path[: -len("/openai")] + "/api/v1/models")
     return urls
+
+
+def _model_list_reason(error):
+    """Why a request got no answer, worded for the accounts page. The guest
+    cannot tell a closed egress gate from a dead address: both fail fast
+    (the gate answers name lookups with SERVFAIL and connections with a
+    reset), so the words say either."""
+    reason = getattr(error, "reason", None) or error
+    if isinstance(reason, socket.gaierror):
+        return "无法解析主机名：外网可能未放行，或地址有误"
+    if isinstance(reason, (ConnectionRefusedError, ConnectionResetError)):
+        return "连接被拒绝：外网可能未放行，或服务未在该端口监听"
+    if isinstance(reason, TimeoutError):
+        return "连接超时"
+    return str(reason)
 
 
 def _model_list_get(url, headers, deadline, counter):
@@ -2027,6 +2108,7 @@ def _model_list_get(url, headers, deadline, counter):
         raise _ModelListError("获取模型列表超时", url)
     request = urllib.request.Request(url, headers=headers, method="GET")
     opener = urllib.request.build_opener(_SameHostRedirects)
+    counter["url"] = url
     status = 0
     try:
         with opener.open(request, timeout=min(MODEL_LIST_TIMEOUT, left)) as response:
@@ -2036,13 +2118,15 @@ def _model_list_get(url, headers, deadline, counter):
         status = error.code
         try:
             body = error.read(65536)
-        except OSError:
+        except (OSError, http.client.HTTPException):
             body = b""
     except _ModelListError:
         raise
+    except http.client.HTTPException:
+        # something that isn't HTTP on that port, or an answer cut short
+        raise _ModelListError("返回的不是有效的 HTTP 响应", url) from None
     except (urllib.error.URLError, OSError, ValueError) as error:
-        reason = getattr(error, "reason", None) or error
-        raise _ModelListError(str(reason), url) from None
+        raise _ModelListError(_model_list_reason(error), url) from None
     counter["bytes"] += len(body)
     if len(body) > MODEL_LIST_MAX_BYTES:
         raise _ModelListError("模型列表超过 8 MiB", url)
@@ -2143,8 +2227,22 @@ def _model_row(model_id, row):
         reasoning = bool(capabilities.get("reasoning") or capabilities.get("thinking"))
     elif isinstance(row.get("supported_parameters"), list):
         reasoning = "reasoning" in row["supported_parameters"] or "include_reasoning" in row["supported_parameters"]
-    return {"id": model_id, "name": str(name)[:128] if name else model_id, "context": context, "output": output,
+    return {"id": model_id, "name": _model_name(name) or model_id, "context": context, "output": output,
             "reasoning": reasoning, "images": images}
+
+
+def _listed_model_id(raw):
+    """A list row's model id, or "" for one the picker could not save
+    (_model_text_ok): such rows are left out of the list."""
+    model_id = str(raw or "").strip()
+    return model_id if model_id and _model_text_ok(model_id) else ""
+
+
+def _model_name(raw):
+    """A vendor's display name as a model's name: one line with no control
+    characters, at most 128 bytes, cut at a character."""
+    text = "".join(" " if unicodedata.category(ch) in ("Cc", "Cs") else ch for ch in str(raw or ""))
+    return " ".join(text.split()).encode("utf-8")[:128].decode("utf-8", "ignore").strip()
 
 
 def _openai_list_rows(data):
@@ -2197,7 +2295,7 @@ def _fetch_gemini_list(base, key, deadline, counter):
         for row in data.get("models", []):
             if not isinstance(row, dict):
                 continue
-            model_id = str(row.get("name") or "").removeprefix("models/")
+            model_id = _listed_model_id(str(row.get("name") or "").removeprefix("models/"))
             methods = row.get("supportedGenerationMethods")
             if not model_id or (isinstance(methods, list) and methods and "generateContent" not in methods):
                 continue
@@ -2212,9 +2310,33 @@ def _fetch_gemini_list(base, key, deadline, counter):
 
 
 def fetch_model_rows(protocol, base, key):
-    """Ask the vendor for its models. Returns (list_url, rows, bytes)."""
+    """Ask the vendor for its models. Returns (list_url, rows, bytes).
+
+    The requests run on a worker held to MODEL_LIST_DEADLINE: a request's
+    own timeout leaves out the name lookup, which a slow resolver can hold
+    past the workbench's limit, and the workbench would then say only that
+    the helper did not answer."""
+    counter = {"bytes": 0, "url": ""}
+    box = {}
+
+    def work():
+        try:
+            box["value"] = _fetch_model_rows(protocol, base, key, counter)
+        except BaseException as error:  # handed to the caller as it is
+            box["error"] = error
+
+    worker = threading.Thread(target=work, name="model-list", daemon=True)
+    worker.start()
+    worker.join(MODEL_LIST_DEADLINE + 0.5)
+    if worker.is_alive():
+        raise _ModelListError(f"获取模型列表超时（{int(MODEL_LIST_DEADLINE)} 秒）", counter.get("url") or base)
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+def _fetch_model_rows(protocol, base, key, counter):
     deadline = time.monotonic() + MODEL_LIST_DEADLINE
-    counter = {"bytes": 0}
     if protocol == "gemini":
         url, rows = _fetch_gemini_list(base, key, deadline, counter)
         if not rows:
@@ -2237,8 +2359,8 @@ def fetch_model_rows(protocol, base, key):
         for row in listed:
             if not isinstance(row, dict):
                 continue
-            model_id = str(row.get("id") or row.get("name") or "").strip()
-            if not model_id or model_id in seen or len(model_id) > 128 or any(ord(ch) < 32 for ch in model_id):
+            model_id = _listed_model_id(row.get("id") or row.get("name"))
+            if not model_id or model_id in seen:
                 continue
             seen.add(model_id)
             if _chat_model(model_id, row):
@@ -2259,7 +2381,11 @@ def _models_cache_key(protocol, base, key):
 def list_models(payload):
     spec = payload["spec"]
     account_id = payload.get("account_id") or ""
-    requested = str(payload.get("protocol") or "")
+    # "auto" (or "") infers the format from the address; left out, a saved
+    # account's own choice stands
+    requested = payload.get("protocol")
+    # the workbench knows the egress gate is closed: nothing is asked
+    offline = bool(payload.get("network_paused"))
     picks, default_model, cache_path, cred = [], "", None, None
     if account_id:
         if account_id == "default":
@@ -2269,7 +2395,8 @@ def list_models(payload):
         if not isinstance(cred, dict) or not cred.get("api_key"):
             raise ValueError("未找到已保存的 API Key 凭据")
         key, env_var, base_url = str(cred["api_key"]), str(cred.get("env_var") or ""), str(cred.get("base_url") or "")
-        requested = requested or str(cred.get("protocol") or "")
+        if requested is None:
+            requested = str(cred.get("protocol") or "")
         picks = [m for m in cred.get("models") or [] if isinstance(m, dict) and m.get("id")]
         default_model = str(cred.get("model") or "")
         cache_path = base_dir / MODELS_CACHE_NAME
@@ -2282,6 +2409,7 @@ def list_models(payload):
             candidates = (spec.get("auth") or {}).get("api_key_env_vars") or []
             env_var = candidates[0] if candidates else ""
         base_url = _validate_base_url(payload.get("base_url"))
+    requested = str(requested or "")
     protocol = _model_protocol(env_var, base_url, requested)
     try:
         base = _model_base(protocol, env_var, base_url)
@@ -2290,12 +2418,26 @@ def list_models(payload):
             raise
         return _saved_picks_without_list(picks, default_model, protocol, error)
     _validate_base_url(base)
+    offline = offline and (urlparse(base).hostname or "") not in LOOPBACK_HOSTS
     fingerprint = _models_cache_key(protocol, base, key)
-    if cache_path is not None and not payload.get("refresh"):
+
+    def reply(record, cached, **extra):
+        out = {**{k: record.get(k) for k in ("rows", "list_url", "fetched_at", "fetch_ms", "bytes")},
+               "protocol": protocol, "cached": cached, "picks": picks, "model": default_model, **extra}
+        effective = _effective_model_base(protocol, base_url, base, str(record.get("list_url") or ""))
+        if effective:
+            out["base_url"] = effective
+        return out
+
+    if cache_path is not None and (offline or not payload.get("refresh")):
         cached = read_json(cache_path)
         if isinstance(cached, dict) and cached.get("key") == fingerprint and isinstance(cached.get("rows"), list):
-            return {**{k: cached.get(k) for k in ("rows", "list_url", "fetched_at", "fetch_ms", "bytes")},
-                    "protocol": protocol, "cached": True, "picks": picks, "model": default_model}
+            return reply(cached, True, **({"error": "外网未放行，列表未刷新"} if offline and payload.get("refresh") else {}))
+    if offline:
+        error = _ModelListError("外网未放行，无法获取模型列表")
+        if cache_path is None:
+            raise error
+        return _saved_picks_without_list(picks, default_model, protocol, error)
     started = time.monotonic()
     try:
         list_url, rows, size = fetch_model_rows(protocol, base, key)
@@ -2311,8 +2453,16 @@ def list_models(payload):
             # an account removed meanwhile keeps no cache
             if (cache_path.parent / "credentials.json").is_file():
                 atomic_write_json(cache_path, record, mode=0o600)
-    return {**{k: record[k] for k in ("rows", "list_url", "fetched_at", "fetch_ms", "bytes")},
-            "protocol": protocol, "cached": False, "picks": picks, "model": default_model}
+    return reply(record, False)
+
+
+def _effective_model_base(protocol, base_url, base, list_url):
+    """The base an OpenAI-compatible CLI should call: a typed base with no
+    version in its path whose list answered only at base/v1/models is that
+    base with /v1 (the CLIs add /chat/completions to it as written)."""
+    if protocol == "openai" and base_url and not _base_versioned(base) and list_url == base + "/v1/models":
+        return base + "/v1"
+    return ""
 
 
 def _saved_picks_without_list(picks, default_model, protocol, error):
@@ -2348,6 +2498,39 @@ def _model_picks(raw):
     return picks
 
 
+def _jsonc_loads(text):
+    """JSON the way the CLIs read their own configs: a leading BOM, // and
+    /* */ comments outside strings and trailing commas are let through. pi
+    1.7.0 strips the BOM of both its files and the // comments and trailing
+    commas of models.json (model-config.js, utils/json.js stripJsonComments);
+    OpenCode reads opencode.json as JSONC."""
+    text = text.lstrip("\ufeff")
+    out, i, n = [], 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            if j < 0:
+                raise ValueError("unterminated comment")
+            out.append(" ")
+            i = j + 2
+        else:
+            out.append(ch)
+            i += 1
+    bare = re.sub(r'"(?:\\.|[^"\\])*"|,(\s*[}\]])', lambda m: m.group(1) if m.group(1) is not None else m.group(0),
+                  "".join(out))
+    return json.loads(bare)
+
+
 def _read_config_object(path, label):
     """A CLI's JSON config as a dict: {} when missing; never one written over
     when it doesn't parse."""
@@ -2360,7 +2543,7 @@ def _read_config_object(path, label):
     if not text.strip():
         return {}
     try:
-        value = json.loads(text)
+        value = _jsonc_loads(text)
     except ValueError:
         raise ValueError(f"{label} 不是有效的 JSON，未覆盖：{path}") from None
     if not isinstance(value, dict):
@@ -2370,6 +2553,24 @@ def _read_config_object(path, label):
 
 def _json_text(value):
     return json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+
+
+def _json_same(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+# pi's thinking levels (cli/args.js VALID_THINKING_LEVELS): an enabledModels
+# pattern may end in :level.
+PI_THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def _pi_scope_names(pattern, ref):
+    """Whether a pi enabledModels pattern names ref, as written or with a
+    thinking level after it (pi's splitThinkingSuffix: the last colon, when
+    what follows is a level; model ids such as qwen3:32b keep theirs)."""
+    pattern = pattern.strip().lower()
+    head, sep, level = pattern.rpartition(":")
+    return pattern == ref.lower() or bool(sep) and level in PI_THINKING_LEVELS and head == ref.lower()
 
 
 def _picked_default(cred, picks):
@@ -2386,6 +2587,7 @@ def _pi_model_files(dirs, cred, protocol, base, env_var):
     models_path, settings_path = dirs["config"] / "models.json", dirs["config"] / "settings.json"
     doc = _read_config_object(models_path, "pi 的 models.json")
     settings = _read_config_object(settings_path, "pi 的 settings.json")
+    doc_was, settings_was = _json_same(doc), _json_same(settings)
     providers = doc.get("providers")
     if providers is None:
         providers = {}
@@ -2418,7 +2620,7 @@ def _pi_model_files(dirs, cred, protocol, base, env_var):
         scope = settings.get("enabledModels")
         ref = f"{NATIVE_PROVIDER_ID}/{default}"
         if isinstance(scope, list) and scope and all(isinstance(p, str) for p in scope):
-            if not any(p.split(":", 1)[0].strip().lower() == ref.lower() for p in scope):
+            if not any(_pi_scope_names(p, ref) for p in scope):
                 settings["enabledModels"] = scope + [ref]
     else:
         providers.pop(NATIVE_PROVIDER_ID, None)
@@ -2436,20 +2638,39 @@ def _pi_model_files(dirs, cred, protocol, base, env_var):
         doc["providers"] = providers
     else:
         doc.pop("providers", None)
-    files = [(models_path, _json_text(doc) if doc else None), (settings_path, _json_text(settings) if settings else None)]
+    # a file whose content stays the same is not rewritten: its comments,
+    # layout and mode stay as the user left them
+    files = []
+    if _json_same(doc) != doc_was:
+        files.append((models_path, _json_text(doc) if doc else None))
+    if _json_same(settings) != settings_was:
+        files.append((settings_path, _json_text(settings) if settings else None))
     return files
+
+
+def _toml_first_table(lines):
+    """The index of the line that opens a TOML document's first table: the
+    first line starting with [ whose lines before it parse on their own, so
+    a [ line inside a multi-line array or string is not taken for one.
+    Without tomllib, the first line starting with [."""
+    for index, line in enumerate(lines):
+        if not line.strip().startswith("["):
+            continue
+        if tomllib is None:
+            return index
+        try:
+            tomllib.loads("".join(lines[:index]))
+        except tomllib.TOMLDecodeError:
+            continue
+        return index
+    return len(lines)
 
 
 def _toml_top_set(text, values):
     """Set (or, for None, take out) top-level single-line keys of a TOML
     document, before its first table; the rest is left as written."""
     lines = text.splitlines(keepends=True)
-    first_table = len(lines)
-    for index, line in enumerate(lines):
-        stripped = line.strip()
-        if stripped.startswith("["):
-            first_table = index
-            break
+    first_table = _toml_first_table(lines)
     head = [line for line in lines[:first_table]
             if not any(re.match(rf"^\s*{re.escape(k)}\s*=", line) for k in values)]
     if head and not head[-1].endswith("\n"):
@@ -2466,6 +2687,12 @@ def _toml_top_set(text, values):
 
 
 def _toml_top_string(text, key):
+    if tomllib is not None:
+        try:
+            value = tomllib.loads(text).get(key)
+        except tomllib.TOMLDecodeError:
+            return None
+        return value if isinstance(value, str) else None
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("["):
@@ -2503,7 +2730,33 @@ def _codex_model_files(dirs, cred, protocol, base, env_var):
         if _toml_top_string(text, "model") == previous:
             values["model"] = None
     updated = _toml_top_set(text, values)
-    return [] if updated == text else [(path, updated)]
+    if updated == text:
+        return []
+    _check_toml_top_set(path, text, updated, values)
+    return [(path, updated)]
+
+
+def _check_toml_top_set(path, before, after, values):
+    """Refuse a config.toml that did not come out as meant: each key set to
+    its value or gone, everything else as it was. The file then stays as it
+    is. Without tomllib only a file that held nothing is written."""
+    if tomllib is None:
+        if before.strip():
+            raise ValueError(f"环境中的 Python 无法核对 Codex 的 config.toml，未覆盖：{path}")
+        return
+    try:
+        old = tomllib.loads(before)
+    except tomllib.TOMLDecodeError:
+        raise ValueError(f"Codex 的 config.toml 不是有效的 TOML，未覆盖：{path}") from None
+    try:
+        new = tomllib.loads(after)
+    except tomllib.TOMLDecodeError:
+        new = None
+    meant = new is not None and all(new.get(key) == (None if raw is None else tomllib.loads(f"v = {raw}")["v"])
+                                    for key, raw in values.items())
+    rest = lambda doc: {k: v for k, v in doc.items() if k not in values}
+    if not meant or rest(new) != rest(old):
+        raise ValueError(f"无法在 Codex 的 config.toml 顶层写入默认模型，未覆盖：{path}")
 
 
 def _opencode_model_files(dirs, cred, protocol, base, env_var):
@@ -2512,6 +2765,7 @@ def _opencode_model_files(dirs, cred, protocol, base, env_var):
     picks = cred.get("models") or []
     path = dirs["config"] / "opencode.json"
     doc = _read_config_object(path, "OpenCode 的 opencode.json")
+    doc_was = _json_same(doc)
     providers = doc.get("provider")
     if providers is None:
         providers = {}
@@ -2542,6 +2796,8 @@ def _opencode_model_files(dirs, cred, protocol, base, env_var):
         doc["provider"] = providers
     else:
         doc.pop("provider", None)
+    if _json_same(doc) == doc_was:
+        return []
     return [(path, _json_text(doc) if doc else None)]
 
 
@@ -2571,8 +2827,20 @@ def native_model_files(spec, account_id, cred):
 
 
 def _commit_model_files(files):
+    """Write each file whole (0600), or remove it for None. A symlink stays
+    one: the file it points at is written, keeping its mode, and holds {}
+    where the document empties out."""
     written = []
     for path, text in files:
+        target, mode = path, 0o600
+        if path.is_symlink():
+            target = Path(os.path.realpath(path))
+            try:
+                mode = stat.S_IMODE(target.stat().st_mode)
+            except OSError:
+                pass
+            if text is None:
+                text = "{}\n"
         if text is None:
             try:
                 path.unlink()
@@ -2580,8 +2848,8 @@ def _commit_model_files(files):
             except FileNotFoundError:
                 pass
             continue
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        atomic_write_text(path, text, mode=0o600)
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic_write_text(target, text, mode=mode)
         written.append(str(path))
     return written
 
@@ -2612,6 +2880,7 @@ def apply_models(payload):
     if picks and default not in [m["id"] for m in picks]:
         raise ValueError("默认模型必须是已选的模型之一")
     requested = payload.get("protocol")
+    wanted_base = str(payload.get("base_url") or "").strip().rstrip("/")
     base = profile_root(spec["id"], account_id)
     with _profile_lock(base):
         cred_path = base / "credentials.json"
@@ -2619,8 +2888,22 @@ def apply_models(payload):
         if not isinstance(cred, dict) or not cred.get("api_key"):
             raise ValueError("未找到已保存的 API Key 凭据")
         updated = dict(cred)
+        saved_base = str(cred.get("base_url") or "").rstrip("/")
+        if wanted_base and wanted_base != saved_base:
+            # the list answered under the typed base's /v1 (list-models
+            # base_url): that is the base the CLI is given; nothing else
+            # changes the gateway here
+            if not saved_base or wanted_base != saved_base + "/v1":
+                raise ValueError("选择模型时 Base URL 只能补上 /v1，其他修改请在账号设置中进行")
+            _validate_base_url(wanted_base)
+            updated["base_url"] = wanted_base
+            updated["key_fingerprint"] = hashlib.sha256(
+                f"{spec['id']}\n{cred.get('env_var') or ''}\n{wanted_base}\n{cred['api_key']}".encode("utf-8")).hexdigest()[:24]
         updated["models"] = picks
-        if picks or default:
+        had_picks = any(isinstance(m, dict) for m in cred.get("models") or [])
+        # none picked where some were: the default goes with them; a default
+        # typed by hand with no picks at all stays unless another is named
+        if picks or had_picks or default:
             updated["model"] = default
         if requested in MODEL_PROTOCOLS:
             updated["protocol"] = requested
