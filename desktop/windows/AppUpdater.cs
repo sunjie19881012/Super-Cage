@@ -83,6 +83,8 @@ internal sealed class AppUpdater : IDisposable
         var started = false;
         try
         {
+            var unavailable = await Task.Run(Authenticode.UpdateUnavailable, token);
+            if (!checkOnly && unavailable != null) { Change("manual", unavailable); return; }
             if (!process.Start()) throw new IOException("无法启动更新检查");
             started = true;
             using var abort = token.Register(() => { try { if (!process.HasExited) process.Kill(); } catch (InvalidOperationException) { } });
@@ -101,6 +103,7 @@ internal sealed class AppUpdater : IDisposable
                         JsonValueKind.Number => property.Value.GetInt64(),
                         _ => property.Value.Clone(),
                     };
+                if (unavailable != null && last.Text("phase") == "available") { state["phase"] = "manual"; state["message"] = unavailable; }
                 changed(new(state));
             }
             await process.WaitForExitAsync(token); await errors;

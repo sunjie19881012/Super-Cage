@@ -214,6 +214,10 @@ try {
     $suffix = if ($Release) { '' } else { '-unsigned' }
     Enter-CiPhase 'Install, update and uninstall with isolated data'
     & (Join-Path $PSScriptRoot 'test-windows-install.ps1') -Installer "$repository/_output/releases/$version/windows/Super-Cage-$version-windows-amd64-setup$suffix.exe" -RequireSignedQemu:$Release
+    if (-not $Release) {
+        Enter-CiPhase 'Automatic update transactions with the pinned publisher'
+        & (Join-Path $PSScriptRoot 'test-windows-update-flow.ps1') -Trust pinned
+    }
     if ($Release) {
         Enter-CiPhase 'Signed automatic update and rollback transactions'
         & (Join-Path $PSScriptRoot 'test-windows-update-flow.ps1')

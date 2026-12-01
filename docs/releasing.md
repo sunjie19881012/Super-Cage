@@ -8,6 +8,7 @@
 
 - 工具：Xcode、Go、Node、uv、已登录的 `gh`。Android 安装包还需要 Android SDK（build-tools 35）和 JDK 21。
 - 配置文件 `~/.config/super-cage/release.env`，从 [`scripts/release/release.env.example`](../scripts/release/release.env.example) 复制后 `chmod 600`。文件里写 Developer ID 签名身份、公证用的 App Store Connect API 密钥（.p8 路径、key id、issuer）、Android 密钥库和密码文件的路径。环境变量优先于文件。密码不写进文件，只写保存密码的文件路径。
+- Windows 签名（可选）：`release.env` 里写 `CAGE_WINDOWS_KEYSTORE` 和 `CAGE_WINDOWS_PASSWORD_FILE`，并 `brew install osslsigncode makensis sevenzip`。证书是自签的，Windows 和 SmartScreen 都不信任它，只有应用内更新认它：应用里固定了公钥（`desktop/windows/PublisherKeys.cs`，证书见 `packaging/windows/publisher.pem`）。私钥只放在发布用的 Mac 上，不放进 GitHub，这样 GitHub 账户被盗也签不出应用会接受的更新。丢失私钥后，所有 Windows 用户都要手动安装一次。换私钥时，先用旧私钥发一版同时列出新旧两个公钥的应用。
 - 默认分支上要有 GitHub 工作流 `release-build.yml`。它按指定提交构建 Windows 安装器、Linux .deb 和服务器包。Windows 部分依赖缓存里的 QEMU 运行时和对应源码（命中时约 15 分钟，未命中约 30 分钟）；`keep-release-caches.yml` 每 3 天读一次这两份缓存，防止 GitHub 在 7 天无人读取后清掉它们。
 
 ## 步骤
@@ -18,6 +19,7 @@
    默认取 `origin/main` 的提交，可用 `--sha` 指定，该提交的 `VERSION` 必须等于版本号。以下几路并行：
    - GitHub：`gh workflow run release-build.yml -f sha=<提交>`，等它结束后下载 `release-windows`、`release-linux`、`release-server` 三个 artifact。
    - Mac：干净 clone 后运行 `build-app.sh`（Developer ID 签名），再用 `scripts/package-macos.sh` 公证并装订 App，制作 DMG，签名后公证并装订 DMG。Mihomo 核心有本地缓存，按固定的 SHA-256 校验后才使用。
+   - Windows（配置了 `CAGE_WINDOWS_KEYSTORE` 时）：下载完成后，`scripts/release/sign-windows.mjs` 拆开 GitHub 构建的未签名安装器，逐个文件核对安装器自带的清单，签名 `Cage.exe`、`cage.exe`、`cage-attach.exe`，用该提交的 `Cage.nsi` 重新打包，再签名卸载程序和安装器，得到 `-windows-amd64-setup-signed.exe`，代替未签名的安装器发布。
    - Android（配置了 `CAGE_ANDROID_KEYSTORE` 时）：clone 后运行 `npm ci` 和 `mobile/build.sh android-release`。versionCode 默认取当天 `YYYYMMDD01`，同一天第二次发布用 `--android-code YYYYMMDD02`，它只能增大。
 
    完成后汇总到 `.claude/worktrees/release-0.1.18.noindex/assets/`，按 0.1.17 的格式写三个校验文件，并运行下面的检查。clone 用完即删，加 `--keep-clones` 保留。日志和每步用时在同目录的 `logs/` 下。
@@ -82,5 +84,5 @@
 - 不跑 Go、UI、浏览器的测试套件，也不做安装测试（.deb 安装、Windows 安装、手机模拟器）。
 - PR 上的 CI 只跑快速子集：脚本和仓库检查、界面与门户单元测试、Linux/Windows 的 Go 编译与 vet、除 `internal/workbench` 和 `internal/cage` 以外的 Go 测试、版本绊线。`internal/workbench`、`internal/cage` 和浏览器冒烟测试不会自动运行：改动涉及它们时，在本机跑 `make test-go` 或对应的冒烟脚本。手动的 `full-tests.yml`（三平台完整构建和测试）目前本身不是全绿，只适合对比失败项。
 - 不验证已发布版本能否通过应用内更新拿到新版，也不把服务器包的文件列表与上一版对比。需要时手动做。
-- Windows 安装器未签名（文件名带 `-unsigned`），只检查名称和大小。
+- 签名后的 Windows 安装器只核对签名、清单和大小，不在 Windows 上安装。GitHub 上构建的安装器（文件名带 `-unsigned`）只检查名称和大小。没有配置 Windows 私钥时，README 指向的 `-signed` 安装器不存在，链接检查会失败。
 - iOS 和 TestFlight 不在这个流程里。

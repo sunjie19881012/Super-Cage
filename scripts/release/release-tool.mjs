@@ -45,29 +45,39 @@ export function dependencyNames({ linux, windows, proxyCore }) {
   };
 }
 
+// The Windows installer as published: signed with the publisher's own key on
+// the release Mac (sign-windows.mjs), or as GitHub built it.
+export function windowsInstaller(version, signed) {
+  return `Super-Cage-${checkVersion(version)}-windows-amd64-setup-${signed ? 'signed' : 'unsigned'}.exe`;
+}
+
 // Every asset by checksum file, in the order of the published files (0.1.17).
-export function assetGroups(version, names) {
+// The in-app updater reads SHA256SUMS alone, so a Windows installer it may
+// install is listed there too.
+export function assetGroups(version, names, { windowsSigned = false } = {}) {
   const v = checkVersion(version);
+  const installer = windowsInstaller(v, windowsSigned);
   return {
     main: [
       `Super-Cage-${v}-macos-arm64.dmg`, `Super-Cage-${v}-android-arm64.apk`,
       `Super-Cage-NoVirt-${v}-linux-amd64.tar.gz`, `Super-Cage-NoVirt-${v}-linux-arm64.tar.gz`,
       `Super-Cage-Server-${v}-linux-amd64.tar.gz`, `Super-Cage-Server-${v}-linux-arm64.tar.gz`,
       `cage-macos-guest-${v}-source.tar.gz`, names.mihomoSource, 'release-metadata.json',
+      ...(windowsSigned ? [installer] : []),
     ],
     linux: [`Super-Cage-${v}-linux-amd64.deb`, 'linux-desktop-build-metadata.json'],
-    windows: [`Super-Cage-${v}-windows-amd64-setup-unsigned.exe`, names.mihomoSource, ...names.qemu, 'windows-desktop-build-metadata.json'],
+    windows: [installer, names.mihomoSource, ...names.qemu, 'windows-desktop-build-metadata.json'],
   };
 }
 
 // A checksum file is written once its group has a binary to describe.
-export function groupPrimaries(version) {
+export function groupPrimaries(version, { windowsSigned = false } = {}) {
   const v = checkVersion(version);
   return {
     main: [`Super-Cage-${v}-macos-arm64.dmg`, `Super-Cage-${v}-android-arm64.apk`,
       ...['NoVirt', 'Server'].flatMap(edition => ['amd64', 'arm64'].map(arch => `Super-Cage-${edition}-${v}-linux-${arch}.tar.gz`))],
     linux: [`Super-Cage-${v}-linux-amd64.deb`],
-    windows: [`Super-Cage-${v}-windows-amd64-setup-unsigned.exe`],
+    windows: [windowsInstaller(v, windowsSigned)],
   };
 }
 
@@ -154,6 +164,8 @@ export function bumpReleaseReferences(text, from, to) {
   result = result.replace(new RegExp(`(releases/(?:download|tag)/v)${f}${end}`, 'g'), swap);
   const assetName = `((?<![A-Za-z0-9._-])(?:Super-Cage(?:-Server|-NoVirt)?|cage-macos-guest)-)${f}(?=-(?:macos|linux|windows|android|source)(?![A-Za-z0-9]))`;
   result = result.replace(new RegExp(assetName, 'g'), swap);
+  // The Windows installer is signed from 0.1.35 on.
+  result = result.replaceAll(windowsInstaller(to, false), windowsInstaller(to, true));
   return { text: result, count };
 }
 
@@ -217,7 +229,7 @@ function documentsAtCommit(git, sha) {
 }
 
 // Write the checksum files and run the bookkeeping checks on an assets directory.
-export async function assemble({ directory, version, sha, git, android, mihomoCopies = [], macosMetadata, signed, notarized }) {
+export async function assemble({ directory, version, sha, git, android, mihomoCopies = [], macosMetadata, signed, notarized, windowsSigned }) {
   const report = [];
   const ok = text => report.push(['ok', text]);
   const fail = text => report.push(['FAIL', text]);
@@ -227,8 +239,8 @@ export async function assemble({ directory, version, sha, git, android, mihomoCo
     proxyCore: atCommit(git, sha, 'scripts/fetch-proxy-core.sh'),
   });
   names.problems.forEach(fail);
-  const groups = assetGroups(version, names);
-  const primaries = groupPrimaries(version);
+  const groups = assetGroups(version, names, { windowsSigned });
+  const primaries = groupPrimaries(version, { windowsSigned });
   for (const file of Object.values(sumsFiles)) if (existsSync(join(directory, file))) throw new Error(`${file} already exists in ${directory}`);
 
   if (macosMetadata) {
@@ -260,7 +272,7 @@ export async function assemble({ directory, version, sha, git, android, mihomoCo
     if (differing.length) fail(`Mihomo source differs from the pinned SHA-256: ${differing.join(', ')}`);
     else ok(`${names.mihomoSource}: ${copies.length} build copies are byte-identical to the pinned source`);
   }
-  const installer = `Super-Cage-${version}-windows-amd64-setup-unsigned.exe`;
+  const installer = windowsInstaller(version, windowsSigned);
   if (present.includes(installer)) {
     const size = lstatSync(join(directory, installer)).size;
     if (size < maxInstallerBytes) ok(`${installer}: ${(size / 1048576).toFixed(0)} MiB (limit 512 MiB)`);
@@ -308,7 +320,7 @@ function options(args) {
     const arg = args[index];
     if (!arg.startsWith('--')) { result._.push(arg); continue; }
     const key = arg.slice(2);
-    if (['android', 'signed', 'notarized'].includes(key)) { result[key] = true; continue; }
+    if (['android', 'signed', 'notarized', 'windows-signed'].includes(key)) { result[key] = true; continue; }
     const value = args[++index];
     if (value === undefined) throw new Error(`${arg} needs a value`);
     if (key === 'mihomo') (result.mihomo ??= []).push(value);
@@ -319,7 +331,7 @@ function options(args) {
 
 const usage = `Usage:
   release-tool.mjs assemble <assets> --version V --sha SHA --git <repo> [--android] [--mihomo <copy>]...
-                   [--macos-metadata <base.json> [--signed] [--notarized]]
+                   [--macos-metadata <base.json> [--signed] [--notarized]] [--windows-signed]
   release-tool.mjs digests <assets> <gh release view --json assets output>
   release-tool.mjs upload-list <assets>
   release-tool.mjs bump <checkout> <version>
@@ -331,7 +343,7 @@ async function main([command, ...rest]) {
     const result = await assemble({
       directory: resolve(args._[0]), version: checkVersion(args.version), sha: args.sha, git: args.git,
       android: Boolean(args.android), mihomoCopies: args.mihomo ?? [], macosMetadata: args['macos-metadata'],
-      signed: Boolean(args.signed), notarized: Boolean(args.notarized),
+      signed: Boolean(args.signed), notarized: Boolean(args.notarized), windowsSigned: Boolean(args['windows-signed']),
     });
     for (const [kind, text] of result.report) console.log(`${kind.padEnd(8)}${text}`);
     console.log(`wrote   ${result.written.join(', ') || 'no checksum file'}`);

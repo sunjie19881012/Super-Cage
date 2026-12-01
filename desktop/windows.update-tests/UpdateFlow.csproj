@@ -7,11 +7,14 @@
     <AssemblyName>Cage</AssemblyName>
     <Product>Cage</Product>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <PublisherKeysFile Condition="'$(PublisherKeysFile)' == ''">../windows/PublisherKeys.cs</PublisherKeysFile>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../windows/AppUpdater.cs" Link="AppUpdater.cs" />
     <Compile Include="../windows/Backend.cs" Link="Backend.cs" />
     <Compile Include="../windows/Authenticode.cs" Link="Authenticode.cs" />
+    <!-- A test run pins its own temporary keys; the App always builds its own file. -->
+    <Compile Include="$(PublisherKeysFile)" Link="PublisherKeys.cs" />
     <Compile Include="../windows/UpdateInstaller.cs" Link="UpdateInstaller.cs" />
     <Compile Include="../windows/UpdatePolicy.cs" Link="UpdatePolicy.cs" />
     <Compile Include="../windows/UpdateRecovery.cs" Link="UpdateRecovery.cs" />
