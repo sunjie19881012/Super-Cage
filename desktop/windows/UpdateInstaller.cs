@@ -25,7 +25,7 @@ internal static class UpdateInstaller
     public static async Task<int> Run(string? installerDiagnostics = null)
     {
         InstallPlan? plan = null;
-        string? backup = null;
+        string? backup = null, ownDiagnostics = null;
         var installerStarted = false;
         var committed = false;
         var succeeded = false;
@@ -73,17 +73,18 @@ internal static class UpdateInstaller
             VerifyArchive(plan.Archive, plan.Digest, plan.Version, ownPublisher);
             // NSIS requires /D= to be the final, unquoted argument; the executable
             // path is passed separately and no command shell is involved.
-            var diagnosticOption = installerDiagnostics == null ? "" : $"/DIAGNOSTICS=\"{installerDiagnostics}\" ";
+            ownDiagnostics = installerDiagnostics == null ? Path.Combine(AppUpdater.Root, "installer-" + plan.Confirmation + ".json") : null;
+            var diagnostics = installerDiagnostics ?? ownDiagnostics!;
             using (var installer = Process.Start(new ProcessStartInfo(plan.Archive) {
                 UseShellExecute = false, CreateNoWindow = true,
-                Arguments = "/S /UPDATE " + diagnosticOption + "/D=" + plan.Target,
+                Arguments = $"/S /UPDATE /DIAGNOSTICS=\"{diagnostics}\" /D={plan.Target}",
                 WorkingDirectory = Path.GetDirectoryName(plan.Archive),
             }) ?? throw new IOException("无法启动 Windows 安装器"))
             {
                 installerStarted = true;
                 try { await installer.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(10)); }
                 catch (TimeoutException) { if (!installer.HasExited) installer.Kill(true); await installer.WaitForExitAsync(); throw; }
-                if (installer.ExitCode != 0) throw new IOException($"Windows 安装程序未完成安装（退出码 {installer.ExitCode}）");
+                if (installer.ExitCode != 0) throw new IOException(UpdateRecovery.InstallerFailure(diagnostics, installer.ExitCode));
             }
             EnsureInstallationComplete(plan.Target);
             Authenticode.SamePublisher(original, ownPublisher);
@@ -189,6 +190,8 @@ internal static class UpdateInstaller
         finally
         {
             launched?.Dispose();
+            if (ownDiagnostics != null)
+                foreach (var path in new[] { ownDiagnostics, ownDiagnostics + ".helper.json" }) UpdateRecovery.CleanupFile(path);
             if (succeeded && plan != null && backup != null)
                 UpdateRecovery.CleanupAfterSuccess(backup, Path.GetDirectoryName(plan.Archive)!, Path.Combine(AppUpdater.Root, "launch-" + plan.Confirmation + ".json"));
             else if (!committed) UpdateRecovery.CleanupDirectory(backup);

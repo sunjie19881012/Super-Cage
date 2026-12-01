@@ -33,6 +33,8 @@ application folder identifies the retained installation, staged and backup
 folders. Keep the record and those folders until recovery is complete.
 Automatic updates stop application launch while recovery remains incomplete.
 Stop the environment and quit Super Cage before running an installer manually.
+The installer and uninstaller then ask the remaining background services to end.
+They never stop a running environment; follow the message and choose Retry.
 In-app updates stop the environment after your confirmation, verify the new
 installer and publisher, and restart the application after installation.
 If installation fails while the original program is intact, Super Cage reopens it

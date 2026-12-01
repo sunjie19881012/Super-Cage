@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text.Json;
 
 namespace Cage.Windows;
 
@@ -38,6 +39,38 @@ internal static class UpdateRecovery
             throw new IOException("旧版后台无法确认环境已停止，原应用备份已保留");
     }
 
+    // The installer's own reason (Cage.nsi), so that a person learns what to do
+    // instead of a bare exit code.
+    public static string InstallerFailure(string diagnostics, int exitCode)
+    {
+        var reason = "";
+        try
+        {
+            var file = new FileInfo(diagnostics);
+            if (file.Exists && file.Length <= 8192)
+            {
+                using var document = JsonDocument.Parse(File.ReadAllText(diagnostics));
+                reason = document.RootElement.Text("helperExit");
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { }
+        return reason switch {
+            "application_window_open" => "Super Cage 窗口仍在运行，请从托盘退出后重试",
+            "application_environment_running" or "application_machine_running" => "仍有 Super Cage 环境在运行，请停止所有本机环境后重试",
+            "application_background_refused" => "Super Cage 后台服务未能退出，请重新启动 Windows 后重试",
+            "application_file_in_use" => "Super Cage 程序文件正在使用中，请重新启动 Windows 后重试",
+            "application_file_unwritable" => "无法写入 Super Cage 程序文件，请检查文件权限和安全软件",
+            _ => $"Windows 安装程序未完成安装（退出码 {exitCode}）",
+        };
+    }
+
+    public static void CleanupFile(string path)
+    {
+        try { File.Delete(path); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
     public static void CleanupDirectory(string? path)
     {
         if (path == null) return;
@@ -52,8 +85,6 @@ internal static class UpdateRecovery
     {
         CleanupDirectory(backup);
         CleanupDirectory(download);
-        try { File.Delete(marker); }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        CleanupFile(marker);
     }
 }

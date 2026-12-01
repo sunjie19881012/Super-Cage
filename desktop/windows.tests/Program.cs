@@ -540,6 +540,14 @@ try
         Check(File.ReadAllText(Path.Combine(legacySnapshot, "my-project", "work.txt")) == "personal data", "legacy snapshot missed a regular file");
         Check(!Directory.Exists(Path.Combine(legacySnapshot, "external-link")), "legacy snapshot followed a user link");
     }
+    var installerReport = Path.Combine(integration, "installer.json");
+    Check(UpdateRecovery.InstallerFailure(installerReport, 2) == "Windows 安装程序未完成安装（退出码 2）", "a missing installer report hid the exit code");
+    File.WriteAllText(installerReport, "{\"phase\":\"checking_destination\",\"status\":\"failed\",\"helperExit\":\"application_environment_running\"}\r\n");
+    Check(UpdateRecovery.InstallerFailure(installerReport, 2).Contains("停止所有本机环境"), "the installer's own reason was not shown");
+    File.WriteAllText(installerReport, "{\"helperExit\":1");
+    Check(UpdateRecovery.InstallerFailure(installerReport, 1633).Contains("1633"), "a damaged installer report hid the exit code");
+    UpdateRecovery.CleanupFile(installerReport);
+    Check(!File.Exists(installerReport), "the installer report was left behind");
     await UpdateRecovery.PrepareRollback(backup);
     Check(File.Exists(Path.Combine(backup, "resources", "controller-invoked")), "recovery did not execute the old backend");
     Check(!File.Exists(Path.Combine(candidate, "resources", "controller-invoked")), "recovery executed the broken candidate backend");

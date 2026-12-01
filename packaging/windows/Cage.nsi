@@ -81,6 +81,21 @@ LangString CageUnwritableDestination ${LANG_ENGLISH} "Could not write to the des
 LangString CageUnwritableDestination ${LANG_SIMPCHINESE} "无法写入所选文件夹，请检查文件夹权限后重试。"
 LangString CageForeignDestination ${LANG_SIMPCHINESE} "所选文件夹里有不属于 Super Cage 的文件。请选择空文件夹，或原来的 Super Cage 安装目录。"
 
+LangString CageReleasing ${LANG_ENGLISH} "Waiting for the Super Cage background service to end..."
+LangString CageReleasing ${LANG_SIMPCHINESE} "正在等待 Super Cage 后台服务退出…"
+LangString CageWindowOpen ${LANG_ENGLISH} "Super Cage is still open. Closing its window only hides it.$\r$\n$\r$\nRight-click the Super Cage icon in the notification area, choose Quit Super Cage, then retry. If it does not respond, restart Windows and run this program before opening Super Cage."
+LangString CageWindowOpen ${LANG_SIMPCHINESE} "Super Cage 仍在运行，关闭窗口只会把它隐藏到托盘。$\r$\n$\r$\n请右键任务栏托盘中的 Super Cage 图标，选择“退出 Super Cage…”，退出后点“重试”。如果没有响应，请重新启动 Windows，先不要打开 Super Cage，直接运行本程序。"
+LangString CageEnvironmentRunning ${LANG_ENGLISH} "A Super Cage environment is still running or busy in the background. $StopMessage$\r$\n$\r$\nOpen Super Cage, save your work, stop the environment and quit (Stop environment and quit), then retry."
+LangString CageEnvironmentRunning ${LANG_SIMPCHINESE} "Super Cage 环境仍在后台运行或执行任务。$StopMessage$\r$\n$\r$\n请打开 Super Cage，保存工作后选择“停止环境并退出”，再点“重试”。"
+LangString CageBackgroundRefused ${LANG_ENGLISH} "The Super Cage background service did not end:$\r$\n$StopMessage$\r$\n$\r$\nResolve this and retry. If it does not respond, restart Windows and run this program before opening Super Cage."
+LangString CageBackgroundRefused ${LANG_SIMPCHINESE} "Super Cage 后台服务未能退出：$\r$\n$StopMessage$\r$\n$\r$\n请按提示处理后点“重试”。如果后台没有响应，请重新启动 Windows，先不要打开 Super Cage，直接运行本程序。"
+LangString CageMachineRunning ${LANG_ENGLISH} "A Super Cage virtual machine is still running: $StopMessage$\r$\n$\r$\nOpen Super Cage, save your work, stop the environment and quit, then retry."
+LangString CageMachineRunning ${LANG_SIMPCHINESE} "Super Cage 虚拟机仍在运行：$StopMessage$\r$\n$\r$\n请打开 Super Cage，保存工作后选择“停止环境并退出”，再点“重试”。"
+LangString CageFileInUse ${LANG_ENGLISH} "$INSTDIR\$BlockedFile is in use (Windows error $BlockedError). $StopMessage$\r$\n$\r$\nClose the program that uses it and retry. If you cannot find it, restart Windows and run this program before opening Super Cage."
+LangString CageFileInUse ${LANG_SIMPCHINESE} "$INSTDIR\$BlockedFile 正在使用中（Windows 错误 $BlockedError）。$StopMessage$\r$\n$\r$\n请结束占用它的程序后点“重试”。如果找不到，请重新启动 Windows，先不要打开 Super Cage，直接运行本程序。"
+LangString CageFileUnwritable ${LANG_ENGLISH} "$INSTDIR\$BlockedFile cannot be written (Windows error $BlockedError).$\r$\n$\r$\nCheck the file's permissions and read-only attribute, and whether security software blocks it, then retry."
+LangString CageFileUnwritable ${LANG_SIMPCHINESE} "无法写入 $INSTDIR\$BlockedFile（Windows 错误 $BlockedError）。$\r$\n$\r$\n请检查文件权限和只读属性，以及是否被安全软件拦截，然后点“重试”。"
+
 !include "CageInstallerOptions.nsh"
 Var StageDir
 Var BackupDir
@@ -93,6 +108,10 @@ Var InstallPhase
 Var InstallOutcome
 Var HelperExit
 Var DiagnosticArguments
+Var BlockedFile
+Var BlockedError
+Var StopCode
+Var StopMessage
 
 Function WriteInstallDiagnostic
   ${If} $DiagnosticFile != ""
@@ -280,40 +299,128 @@ Function SetDefaultInstallDirectory
   ${EndIf}
 FunctionEnd
 
-!macro CheckStopped FILE
-  ${If} ${FileExists} "$INSTDIR\${FILE}"
+!macro ProbeProgramFile FILE
+  ${If} $BlockedFile == ""
+  ${AndIf} ${FileExists} "$INSTDIR\${FILE}"
     ; Exclusive write access also detects images whose VM/controller has no window.
-    ; Process exit can precede release of its executable's sharing lock.
-    ; Retry sharing/lock violations briefly; never replace an image still in use.
-    Push $1
-    Push $2
-    StrCpy $1 0
-    ${Do}
-      System::Call 'kernel32::CreateFileW(w "$INSTDIR\${FILE}", i 0x40000000, i 0, p 0, i 3, i 0, p 0) p .r0 ?e'
-      Pop $2
-      ${If} $0 != -1
-        ${ExitDo}
-      ${EndIf}
-      ${If} $2 != 32
-      ${AndIf} $2 != 33
-        ${ExitDo}
-      ${EndIf}
-      IntOp $1 $1 + 1
-      ${If} $1 >= 30
-        ${ExitDo}
-      ${EndIf}
-      Sleep 100
-    ${Loop}
-    Pop $2
+    System::Call 'kernel32::CreateFileW(w "$INSTDIR\${FILE}", i 0x40000000, i 0, p 0, i 3, i 0, p 0) p .r0 ?e'
     Pop $1
     ${If} $0 == -1
-      StrCpy $HelperExit "application_file_in_use"
-      SetErrorLevel 2
-      Abort "Quit Super Cage and stop its environment before installing or uninstalling."
+      StrCpy $BlockedFile "${FILE}"
+      StrCpy $BlockedError $1
+    ${Else}
+      System::Call 'kernel32::CloseHandle(p r0)'
     ${EndIf}
-    System::Call 'kernel32::CloseHandle(p r0)'
   ${EndIf}
 !macroend
+
+!macro ApplicationReleaseFunctions UN
+; Sets $BlockedFile and $BlockedError for the first program file that cannot be
+; replaced, or $BlockedFile to "". Process exit can precede release of its
+; executable's sharing lock, so sharing and lock violations are retried briefly.
+Function ${UN}FindBlockedFile
+  Push $0
+  Push $1
+  Push $2
+  StrCpy $2 0
+  ${Do}
+    StrCpy $BlockedFile ""
+    StrCpy $BlockedError ""
+    !insertmacro ProbeProgramFile "Cage.exe"
+    !insertmacro ProbeProgramFile "resources\cage.exe"
+    !insertmacro ProbeProgramFile "resources\cage-attach.exe"
+    !insertmacro ProbeProgramFile "resources\mihomo.exe"
+    !insertmacro ProbeProgramFile "resources\runtime\qemu\qemu-system-x86_64.exe"
+    ${If} $BlockedFile == ""
+      ${ExitDo}
+    ${EndIf}
+    ${If} $BlockedError != 32
+    ${AndIf} $BlockedError != 33
+      ${ExitDo}
+    ${EndIf}
+    IntOp $2 $2 + 1
+    ${If} $2 >= 30
+      ${ExitDo}
+    ${EndIf}
+    Sleep 100
+  ${Loop}
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; Sets $StopCode and $StopMessage.
+Function ${UN}RunStopHelper
+  Push $1
+  Push $2
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  File /oname=stop-application.ps1 "stop-application.ps1"
+  ; The helper and the program it asks must not keep the installation folder.
+  SetOutPath "$TEMP"
+  Delete "$PLUGINSDIR\stop-application.txt"
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\stop-application.ps1" -Target "$INSTDIR" -Report "$PLUGINSDIR\stop-application.txt"'
+  Pop $StopCode
+  Pop $1
+  StrCpy $StopMessage ""
+  ClearErrors
+  FileOpen $2 "$PLUGINSDIR\stop-application.txt" r
+  ${IfNot} ${Errors}
+    FileReadUTF16LE $2 $StopMessage
+    FileClose $2
+  ${EndIf}
+  ClearErrors
+  Pop $2
+  Pop $1
+FunctionEnd
+
+; Returns once every program file can be replaced, or aborts. Quitting Super
+; Cage keeps its controllers, so a blocked file usually means one of them: it
+; is asked to leave, and refuses while its environment has work. Processes are
+; never ended and an environment is never stopped from here.
+Function ${UN}ReleaseApplication
+  Call ${UN}FindBlockedFile
+  ${DoWhile} $BlockedFile != ""
+    StrCpy $HelperExit "application_file_in_use"
+    ${If} $BlockedError != 32
+    ${AndIf} $BlockedError != 33
+      StrCpy $HelperExit "application_file_unwritable"
+      StrCpy $StopMessage "$(CageFileUnwritable)"
+    ${ElseIf} $BlockedFile == "Cage.exe"
+      StrCpy $HelperExit "application_window_open"
+      StrCpy $StopMessage "$(CageWindowOpen)"
+    ${Else}
+      DetailPrint "$(CageReleasing)"
+      Call ${UN}RunStopHelper
+      Call ${UN}FindBlockedFile
+      ${If} $BlockedFile == ""
+        ${ExitDo}
+      ${EndIf}
+      ${If} $StopCode == 20
+        StrCpy $HelperExit "application_environment_running"
+        StrCpy $StopMessage "$(CageEnvironmentRunning)"
+      ${ElseIf} $StopCode == 21
+        StrCpy $HelperExit "application_background_refused"
+        StrCpy $StopMessage "$(CageBackgroundRefused)"
+      ${ElseIf} $StopCode == 22
+        StrCpy $HelperExit "application_machine_running"
+        StrCpy $StopMessage "$(CageMachineRunning)"
+      ${Else}
+        StrCpy $StopMessage "$(CageFileInUse)"
+      ${EndIf}
+    ${EndIf}
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$StopMessage" /SD IDCANCEL IDRETRY check_again
+    SetErrorLevel 2
+    Abort "$StopMessage"
+    check_again:
+    Call ${UN}FindBlockedFile
+  ${Loop}
+  StrCpy $HelperExit ""
+  ClearErrors
+FunctionEnd
+!macroend
+!insertmacro ApplicationReleaseFunctions ""
+!insertmacro ApplicationReleaseFunctions "un."
 
 Function .onInit
   StrCpy $InstallOutcome "running"
@@ -433,12 +540,7 @@ Function CheckDestination
   StrCpy $ExistingInstall "0"
   ${If} $0 == "existing"
     StrCpy $ExistingInstall "1"
-    ; Never stop processes by their name or force-close user workloads.
-    !insertmacro CheckStopped "Cage.exe"
-    !insertmacro CheckStopped "resources\cage.exe"
-    !insertmacro CheckStopped "resources\cage-attach.exe"
-    !insertmacro CheckStopped "resources\mihomo.exe"
-    !insertmacro CheckStopped "resources\runtime\qemu\qemu-system-x86_64.exe"
+    Call ReleaseApplication
     ; A reused folder gets its identity back before the transaction, so a
     ; rollback restores an ordinary installation and finishes its receipt.
     ${IfNot} ${FileExists} "$INSTDIR\Cage.install-id"
@@ -704,12 +806,6 @@ Function un.onInit
     SetErrorLevel 2
     Abort "This is not a Super Cage installation folder."
   ${EndIf}
-  !insertmacro UninstallPhase "checking_stopped_processes"
-  !insertmacro CheckStopped "Cage.exe"
-  !insertmacro CheckStopped "resources\cage.exe"
-  !insertmacro CheckStopped "resources\cage-attach.exe"
-  !insertmacro CheckStopped "resources\mihomo.exe"
-  !insertmacro CheckStopped "resources\runtime\qemu\qemu-system-x86_64.exe"
 FunctionEnd
 
 Section "Uninstall"
@@ -722,6 +818,8 @@ Section "Uninstall"
     SetErrorLevel 2
     Abort "存在待恢复的安装事务，请先处理 $INSTDIR.cage-installation.json 中记录的目录。"
   ${EndIf}
+  !insertmacro UninstallPhase "checking_stopped_processes"
+  Call un.ReleaseApplication
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
   File /oname=installation-files.ps1 "installation-files.ps1"
