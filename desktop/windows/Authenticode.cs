@@ -76,6 +76,7 @@ internal static class Authenticode
         if (!OperatingSystem.IsWindows()) return null;
         try { _ = Own.Value; return null; }
         catch (IOException) { return "当前安装的 Super Cage 没有发布者签名，不能在应用内更新。请从发布页面下载安装包，手动安装一次。"; }
+        catch (InvalidDataException error) { return error.Message + "，不能在应用内更新。请从发布页面下载安装包，手动安装。"; }
     }
 
     // A file matches when it carries the expected certificate key, or when the
