@@ -94,14 +94,20 @@ function Test-InstallerTransaction {
     $reportBase = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
     $report = Join-Path $reportBase ('cage-smoke-installation-fixture-' + [guid]::NewGuid().ToString('N') + '.json')
     Write-File (Join-Path $app 'LICENSE.txt') 'Compile-only text payload; no Cage application or VM.'
+    # Stands in for the installed program while the installer asks it to leave.
+    [IO.Directory]::CreateDirectory((Join-Path $app 'resources')) | Out-Null
+    & (Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe') /nologo /target:exe "/out:$app\resources\cage.exe" (Join-Path $PSScriptRoot 'windows-stop-fixture.cs') | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'The fixture program did not compile.' }
+    $stopState = Join-Path $scenario 'stop-state'
+    [IO.Directory]::CreateDirectory($stopState) | Out-Null
     App $app 'fixture'
     $version = (Get-Content (Join-Path $PSScriptRoot '../VERSION') -Raw).Trim()
     & (Get-Command makensis.exe -ErrorAction Stop).Source /V2 /INPUTCHARSET UTF8 "/DAPP_DIR=$app" "/DVERSION=$version" "/DVERSION_NUMERIC=$(($version -split '-')[0]).0" "/DFILE_MANIFEST=$app\Cage.install-files.json" "/DOUTPUT_FILE=$setup" (Join-Path $PSScriptRoot '../packaging/windows/Cage.nsi')
     if ($LASTEXITCODE -ne 0) { throw 'The production NSIS fixture did not compile.' }
-    function Run-Fixture([string]$Executable, [string[]]$Arguments, [int]$Expected = 0) {
+    function Run-Fixture([string]$Executable, [string[]]$Arguments, [int]$Expected = 0, [int]$Seconds = 30) {
         $process = Start-Process -FilePath $Executable -ArgumentList $Arguments -PassThru
         try {
-            if (!$process.WaitForExit(30000)) { $process.Kill($true); $process.WaitForExit(); throw 'The owned NSIS fixture exceeded 30 seconds.' }
+            if (!$process.WaitForExit($Seconds * 1000)) { $process.Kill($true); $process.WaitForExit(); throw "The owned NSIS fixture exceeded $Seconds seconds." }
             if ($process.ExitCode -ne $Expected) {
                 foreach ($path in @($report, "$report.helper.json", "$report.uninstall.json", "$report.uninstall.json.helper.json")) {
                     if ((Test-Path -LiteralPath $path) -and (Get-Item -LiteralPath $path).Length -le 8192) { Write-Output ('Quick NSIS diagnostic: ' + (Get-Content -LiteralPath $path -Raw)) }
@@ -110,12 +116,55 @@ function Test-InstallerTransaction {
             }
         } finally { $process.Dispose() }
     }
+    function Start-Controller([string]$Answer) {
+        Get-ChildItem -LiteralPath $stopState -File | Remove-Item
+        Write-File (Join-Path $stopState 'answer') $Answer
+        $process = Start-Process -FilePath (Join-Path $target 'resources/cage.exe') -ArgumentList 'serve' -WorkingDirectory $stopState -WindowStyle Hidden -PassThru
+        $null = $process.Handle
+        for ($i = 0; $i -lt 200 -and !(Test-Path -LiteralPath (Join-Path $stopState 'serving')); $i++) { Start-Sleep -Milliseconds 50 }
+        Check (Test-Path -LiteralPath (Join-Path $stopState 'serving')) 'The fixture controller did not start.'
+        return $process
+    }
+    $update = @('/S','/UPDATE','/DESKTOPSHORTCUT=0','/STARTMENUSHORTCUT=0',"/DIAGNOSTICS=`"$report`"","/D=$target")
+    $savedStop = @{CLAUDE_CAGE_CONFIG = $env:CLAUDE_CAGE_CONFIG; CAGE_STOP_FIXTURE = $env:CAGE_STOP_FIXTURE}
+    $env:CLAUDE_CAGE_CONFIG = Join-Path $scenario 'stop-profile/config.json'
+    $env:CAGE_STOP_FIXTURE = $stopState
+    $controller = $null
     try {
         [IO.Directory]::CreateDirectory($target) | Out-Null
         Run-Fixture $setup @('/S','/DESKTOPSHORTCUT=0','/STARTMENUSHORTCUT=0',"/DIAGNOSTICS=`"$report`"","/D=$target")
         Check ((Get-Content (Join-Path $target 'program.txt') -Raw) -eq 'fixture') 'NSIS did not publish its text payload.'
         Check (!(Test-Path -LiteralPath ($target + '.cage-installation.json'))) 'NSIS left the first-install receipt unfinished.'
         Check ((Get-ItemProperty $key).InstallLocation -eq $target) 'NSIS registered a different fixture target.'
+        # Quitting Super Cage keeps its controller. An idle one leaves when the
+        # installer asks, so the update is not refused.
+        $controller = Start-Controller '{"status":"prepared"}'
+        Run-Fixture $setup $update -Seconds 120
+        Check ($controller.HasExited) 'The update replaced a running controller.'
+        Check ((Get-Content -LiteralPath (Join-Path $stopState 'handoffs') -Raw).Trim() -eq ('prepare-update --json|' + $env:CLAUDE_CAGE_CONFIG)) 'The installer did not use the plain update handoff exactly once.'
+        # A controller with work refuses, and so does the silent installer.
+        $controller = Start-Controller '{"status":"stop_required","message":"busy"}'
+        Run-Fixture $setup $update 2 -Seconds 120
+        Check (!$controller.HasExited) 'The installer ended a controller that has work.'
+        Check ((Get-Content -LiteralPath $report -Raw | ConvertFrom-Json).helperExit -eq 'application_environment_running') 'The installer did not name the running environment as its reason.'
+        Write-File (Join-Path $stopState 'stop') ''
+        Check ($controller.WaitForExit(10000)) 'The fixture controller did not stop.'
+        # Nothing is ended without a person's answer, not even an orphan.
+        $controller = Start-Controller '{"status":"prepared"}'
+        Write-File (Join-Path $stopState 'linger') ''
+        Run-Fixture $setup $update 2 -Seconds 120
+        Check (!$controller.HasExited) 'The silent installer ended a remaining process.'
+        Check ((Get-Content -LiteralPath $report -Raw | ConvertFrom-Json).helperExit -eq 'application_file_in_use') 'The installer did not report the remaining process.'
+        Remove-Item -LiteralPath (Join-Path $stopState 'linger')
+        Check ($controller.WaitForExit(10000)) 'The fixture controller did not stop.'
+        # A read-only program file is not a running application.
+        $locked = Join-Path $target 'resources/cage.exe'
+        Set-ItemProperty -LiteralPath $locked -Name IsReadOnly -Value $true
+        try { Run-Fixture $setup $update 2 -Seconds 120 } finally { Set-ItemProperty -LiteralPath $locked -Name IsReadOnly -Value $false }
+        Check ((Get-Content -LiteralPath $report -Raw | ConvertFrom-Json).helperExit -eq 'application_file_unwritable') 'A read-only program file was reported as a running application.'
+        Check (!(Test-Path -LiteralPath ($target + '.cage-installation.json'))) 'A refused update left a transaction receipt.'
+        # The uninstaller below has to ask in the same way.
+        $controller = Start-Controller '{"status":"prepared"}'
     } finally {
         if (Test-Path $key) {
             if ((Get-ItemProperty $key).InstallLocation -ne $target) { throw 'NSIS fixture registration changed owner; retained for inspection.' }
@@ -126,6 +175,8 @@ function Test-InstallerTransaction {
             $deadline = [DateTime]::UtcNow.AddSeconds(120)
             while (((Test-Path -LiteralPath $target) -or (Test-Path $key) -or (Test-Path -LiteralPath $desktop) -or (Test-Path -LiteralPath $menu)) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
         }
+        if ($controller -and !$controller.HasExited) { $controller.Kill(); $controller.WaitForExit() }
+        foreach ($name in $savedStop.Keys) { [Environment]::SetEnvironmentVariable($name, $savedStop[$name]) }
     }
     $remaining = @{target = (Test-Path -LiteralPath $target); registration = (Test-Path $key); desktopShortcut = (Test-Path -LiteralPath $desktop); startMenu = (Test-Path -LiteralPath $menu)}
     if ($remaining.Values -contains $true) {
