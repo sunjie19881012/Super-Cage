@@ -169,6 +169,11 @@ try {
     $installationPowerShell = Join-Path $env:SystemRoot 'SysWOW64/WindowsPowerShell/v1.0/powershell.exe'
     & (Join-Path $PSScriptRoot 'test-windows-stop-application.ps1') -HelperShell $installationPowerShell
     & (Join-Path $PSScriptRoot 'test-windows-installation-files.ps1') -HelperShell $installationPowerShell -InstallerSmoke
+    # Before the long build: it needs the updater sources and NSIS alone.
+    if (-not $Release) {
+        Enter-CiPhase 'Automatic update transactions with the pinned publisher'
+        & (Join-Path $PSScriptRoot 'test-windows-update-flow.ps1') -Trust pinned
+    }
     if ($Release) {
         Enter-CiPhase 'Corresponding sources'
         & (Join-Path $PSScriptRoot 'prepare-qemu-release.ps1')
@@ -214,10 +219,6 @@ try {
     $suffix = if ($Release) { '' } else { '-unsigned' }
     Enter-CiPhase 'Install, update and uninstall with isolated data'
     & (Join-Path $PSScriptRoot 'test-windows-install.ps1') -Installer "$repository/_output/releases/$version/windows/Super-Cage-$version-windows-amd64-setup$suffix.exe" -RequireSignedQemu:$Release
-    if (-not $Release) {
-        Enter-CiPhase 'Automatic update transactions with the pinned publisher'
-        & (Join-Path $PSScriptRoot 'test-windows-update-flow.ps1') -Trust pinned
-    }
     if ($Release) {
         Enter-CiPhase 'Signed automatic update and rollback transactions'
         & (Join-Path $PSScriptRoot 'test-windows-update-flow.ps1')
