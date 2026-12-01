@@ -8,7 +8,7 @@
 
 - 工具：Xcode、Go、Node、uv、已登录的 `gh`。Android 安装包还需要 Android SDK（build-tools 35）和 JDK 21。
 - 配置文件 `~/.config/super-cage/release.env`，从 [`scripts/release/release.env.example`](../scripts/release/release.env.example) 复制后 `chmod 600`。文件里写 Developer ID 签名身份、公证用的 App Store Connect API 密钥（.p8 路径、key id、issuer）、Android 密钥库和密码文件的路径。环境变量优先于文件。密码不写进文件，只写保存密码的文件路径。
-- Windows 签名（可选）：`release.env` 里写 `CAGE_WINDOWS_KEYSTORE` 和 `CAGE_WINDOWS_PASSWORD_FILE`，并 `brew install osslsigncode makensis sevenzip`。证书是自签的，Windows 和 SmartScreen 都不信任它，只有应用内更新认它：应用里固定了公钥（`desktop/windows/PublisherKeys.cs`，证书见 `packaging/windows/publisher.pem`）。私钥只放在发布用的 Mac 上，不放进 GitHub，这样 GitHub 账户被盗也签不出应用会接受的更新。丢失私钥后，所有 Windows 用户都要手动安装一次。换私钥时，先用旧私钥发一版同时列出新旧两个公钥的应用。
+- Windows 签名（可选）：`release.env` 里写 `CAGE_WINDOWS_KEYSTORE` 和 `CAGE_WINDOWS_PASSWORD_FILE`，并 `brew install osslsigncode makensis sevenzip`。证书是自签的，Windows 和 SmartScreen 都不信任它，只有应用内更新认它：应用里固定了公钥（`desktop/windows/PublisherKeys.cs`，证书见 `packaging/windows/publisher.pem`）。私钥只在发布用的 Mac 上使用，不放进 GitHub，这样 GitHub 账户被盗也签不出应用会接受的更新。丢失私钥后，所有 Windows 用户都要手动安装一次。换私钥时，先用旧私钥发一版同时列出新旧两个公钥的应用。
 - 默认分支上要有 GitHub 工作流 `release-build.yml`。它按指定提交构建 Windows 安装器、Linux .deb 和服务器包。Windows 部分依赖缓存里的 QEMU 运行时和对应源码（命中时约 15 分钟，未命中约 30 分钟）；`keep-release-caches.yml` 每 3 天读一次这两份缓存，防止 GitHub 在 7 天无人读取后清掉它们。
 
 ## 步骤
