@@ -161,6 +161,15 @@ try {
         [IO.File]::WriteAllBytes((Join-Path $checks 'changed.exe'), $changed)
         Check ((Ask $application @('--publisher', (Join-Path $checks 'changed.exe'))) -like 'refused*') "The verifier accepted a package changed at $offset."
     }
+    # The signed digest of the file stays; the signature over it, at the end of
+    # the package, does not.
+    $end = [BitConverter]::ToInt32($bytes, [BitConverter]::ToInt32($bytes, 0x3c) + 24 + $(if ([BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3c) + 24) -eq 0x20b) { 112 } else { 96 }) + 32)
+    Check ($end -gt 0 -and $end -lt $bytes.Length - 1024) 'The fixture package does not end with its signature.'
+    foreach ($distance in @(16, 64, 200)) {
+        $changed = [byte[]]$bytes.Clone(); $changed[$bytes.Length - $distance] = $changed[$bytes.Length - $distance] -bxor 1
+        [IO.File]::WriteAllBytes((Join-Path $checks 'resigned.exe'), $changed)
+        Check ((Ask $application @('--publisher', (Join-Path $checks 'resigned.exe'))) -like 'refused*') "The verifier accepted a broken signature ($distance bytes before the end)."
+    }
     # The signature of one file does not cover another.
     $pe = [BitConverter]::ToInt32($bytes, 0x3c)
     $directory = $pe + 24 + $(if ([BitConverter]::ToUInt16($bytes, $pe + 24) -eq 0x20b) { 112 } else { 96 }) + 32

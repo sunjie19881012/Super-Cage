@@ -173,7 +173,7 @@ windows_lane() {
   local out="$rel/windows"
   rm -rf "$out"
   step windows-sign node "$here/sign-windows.mjs" installer "$rel/gh/release-windows/Super-Cage-$version-windows-amd64-setup-unsigned.exe" \
-    --version "$version" --sha "$sha" --git "$repo" --output "$out"
+    --version "$version" --sha "$sha" --git "$repo" --output "$out" || return 1 # set -e does not apply to the caller's if
   printf '%s\n' "$sha" > "$out/.done"
 }
 
