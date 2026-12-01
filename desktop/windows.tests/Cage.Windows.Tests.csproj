@@ -23,6 +23,7 @@
     <Compile Include="../windows/AppUpdater.cs" Link="AppUpdater.cs" />
     <Compile Include="../windows/UpdateInstaller.cs" Link="UpdateInstaller.cs" />
     <Compile Include="../windows/Authenticode.cs" Link="Authenticode.cs" />
+    <Compile Include="../windows/PublisherKeys.cs" Link="PublisherKeys.cs" />
     <Compile Include="../windows/WindowLayout.cs" Link="WindowLayout.cs" />
     <Compile Include="../windows/ScienceFrame.cs" Link="ScienceFrame.cs" />
     <Compile Include="../windows/CrashReports.cs" Link="CrashReports.cs" />

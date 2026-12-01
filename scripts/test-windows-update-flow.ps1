@@ -1,16 +1,21 @@
 #requires -Version 7.0
-# Runs real updater/helper/NSIS transactions on an elevated disposable runner.
-# Release transport and workbench acknowledgement use headless local fixtures.
+# Runs real updater/helper/NSIS transactions. Release transport and workbench
+# acknowledgement use headless local fixtures.
 # WebView2 must already be installed by the owning CI job.
+# pinned: the published case. The test keys are compiled into the fixture and
+# no certificate enters a trust store. trusted: a certificate Windows trusts,
+# on an elevated disposable runner.
 [CmdletBinding()]
-param([switch]$DisposableMachine)
+param([ValidateSet('trusted', 'pinned')][string]$Trust = 'trusted', [switch]$DisposableMachine)
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'Complete updater transactions require Windows.' }
 if ($env:GITHUB_ACTIONS -ne 'true' -and !$DisposableMachine) { throw 'Use -DisposableMachine only on an isolated Windows test machine.' }
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-try { $administrator = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
-finally { $identity.Dispose() }
-if (!$administrator) { throw 'Use an elevated disposable Windows runner for temporary test certificate trust.' }
+if ($Trust -eq 'trusted') {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try { $administrator = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
+    finally { $identity.Dispose() }
+    if (!$administrator) { throw 'Use an elevated disposable Windows runner for temporary test certificate trust.' }
+}
 $repository = Split-Path $PSScriptRoot -Parent
 $registration = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ClaudeCage'
 if (Test-Path $registration) { throw 'Use a test account without an installed Super Cage application.' }
@@ -18,6 +23,9 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('cage-update-flow-' + [guid]::NewG
 $reportBase = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
 $reportPath = Join-Path $reportBase ('cage-smoke-update-' + [guid]::NewGuid().ToString('N') + '.json')
 $certificate = $null
+$renewed = $null
+$foreign = $null
+$keysFile = Join-Path $root 'PublisherKeys.cs'
 $passed = $false
 $results = @()
 function Check([bool]$Value, [string]$Message) { if (!$Value) { throw $Message } }
@@ -46,9 +54,22 @@ function Run-Tool([string]$File, [string[]]$Arguments) {
     & $File @Arguments | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "$File failed with exit $LASTEXITCODE" }
 }
-function Sign([string]$Path) {
-    $signature = Set-AuthenticodeSignature -LiteralPath $Path -Certificate $certificate -HashAlgorithm SHA256
-    Check ($signature.Status -eq 'Valid') "Fixture signature was not trusted: $Path ($($signature.Status))"
+function New-Signer([string]$Subject) {
+    return New-SelfSignedCertificate -Type CodeSigningCert -Subject $Subject -CertStoreLocation Cert:\CurrentUser\My
+}
+function Get-PublicKeyHash($Signer) {
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Signer.PublicKey.ExportSubjectPublicKeyInfo()))
+}
+function Sign([string]$Path, $Signer = $certificate) {
+    $signature = Set-AuthenticodeSignature -LiteralPath $Path -Certificate $Signer -HashAlgorithm SHA256
+    Check ($signature.SignerCertificate.Thumbprint -eq $Signer.Thumbprint) "The fixture was not signed: $Path ($($signature.Status))"
+    # An untrusted root is what Windows reports for a self-signed publisher.
+    $expected = if ($Trust -eq 'trusted' -and $Signer -eq $certificate) { 'Valid' } else { 'UnknownError' }
+    Check ($signature.Status -eq $expected) "Unexpected fixture trust: $Path ($($signature.Status))"
+}
+# The production verifier's answer about one file, from a fixture application.
+function Ask([string]$Application, [string[]]$Arguments) {
+    return (& $Application @Arguments | Out-String).Trim()
 }
 function Start-Fixture([string]$Executable, [string]$Profile, [string[]]$Arguments) {
     $start = [Diagnostics.ProcessStartInfo]::new($Executable)
@@ -85,7 +106,7 @@ function Build-Package([string]$Version) {
     $app = Join-Path $directory 'app'
     Run-Tool 'dotnet' @('publish', (Join-Path $repository 'desktop/windows.update-tests/UpdateFlow.csproj'), '-c', 'Release', '-r', 'win-x64',
         '--self-contained', 'true', '-p:PublishSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true',
-        "-p:Version=$Version", "-p:InformationalVersion=$Version", '-o', $app)
+        "-p:Version=$Version", "-p:InformationalVersion=$Version", "-p:PublisherKeysFile=$keysFile", '-o', $app)
     Sign (Join-Path $app 'Cage.exe')
     [IO.Directory]::CreateDirectory((Join-Path $app 'resources')) | Out-Null
     Copy-Item -LiteralPath (Join-Path $app 'Cage.exe') -Destination (Join-Path $app 'resources/cage.exe')
@@ -107,9 +128,14 @@ function Build-Package([string]$Version) {
 try {
     [IO.Directory]::CreateDirectory($root) | Out-Null
     Write-Host 'Creating a temporary test signing certificate.'
-    $certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject ('CN=Updater transaction ' + [guid]::NewGuid().ToString('N')) -CertStoreLocation Cert:\CurrentUser\My
+    $subject = 'CN=Updater transaction ' + [guid]::NewGuid().ToString('N')
+    $certificate = New-Signer $subject
+    $renewed = New-Signer $subject
+    $foreign = New-Signer $subject
+    $pinned = if ($Trust -eq 'pinned') { '"' + (Get-PublicKeyHash $certificate) + '", "' + (Get-PublicKeyHash $renewed) + '"' } else { '' }
+    Write-Text $keysFile ('namespace Cage.Windows; internal static class PublisherKeys { public static readonly string[] Pinned = [' + $pinned + ']; }')
     $publicCertificate = [Security.Cryptography.X509Certificates.X509Certificate2]::new($certificate.RawData)
-    try {
+    if ($Trust -eq 'trusted') { try {
         foreach ($storeName in @('Root','TrustedPublisher')) {
             # CurrentUser Root prompts for interactive confirmation even through
             # X509Store.Add. Only public trust goes into the disposable machine.
@@ -117,11 +143,71 @@ try {
             $store = [Security.Cryptography.X509Certificates.X509Store]::new($storeName, 'LocalMachine')
             try { $store.Open('ReadWrite'); $store.Add($publicCertificate) } finally { $store.Dispose() }
         }
-    } finally { $publicCertificate.Dispose() }
+    } finally { $publicCertificate.Dispose() } }
     Write-Host 'Building signed old and new fixture packages.'
     $old = Build-Package '0.1.7'
     $new = Build-Package '0.1.8'
-    foreach ($mode in @('success','installer-failure','startup-failure','signature-failure','digest-failure')) {
+    Write-Host 'Asking the production verifier about single files.'
+    $checks = Join-Path $root 'publisher'
+    [IO.Directory]::CreateDirectory($checks) | Out-Null
+    $application = Join-Path $old.app 'Cage.exe'
+    $ownKey = Get-PublicKeyHash $certificate
+    Check ((Ask $application @('--publisher', $application)) -eq $ownKey) 'The verifier did not name the key of its own signature.'
+    Check ((Ask $application @('--update-unavailable')) -eq '') 'A signed application refused updates.'
+    Check ((Ask $application @('--same-publisher', $new.setup, $ownKey)) -eq 'same') 'The verifier refused a package of its own publisher.'
+    $bytes = [IO.File]::ReadAllBytes($new.setup)
+    foreach ($offset in @(1024, [int]($bytes.Length / 2))) {
+        $changed = [byte[]]$bytes.Clone(); $changed[$offset] = $changed[$offset] -bxor 1
+        [IO.File]::WriteAllBytes((Join-Path $checks 'changed.exe'), $changed)
+        Check ((Ask $application @('--publisher', (Join-Path $checks 'changed.exe'))) -like 'refused*') "The verifier accepted a package changed at $offset."
+    }
+    # The signed digest of the file stays; the signature over it, at the end of
+    # the package, does not.
+    $end = [BitConverter]::ToInt32($bytes, [BitConverter]::ToInt32($bytes, 0x3c) + 24 + $(if ([BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3c) + 24) -eq 0x20b) { 112 } else { 96 }) + 32)
+    Check ($end -gt 0 -and $end -lt $bytes.Length - 1024) 'The fixture package does not end with its signature.'
+    foreach ($distance in @(16, 64, 200)) {
+        $changed = [byte[]]$bytes.Clone(); $changed[$bytes.Length - $distance] = $changed[$bytes.Length - $distance] -bxor 1
+        [IO.File]::WriteAllBytes((Join-Path $checks 'resigned.exe'), $changed)
+        Check ((Ask $application @('--publisher', (Join-Path $checks 'resigned.exe'))) -like 'refused*') "The verifier accepted a broken signature ($distance bytes before the end)."
+    }
+    # The signature of one file does not cover another.
+    $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+    $directory = $pe + 24 + $(if ([BitConverter]::ToUInt16($bytes, $pe + 24) -eq 0x20b) { 112 } else { 96 }) + 32
+    $start = [BitConverter]::ToInt32($bytes, $directory); $length = [BitConverter]::ToInt32($bytes, $directory + 4)
+    Check ($start -gt 0 -and $start + $length -eq $bytes.Length) 'The fixture package does not end with its signature.'
+    $unsigned = [byte[]]$bytes[0..($start - 1)]
+    [Array]::Clear($unsigned, $directory, 8)
+    [IO.File]::WriteAllBytes((Join-Path $checks 'unsigned.exe'), $unsigned)
+    Check ((Ask $application @('--publisher', (Join-Path $checks 'unsigned.exe'))) -like 'refused*') 'The verifier accepted an unsigned package.'
+    # This package's signature on the other package.
+    $other = [IO.File]::ReadAllBytes($old.setup)
+    $otherPe = [BitConverter]::ToInt32($other, 0x3c)
+    $otherDirectory = $otherPe + 24 + $(if ([BitConverter]::ToUInt16($other, $otherPe + 24) -eq 0x20b) { 112 } else { 96 }) + 32
+    $otherStart = [BitConverter]::ToInt32($other, $otherDirectory)
+    $moved = [byte[]]::new($otherStart + $length)
+    [Array]::Copy($other, $moved, $otherStart)
+    [Array]::Copy($bytes, $start, $moved, $otherStart, $length)
+    [BitConverter]::GetBytes($length).CopyTo($moved, $otherDirectory + 4)
+    [IO.File]::WriteAllBytes((Join-Path $checks 'moved.exe'), $moved)
+    Check ((Ask $application @('--publisher', (Join-Path $checks 'moved.exe'))) -like 'refused*') 'The verifier accepted a signature of another file.'
+    Copy-Item -LiteralPath (Join-Path $checks 'unsigned.exe') -Destination (Join-Path $checks 'foreign.exe')
+    Sign (Join-Path $checks 'foreign.exe') $foreign
+    Check ((Ask $application @('--publisher', (Join-Path $checks 'foreign.exe'))) -like 'refused*') 'The verifier accepted a stranger with the same certificate subject.'
+    Copy-Item -LiteralPath (Join-Path $checks 'unsigned.exe') -Destination (Join-Path $checks 'renewed.exe')
+    Sign (Join-Path $checks 'renewed.exe') $renewed
+    $renewal = Ask $application @('--same-publisher', (Join-Path $checks 'renewed.exe'), $ownKey)
+    Check ($(if ($Trust -eq 'pinned') { $renewal -eq 'same' } else { $renewal -like 'refused*' })) "Unexpected answer about the publisher's next key: $renewal"
+    $plain = Join-Path $checks 'unsigned application'
+    [IO.Directory]::CreateDirectory($plain) | Out-Null
+    $bytes = [IO.File]::ReadAllBytes($application)
+    $pe = [BitConverter]::ToInt32($bytes, 0x3c); $directory = $pe + 24 + 112 + 32
+    $start = [BitConverter]::ToInt32($bytes, $directory)
+    $unsigned = [byte[]]$bytes[0..($start - 1)]; [Array]::Clear($unsigned, $directory, 8)
+    [IO.File]::WriteAllBytes((Join-Path $plain 'Cage.exe'), $unsigned)
+    Check ((Ask (Join-Path $plain 'Cage.exe') @('--update-unavailable')) -ne '') 'An unsigned application offered an in-app update.'
+    $results += @{scenario = 'publisher'; passed = $true; signatureVerification = $true}
+    Write-Host 'PASS: production publisher verification.'
+    foreach ($mode in @('success','installer-failure','startup-failure','signature-failure','publisher-failure','digest-failure')) {
         Write-Host "Running Windows update transaction: $mode"
         $scenario = Join-Path $root $mode
         $target = Join-Path $scenario 'installed application'
@@ -134,6 +220,7 @@ try {
             $bytes[1024] = $bytes[1024] -bxor 1
             [IO.File]::WriteAllBytes($installer, $bytes)
         }
+        if ($mode -eq 'publisher-failure') { $installer = Join-Path $checks 'foreign.exe' }
         $initialDiagnostic = Join-Path $profile 'initial-installer.json'
         $updateDiagnostic = Join-Path $profile 'update-installer.json'
         $holder = $null; $parent = $null; $helper = $null; $disk = $null
@@ -163,7 +250,7 @@ try {
                 $null = Wait-File (Join-Path $profile 'held.json')
             }
             $parent = Start-Fixture (Join-Path $target 'Cage.exe') $profile @('--start-update')
-            $rejected = $mode -in @('signature-failure','digest-failure')
+            $rejected = $mode -in @('signature-failure','publisher-failure','digest-failure')
             if ($rejected) {
                 $failure = Wait-File (Join-Path $profile 'parent-failed.json')
                 Check ($failure.phase -eq 'failed') 'An invalid update did not report failure.'
@@ -256,10 +343,12 @@ try {
     }
     $passed = $true
 } finally {
-    @{success = $passed; scenarios = $results; transport = 'local fixture'; readiness = 'headless acknowledgement'} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $reportPath
+    @{success = $passed; trust = $Trust; scenarios = $results; transport = 'local fixture'; readiness = 'headless acknowledgement'} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $reportPath
     if ($certificate) {
-        foreach ($storeName in @('Root','TrustedPublisher')) { Remove-Item "Cert:\LocalMachine\$storeName\$($certificate.Thumbprint)" -Force -ErrorAction SilentlyContinue }
-        Remove-Item "Cert:\CurrentUser\My\$($certificate.Thumbprint)" -DeleteKey -Force -ErrorAction SilentlyContinue
+        if ($Trust -eq 'trusted') { foreach ($storeName in @('Root','TrustedPublisher')) { Remove-Item "Cert:\LocalMachine\$storeName\$($certificate.Thumbprint)" -Force -ErrorAction SilentlyContinue } }
+    }
+    foreach ($signer in @($certificate, $renewed, $foreign)) {
+        if ($signer) { Remove-Item "Cert:\CurrentUser\My\$($signer.Thumbprint)" -DeleteKey -Force -ErrorAction SilentlyContinue }
     }
     # All paths below were created by this invocation. Preserve a failed run.
     if ($passed) { Remove-Item -LiteralPath $root -Recurse -Force }

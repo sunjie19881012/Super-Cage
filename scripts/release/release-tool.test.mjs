@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  assemble, assetGroups, bumpReleaseReferences, checkBuildMetadata, checkVersion, compareDigests, dependencyNames,
+  assemble, assetGroups, bumpReleaseReferences, checkBuildMetadata, checkVersion, compareDigests, dependencyNames, groupPrimaries,
   distributionPlatforms, localDigests, parseSums, releaseMetadata, releaseReferences, renderSums, versionMentions,
 } from './release-tool.mjs';
 
@@ -44,6 +44,18 @@ test('the checksum files render byte for byte as published for 0.1.17', () => {
   // Every published asset is in exactly the groups the release files list.
   const listed = new Set([...hashes.keys(), 'SHA256SUMS', 'SHA256SUMS-linux-desktop.txt', 'SHA256SUMS-windows-desktop.txt']);
   assert.deepEqual([...listed].sort(), published.assets.map(asset => asset.name).sort());
+});
+
+test('a signed Windows installer is also in the list the in-app updater reads', () => {
+  const signed = assetGroups('0.1.35', names, { windowsSigned: true });
+  const name = 'Super-Cage-0.1.35-windows-amd64-setup-signed.exe';
+  assert.ok(signed.main.includes(name) && signed.windows.includes(name));
+  assert.deepEqual(groupPrimaries('0.1.35', { windowsSigned: true }).windows, [name]);
+  assert.ok(!Object.values(signed).flat().some(file => file.includes('unsigned')));
+  assert.ok(!assetGroups('0.1.35', names).main.some(file => file.includes('windows')));
+  const link = version => `releases/download/v${version}/Super-Cage-${version}-windows-amd64-setup-`;
+  assert.equal(bumpReleaseReferences(`${link('0.1.34')}unsigned.exe`, '0.1.34', '0.1.35').text, `${link('0.1.35')}signed.exe`);
+  assert.equal(bumpReleaseReferences(`${link('0.1.35')}signed.exe`, '0.1.35', '0.1.36').text, `${link('0.1.36')}signed.exe`);
 });
 
 test('a missing asset leaves its line out instead of leaving a gap', () => {

@@ -169,6 +169,11 @@ try {
     $installationPowerShell = Join-Path $env:SystemRoot 'SysWOW64/WindowsPowerShell/v1.0/powershell.exe'
     & (Join-Path $PSScriptRoot 'test-windows-stop-application.ps1') -HelperShell $installationPowerShell
     & (Join-Path $PSScriptRoot 'test-windows-installation-files.ps1') -HelperShell $installationPowerShell -InstallerSmoke
+    # Before the long build: it needs the updater sources and NSIS alone.
+    if (-not $Release) {
+        Enter-CiPhase 'Automatic update transactions with the pinned publisher'
+        & (Join-Path $PSScriptRoot 'test-windows-update-flow.ps1') -Trust pinned
+    }
     if ($Release) {
         Enter-CiPhase 'Corresponding sources'
         & (Join-Path $PSScriptRoot 'prepare-qemu-release.ps1')

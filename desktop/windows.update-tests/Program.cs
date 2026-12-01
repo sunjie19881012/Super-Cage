@@ -15,6 +15,21 @@ if (args is ["--install-update"])
     return exit;
 }
 if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Run the complete updater transaction on Windows.");
+if (args is ["--publisher" or "--same-publisher", var file, ..])
+{
+    try
+    {
+        if (args is ["--same-publisher", _, var expected]) { Authenticode.SamePublisher(file, expected); Console.WriteLine("same"); }
+        else Console.WriteLine(Authenticode.Publisher(file));
+    }
+    catch (IOException error) { Console.WriteLine("refused: " + error.Message); }
+    return 0;
+}
+if (args is ["--update-unavailable"])
+{
+    Console.WriteLine(Authenticode.UpdateUnavailable() ?? "");
+    return 0;
+}
 
 var root = Backend.Root;
 Directory.CreateDirectory(root);

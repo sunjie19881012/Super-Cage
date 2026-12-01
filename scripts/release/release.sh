@@ -28,7 +28,7 @@ usage() { sed -n '2,14s/^# \{0,1\}//p' "${BASH_SOURCE[0]}" >&2; exit 2; }
 
 config_keys=(CAGE_SIGNING_IDENTITY CAGE_NOTARY_PROFILE CAGE_NOTARY_KEYCHAIN CAGE_NOTARY_KEY CAGE_NOTARY_KEY_ID
   CAGE_NOTARY_ISSUER ANDROID_HOME JAVA_HOME CAGE_ANDROID_KEYSTORE CAGE_ANDROID_KEY_ALIAS CAGE_ANDROID_PASSWORD_FILE
-  CAGE_ANDROID_CERT_SHA256 CAGE_BUILD_TOOLS CAGE_RELEASE_REPO CAGE_RELEASE_WORK CAGE_GH_TIMEOUT_MINUTES)
+  CAGE_ANDROID_CERT_SHA256 CAGE_WINDOWS_KEYSTORE CAGE_WINDOWS_PASSWORD_FILE CAGE_BUILD_TOOLS CAGE_RELEASE_REPO CAGE_RELEASE_WORK CAGE_GH_TIMEOUT_MINUTES)
 # The file fills in what the environment does not set.
 load_config() {
   local file="${CAGE_RELEASE_CONFIG:-$HOME/.config/super-cage/release.env}" key saved=()
@@ -168,6 +168,15 @@ android_lane() {
   printf '%s\n' "$sha" > "$out/.done"
 }
 
+# The unsigned installer from GitHub, signed here with the key the App pins.
+windows_lane() {
+  local out="$rel/windows"
+  rm -rf "$out"
+  step windows-sign node "$here/sign-windows.mjs" installer "$rel/gh/release-windows/Super-Cage-$version-windows-amd64-setup-unsigned.exe" \
+    --version "$version" --sha "$sha" --git "$repo" --output "$out" || return 1 # set -e does not apply to the caller's if
+  printf '%s\n' "$sha" > "$out/.done"
+}
+
 # Fallback for the server tarballs when GitHub Actions is unavailable (Go cross-builds, ~2 min).
 server_lane() {
   local src="$rel/src-server" out="$rel/server"
@@ -254,7 +263,12 @@ assemble_assets() {
   fi
   take "$rel/gh/release-linux" "Super-Cage-$version-linux-amd64.deb"
   take "$rel/gh/release-linux" linux-desktop-build-metadata.json
-  take "$rel/gh/release-windows" "Super-Cage-$version-windows-amd64-setup-unsigned.exe"
+  if lane_done windows; then
+    take "$rel/windows" "Super-Cage-$version-windows-amd64-setup-signed.exe"
+    flags+=(--windows-signed)
+  else
+    take "$rel/gh/release-windows" "Super-Cage-$version-windows-amd64-setup-unsigned.exe"
+  fi
   take "$rel/gh/release-windows" 'qemu-*-source.tar.gz'
   take "$rel/gh/release-windows" windows-desktop-build-metadata.json
   # One Mihomo source is uploaded; every build's copy must be byte-identical to it.
@@ -381,6 +395,11 @@ cmd_build() {
   if [[ -z "$android" ]]; then if [[ -n "${CAGE_ANDROID_KEYSTORE:-}" ]]; then android=1; else android=0; fi; fi
   for needed in git node go xcrun hdiutil shasum uv; do command -v "$needed" > /dev/null || die "$needed is not installed"; done
   if [[ $skip_gh == 0 ]]; then command -v gh > /dev/null || die 'gh is not installed'; fi
+  if [[ -n "${CAGE_WINDOWS_KEYSTORE:-}" ]]; then
+    : "${CAGE_WINDOWS_PASSWORD_FILE:?Set CAGE_WINDOWS_PASSWORD_FILE}"
+    for needed in osslsigncode makensis; do command -v "$needed" > /dev/null || die "$needed is not installed (signing the Windows installer)"; done
+    command -v 7zz > /dev/null || command -v 7z > /dev/null || die '7-Zip is not installed (signing the Windows installer)'
+  fi
   : "${CAGE_SIGNING_IDENTITY:?Set CAGE_SIGNING_IDENTITY (see scripts/release/release.env.example)}"
   if [[ $notarize == 1 && -z "${CAGE_NOTARY_PROFILE:-}" ]] &&
     [[ -z "${CAGE_NOTARY_KEY:-}" || -z "${CAGE_NOTARY_KEY_ID:-}" || -z "${CAGE_NOTARY_ISSUER:-}" ]]; then
@@ -427,6 +446,10 @@ cmd_build() {
     gh_download || gh_status=1
     printf '%s %s %s\n' github "$gh_status" "$((SECONDS - gh_start))" >> "$rel/logs/steps"
     if [[ $gh_status != 0 ]]; then failed=1; fi
+    if [[ -z "${CAGE_WINDOWS_KEYSTORE:-}" ]]; then say 'CAGE_WINDOWS_KEYSTORE is not set: the Windows installer stays unsigned'
+    elif [[ -f "$rel/gh/release-windows/Super-Cage-$version-windows-amd64-setup-unsigned.exe" ]]; then
+      if (windows_lane) > "$rel/logs/windows.log" 2>&1; then say 'windows lane done'; else say "windows lane FAILED: $rel/logs/windows.log"; failed=1; fi
+    fi
   else
     say "no GitHub run: Windows, Linux and (without --local-server) server assets will be missing"
   fi

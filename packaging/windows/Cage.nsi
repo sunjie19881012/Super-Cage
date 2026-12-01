@@ -46,6 +46,10 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "Cage contributors"
 !ifdef SIGN_SCRIPT
   !uninstfinalize '"${SIGN_PWSH}" -NoProfile -File "${SIGN_SCRIPT}" -Path "%1"' = 0
 !endif
+; scripts/release/sign-windows.mjs signs on the release Mac instead.
+!ifdef SIGN_COMMAND
+  !uninstfinalize '"${SIGN_COMMAND}" "%1"' = 0
+!endif
 
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\Cage.exe"

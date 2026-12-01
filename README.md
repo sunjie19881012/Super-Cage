@@ -143,7 +143,7 @@ Super Cage 支持 **桌面版**、**服务器版** 和 **手机端** 三种使�
 | 平台 | 下载链接 | 系统要求 |
 | --- | --- | --- |
 | **macOS** | [`Super-Cage-0.1.34-macos-arm64.dmg`](https://github.com/sweetcornna/Super-Cage/releases/download/v0.1.34/Super-Cage-0.1.34-macos-arm64.dmg) | Apple Silicon，macOS 14 或更新 |
-| **Windows** | [`Super-Cage-0.1.34-windows-amd64-setup-unsigned.exe`](https://github.com/sweetcornna/Super-Cage/releases/download/v0.1.34/Super-Cage-0.1.34-windows-amd64-setup-unsigned.exe)（未签名预览版，SmartScreen 会提示） | Windows 10 22H2 或 Windows 11，x64 |
+| **Windows** | [`Super-Cage-0.1.34-windows-amd64-setup-unsigned.exe`](https://github.com/sweetcornna/Super-Cage/releases/download/v0.1.34/Super-Cage-0.1.34-windows-amd64-setup-unsigned.exe)（没有 Windows 信任的证书，SmartScreen 会提示） | Windows 10 22H2 或 Windows 11，x64 |
 | **Linux** | [`Super-Cage-0.1.34-linux-amd64.deb`](https://github.com/sweetcornna/Super-Cage/releases/download/v0.1.34/Super-Cage-0.1.34-linux-amd64.deb) | Debian 12、Ubuntu 22.04 或 24.04，x86-64，需支持 KVM |
 
 > 暂不支持 Intel Mac、Windows ARM64 与 Linux ARM64。
@@ -157,7 +157,7 @@ Super Cage 支持 **桌面版**、**服务器版** 和 **手机端** 三种使�
 3. **首次引导**：创建 Super Cage 账户（密码不少于 8 位，妥善保存恢复密钥），选择客机系统与存储目录，导入自有代理（Clash/Mihomo YAML 订阅/文件，或 HTTP / SOCKS5 / SSH 节点），点击「开始安装」，待网络自检通过后即可进入工作台。
 4. **启动工作**：点击项目旁加号打开本地项目目录，选择「新建 Claude 终端」，在隔离环境内完成 Claude Code 登录。
 
-Windows 与 Linux 版暂不支持应用内自动安装更新，发现新版时将跳转至发布页。详见 [安装与首次启动](docs/guide/installation.md) 与 [网络与代理](docs/guide/network.md)。
+Windows 版从 `0.1.35` 起支持应用内更新，更早的版本需要先手动安装一次；Linux 版发现新版时将跳转至发布页。详见 [安装与首次启动](docs/guide/installation.md) 与 [网络与代理](docs/guide/network.md)。
 
 ---
 

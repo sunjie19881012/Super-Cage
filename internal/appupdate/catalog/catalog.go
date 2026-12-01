@@ -96,7 +96,11 @@ type Newer struct {
 }
 
 // archiveNames lists the accepted package names, current name first. Releases
-// before the Super Cage rename used the "Cage-" prefix.
+// before the Super Cage rename used the "Cage-" prefix. A Windows package that
+// carries the publisher's own pinned key has the "-setup-signed.exe" name:
+// versions up to 0.1.34 would download "-setup.exe" and then refuse it, because
+// they are unsigned themselves. They ignore the other name and point to the
+// release page.
 func archiveNames(version, goos, goarch string) ([]string, error) {
 	var suffix string
 	switch {
@@ -112,7 +116,11 @@ func archiveNames(version, goos, goarch string) ([]string, error) {
 	default:
 		return nil, errors.New("此平台尚无 Super Cage 应用内更新发行包")
 	}
-	return []string{"Super-Cage-" + version + suffix, "Cage-" + version + suffix}, nil
+	names := []string{"Super-Cage-" + version + suffix, "Cage-" + version + suffix}
+	if goos == "windows" {
+		names = append([]string{"Super-Cage-" + version + "-windows-amd64-setup-signed.exe"}, names...)
+	}
+	return names, nil
 }
 
 // onChannel reports whether r is a published release newer than current on
