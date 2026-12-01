@@ -3,6 +3,8 @@
 # PowerShell; only Windows lists real processes, elsewhere a list stands in.
 param([string]$HelperShell = (Get-Process -Id $PID).Path)
 $ErrorActionPreference = 'Stop'
+# CI runs scripts with this on; the helper's exit codes are what is tested here.
+$PSNativeCommandUseErrorActionPreference = $false
 $windows = $env:OS -eq 'Windows_NT'
 $helper = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../packaging/windows/stop-application.ps1'))
 $root = Join-Path ([IO.Path]::GetTempPath()) ('cage-stop-' + [guid]::NewGuid().ToString('N'))
