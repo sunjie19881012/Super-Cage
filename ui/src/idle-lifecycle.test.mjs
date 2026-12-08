@@ -328,6 +328,49 @@ test("F5: ProxySettings clears pending when window hides during mutate() and mea
   });
 });
 
+test("an empty proxy only imports a subscription link after explicit host download", async (t) => {
+  const harness = createHooksHarness();
+  const imports = [];
+  const api = async (url, input) => {
+    if (url === "/proxy") return { active: false, port: 17896, sources: [], core_available: true };
+    if (url === "/proxy/import") {
+      imports.push(input);
+      return { id: "import-job" };
+    }
+    if (url === "/status") return { job: { id: "import-job", running: false } };
+    throw new Error("unexpected api " + url);
+  };
+  const { ProxySettings } = await loadJSXExports("proxy-settings.jsx", {
+    React: harness.React,
+    api,
+    useWindowVisibility: harness.useWindowVisibility,
+  });
+  t.after(() => harness.unmount());
+  harness.mount(ProxySettings, { status: {}, onApplied: async () => {} });
+  await settle();
+
+  const find = (test) => findNodes(harness.tree(), test)[0];
+  const button = (label) => find((n) => n.type === "button" && nodeText(n).trim() === label);
+  button("订阅").props.onClick();
+  button("添加来源").props.onClick();
+  find((n) => n.type === "input" && n.props.placeholder === "例如：日常代理").props.onChange({ target: { value: "订阅" } });
+  find((n) => n.type === "input" && n.props.type === "url").props.onChange({ target: { value: "https://example.com/sub" } });
+  const hostOption = () => find((n) => n.type === "input" && n.props["aria-describedby"] === "subscription-download-help");
+  const guidance = find((n) => n.props?.id === "subscription-download-help");
+  assert.match(nodeText(guidance), /没有可用的内置代理节点.*本地 YAML/);
+  assert.equal(hostOption().props.checked, false);
+  assert.equal(button("导入并验证").props.disabled, true);
+  button("导入并验证").props.onClick();
+  assert.deepEqual(imports, []);
+
+  hostOption().props.onChange({ target: { checked: true } });
+  assert.equal(button("导入并验证").props.disabled, false);
+  button("导入并验证").props.onClick();
+  assert.equal(imports.length, 1);
+  assert.equal(imports[0].host_download, true);
+  await new Promise((resolve) => setTimeout(resolve, 550));
+});
+
 // F5 (tailscale.jsx): hiding during act()/login() must clear busy and keep
 // loginRequested intact so the login URL still opens when shown again, and
 // !ready during onInstall() must still clear busy.

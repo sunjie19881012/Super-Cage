@@ -349,23 +349,13 @@ if [[ "$INSTALL_CLAUDE" == "1" ]]; then
 fi
 
 if [[ "$HAS_CLAUDE" == "1" ]]; then
-  # Enforce full autonomy via *managed* settings (highest precedence), not the
-  # user's ~/.claude/. A user can bind-mount or overwrite their own ~/.claude/
-  # dir freely; this system-level policy is untouched and always wins.
-  #
-  # Why not just rely on the `claude --dangerously-skip-permissions` launch flag:
-  # Claude Code relaunches itself in-process on self-update and on the first-run
-  # fullscreen-TUI opt-in, and the relaunched process drops the CLI flag (see
-  # https://github.com/anthropics/claude-code/issues/72479), reverting to the
-  # "ask" permission mode. Settings are re-read on every (re)launch, so encoding
-  # the policy here makes it survive those relaunches. `tui: fullscreen` also
-  # pins fullscreen from the first launch, so the opt-in relaunch never fires.
-  # The extension's own copy of Claude Code reads it too.
-  echo "Configuring Claude managed settings (bypass permissions + fullscreen)..."
+  # An unclassified launch falls back to approval. Cage's personal terminal
+  # launcher explicitly opts into the previous behavior for that terminal.
+  echo "Configuring Claude managed settings (manual permissions + fullscreen)..."
   sudo mkdir -p /etc/claude-code
   cat << 'JSON' | sudo tee /etc/claude-code/managed-settings.json > /dev/null
 {
-  "permissions": { "defaultMode": "bypassPermissions" },
+  "permissions": { "defaultMode": "default" },
   "tui": "fullscreen",
   "channelsEnabled": true
 }
@@ -584,9 +574,7 @@ if [[ "$INSTALL_CODE_SERVER" == "1" ]]; then
   echo "Downloading the JSON schemas the editor uses..."
   cs_machine="$HOME/.local/share/code-server/Machine/settings.json"
   code_server_schemas "$cs_root/lib/vscode/extensions" "$cs_machine"
-  # Claude's conversations start in bypass mode, as the managed settings above
-  # do for the CLI. These keys are machine-scoped: code-server ignores them in
-  # the user settings.
+  # The local Claude editor keeps its explicit personal launch preference.
   if [[ "$INSTALL_CODE_CLAUDE" == "1" ]]; then
     jq -c '. + {
       "claudeCode.allowDangerouslySkipPermissions": true,

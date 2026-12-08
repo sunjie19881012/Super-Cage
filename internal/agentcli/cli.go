@@ -94,6 +94,7 @@ func runAgent(args []string, stdin io.Reader, stdout io.Writer, clientOnly bool)
 	config := flags.String("config", os.Getenv(cage.ConfigEnv), "")
 	input := flags.String("input", "", "")
 	output := flags.String("output", "", "")
+	bridgeCredential := flags.String("bridge-credential", "", "")
 	defaultWait := time.Duration(0)
 	if command == "upgrade" {
 		defaultWait = 10 * time.Minute
@@ -112,6 +113,12 @@ func runAgent(args []string, stdin io.Reader, stdout io.Writer, clientOnly bool)
 		return finish(map[string]string{
 			"usage":     "cage agent upgrade [AGENT_ID] [--scope SCOPE] [--connection ID] [--config PATH] [--wait 10m]",
 			"selection": "省略 AGENT_ID 可从已安装的 Agent 中选择，回车取消。",
+		}, nil)
+	}
+	if command == "request" && errors.Is(parseErr, flag.ErrHelp) {
+		return finish(map[string]string{
+			"usage":  "cage agent request METHOD /api/PATH [--scope SCOPE] [--input -|FILE] [--output ABSOLUTE_NEW_FILE]",
+			"bridge": "在 WSL/Linux 工作环境使用 --scope local --bridge-credential ABSOLUTE_FILE。由所有者通过 POST /api/agent/bridge/credentials 和 --output 签发。",
 		}, nil)
 	}
 	if parseErr != nil || flags.NArg() != 0 {
@@ -134,6 +141,9 @@ func runAgent(args []string, stdin io.Reader, stdout io.Writer, clientOnly bool)
 	}
 	if *wait != 0 && command != "call" && command != "job" && command != "upgrade" {
 		return bad("--wait is valid for upgrade, call and job.")
+	}
+	if *bridgeCredential != "" && (command != "request" || *scope != "local" || *connection != "" || *output != "" || !filepath.IsAbs(*bridgeCredential)) {
+		return bad("--bridge-credential requires request, local scope and an absolute credential path. No connection or output flags.")
 	}
 	if *config == "" {
 		home, err := os.UserHomeDir()
@@ -249,6 +259,11 @@ func runAgent(args []string, stdin io.Reader, stdout io.Writer, clientOnly bool)
 		}
 		if reader == nil && operand != "GET" && operand != "HEAD" {
 			reader = strings.NewReader("{}")
+		}
+		if *bridgeCredential != "" {
+			reply.Profile = ""
+			result, err := workbench.BridgeAgentRequest(ctx, *bridgeCredential, operand, requestPath, reader, *contentType)
+			return finish(result, err)
 		}
 		if *output != "" {
 			if !filepath.IsAbs(*output) {

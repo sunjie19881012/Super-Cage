@@ -1,0 +1,48 @@
+.management-content:has(> .manual-browser) {
+  padding: 0;
+}
+
+.manual-browser {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.manual-browser-toolbar,
+.manual-browser-transfer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.manual-browser-toolbar [role="status"],
+.manual-browser-message {
+  font-size: var(--fs-caption);
+  color: var(--muted);
+}
+
+.manual-browser-message {
+  margin: 8px 16px;
+}
+
+.manual-browser-transfer textarea {
+  flex: 1;
+  min-width: min(100%, 240px);
+  min-height: 3em;
+  padding: 6px 8px;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  font: inherit;
+}
+
+.manual-browser-canvas {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}

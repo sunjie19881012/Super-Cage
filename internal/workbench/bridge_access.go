@@ -1,0 +1,380 @@
+package workbench
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/sylvinus/agent-vm/internal/host"
+)
+
+const bridgeSocketName = "bridge.sock"
+
+type bridgeCredential struct {
+	ID     string `json:"id"`
+	Secret string `json:"secret"`
+	Socket string `json:"socket"`
+}
+
+type bridgeGrant struct {
+	ID      string `json:"-"`
+	Project string `json:"project"`
+	Digest  string `json:"digest"`
+}
+
+type bridgeAccessState struct {
+	mu     sync.Mutex
+	socket string
+	leases map[string]context.Context
+	cancel map[string]context.CancelFunc
+}
+
+type bridgeContextKey struct{}
+
+func bridgeScope(ctx context.Context) (bridgeGrant, bool) {
+	if ctx == nil {
+		return bridgeGrant{}, false
+	}
+	grant, ok := ctx.Value(bridgeContextKey{}).(bridgeGrant)
+	return grant, ok
+}
+
+func bridgeOwns(record *mobileRecord, grant bridgeGrant) bool {
+	return record != nil && record.Workspace == grant.Project && record.BridgeOwner == grant.ID &&
+		record.PermissionMode == "manual" && !record.codex() && !record.Deleted && !record.Archived && !record.Deleting
+}
+
+func bridgeDigest(secret string) string {
+	digest := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(digest[:])
+}
+
+func (s *Server) bridgeRegistry() (map[string]bridgeGrant, error) {
+	grants := map[string]bridgeGrant{}
+	path := filepath.Join(s.profile, "bridge-credentials.json")
+	if err := host.CheckPrivateFile(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return grants, nil
+		}
+		return nil, err
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(body, &grants); err != nil || grants == nil {
+		return nil, errors.New("桥接凭据文件无效")
+	}
+	return grants, nil
+}
+
+func (s *Server) startBridgeListener() (func(), error) {
+	path := filepath.Join(s.profile, bridgeSocketName)
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSocket == 0 || info.Mode().Perm()&0077 != 0 {
+			return nil, errors.New("桥接 socket 路径已占用")
+		}
+		conn, err := net.DialTimeout("unix", path, time.Second)
+		if err == nil {
+			conn.Close()
+			return nil, errors.New("桥接 socket 正在使用")
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			return nil, err
+		}
+		if err := os.Remove(path); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		l.Close()
+		return nil, err
+	}
+	s.bridge.socket = path
+	server := &http.Server{Handler: s.bridgeHandler(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8 << 10}
+	go func() { _ = server.Serve(l) }()
+	return func() { _ = server.Close() }, nil
+}
+
+func (s *Server) bridgeAdmin(w http.ResponseWriter, r *http.Request) {
+	if s.bridge.socket == "" || !s.hasTrustedView(r) {
+		http.Error(w, "需要已解锁的本机 Cage 控制器", http.StatusForbidden)
+		return
+	}
+	var input struct {
+		Project string `json:"project"`
+		Session string `json:"session_id"`
+	}
+	if r.Method == http.MethodPost && !readJSON(w, r, &input, 8<<10) {
+		return
+	}
+	s.bridge.mu.Lock()
+	defer s.bridge.mu.Unlock()
+	if r.Context().Err() != nil {
+		return
+	}
+	grants, err := s.bridgeRegistry()
+	if err != nil {
+		requestError(w, err)
+		return
+	}
+	id := r.PathValue("id")
+	registry := filepath.Join(s.profile, "bridge-credentials.json")
+	if id == "" {
+		project, err := s.projectWorkspace(input.Project)
+		if err != nil || len(grants) >= 64 {
+			http.Error(w, "项目未授权或桥接凭据已达上限", http.StatusBadRequest)
+			return
+		}
+		secret := randomToken()
+		id = uuid.NewString()
+		grants[id] = bridgeGrant{Project: project, Digest: bridgeDigest(secret)}
+		if err := writePrivate(registry, grants); err != nil {
+			requestError(w, err)
+			return
+		}
+		jsonReply(w, bridgeCredential{ID: id, Secret: secret, Socket: s.bridge.socket})
+		return
+	}
+	grant, ok := grants[id]
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method == http.MethodDelete {
+		delete(grants, id)
+		if err := writePrivate(registry, grants); err != nil {
+			requestError(w, err)
+			return
+		}
+		if cancel := s.bridge.cancel[id]; cancel != nil {
+			cancel()
+		}
+		delete(s.bridge.leases, id)
+		delete(s.bridge.cancel, id)
+		jsonReply(w, map[string]bool{"revoked": true})
+		return
+	}
+	grant.ID = id
+	if err := s.bindBridgeSession(r.Context(), grant, input.Session, grants); err != nil {
+		requestError(w, err)
+		return
+	}
+	jsonReply(w, map[string]bool{"bound": true})
+}
+
+// Explicit binding must be done by the owner before opening a replacement
+// terminal. A live personal terminal is never switched over in place.
+func (s *Server) bindBridgeSession(ctx context.Context, grant bridgeGrant, id string, grants map[string]bridgeGrant) error {
+	if !s.op.TryLock() {
+		return errTerminalBusy
+	}
+	defer s.op.Unlock()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	m := &s.mobileCLI
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	record, err := m.record(s.profile, id)
+	if err != nil {
+		return err
+	}
+	if bridgeOwns(record, grant) {
+		return nil
+	}
+	_, previousGrantActive := grants[record.BridgeOwner]
+	if record.Workspace != grant.Project || previousGrantActive || !record.Terminal || record.codex() ||
+		record.Deleted || record.Archived || record.Deleting || !record.TerminalClosed || record.TerminalRunning ||
+		(record.TerminalApplication != "" && record.TerminalApplication != "cage") || record.Switch != nil ||
+		(record.Launcher != "" && record.Launcher != "claude") {
+		return errors.New("关闭该 Cage Claude 终端后才能显式绑定给桥接凭据")
+	}
+	record.BridgeOwner, record.PermissionMode = grant.ID, "manual"
+	record.BridgeReady = nil
+	record.changed()
+	if err := writePrivate(mobileRecordPath(s.profile, id), record); err != nil {
+		return err
+	}
+	if m.catalog != nil {
+		m.catalog[id] = record.summary()
+	}
+	return nil
+}
+
+func (s *Server) authenticateBridge(value string) (bridgeGrant, context.Context, bool) {
+	id, secret, valid := strings.Cut(strings.TrimPrefix(value, "Bearer "), ".")
+	if !strings.HasPrefix(value, "Bearer ") || !valid || !mobileID(id) || !proofSecret.MatchString(secret) {
+		return bridgeGrant{}, nil, false
+	}
+	s.bridge.mu.Lock()
+	defer s.bridge.mu.Unlock()
+	grants, err := s.bridgeRegistry()
+	grant, ok := grants[id]
+	if err != nil || !ok || !hmac.Equal([]byte(grant.Digest), []byte(bridgeDigest(secret))) {
+		return bridgeGrant{}, nil, false
+	}
+	grant.ID = id
+	if s.bridge.leases == nil {
+		s.bridge.leases = map[string]context.Context{}
+		s.bridge.cancel = map[string]context.CancelFunc{}
+	}
+	if s.bridge.leases[id] == nil {
+		s.bridge.leases[id], s.bridge.cancel[id] = context.WithCancel(context.Background())
+	}
+	return grant, s.bridge.leases[id], true
+}
+
+func (s *Server) bridgeHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/mobile/cli/sessions", s.bridgeSessions)
+	mux.HandleFunc("GET /api/mobile/cli/sessions/{id}", s.bridgeSession)
+	mux.HandleFunc("GET /api/bridge/quota", s.bridgeQuota)
+	mux.HandleFunc("POST /api/mobile/cli/sessions", s.mobileNewSession)
+	mux.HandleFunc("POST /api/mobile/cli/sessions/{id}/messages", s.mobileMessage)
+	mux.HandleFunc("POST /api/mobile/cli/sessions/{id}/stop", s.mobileStop)
+	mux.HandleFunc("POST /api/mobile/cli/sessions/{id}/open", s.mobileOpenTerminal)
+	mux.HandleFunc("POST /api/cli/sessions/{id}/open", s.mobileOpenTerminal)
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		_, pattern := mux.Handler(r)
+		if pattern == "" || r.URL.RawPath != "" || !agentPlainPath(r.URL.Path) || r.Header.Get("Upgrade") != "" {
+			http.Error(w, "桥接凭据无权调用此接口", http.StatusForbidden)
+			return
+		}
+		grant, lease, ok := s.authenticateBridge(r.Header.Get("Authorization"))
+		if !ok {
+			http.Error(w, "桥接凭据无效或已撤销", http.StatusUnauthorized)
+			return
+		}
+		epoch, unlocked := s.account.access()
+		if !unlocked {
+			http.Error(w, errMobileLocked.Error(), http.StatusLocked)
+			return
+		}
+		if project, err := s.projectWorkspace(grant.Project); err != nil || project != grant.Project {
+			http.Error(w, "桥接项目已不可用", http.StatusForbidden)
+			return
+		}
+		ctx, finish, err := s.beginActivity(r.Context())
+		if err != nil {
+			http.Error(w, "Cage 正在停止", http.StatusServiceUnavailable)
+			return
+		}
+		defer finish()
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stopAccount, stopLease := context.AfterFunc(epoch, cancel), context.AfterFunc(lease, cancel)
+		defer stopAccount()
+		defer stopLease()
+		if epoch.Err() != nil || lease.Err() != nil || ctx.Err() != nil {
+			http.Error(w, "桥接授权已结束", http.StatusForbidden)
+			return
+		}
+		if err := s.requireStorageReady(); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		ctx = context.WithValue(ctx, accountEpochKey{}, epoch)
+		ctx = context.WithValue(ctx, bridgeContextKey{}, grant)
+		mux.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func (s *Server) bridgeSessions(w http.ResponseWriter, r *http.Request) {
+	grant, _ := bridgeScope(r.Context())
+	sessions, err := s.bridgeSessionSummaries(grant)
+	if err != nil {
+		requestError(w, err)
+		return
+	}
+	jsonReply(w, map[string]any{"sessions": sessions})
+}
+
+func (s *Server) bridgeSessionSummaries(grant bridgeGrant) ([]mobileSummary, error) {
+	list, err := s.mobileCLI.summaries(s.profile, map[string]bool{grant.Project: true}, false)
+	if err != nil {
+		return nil, err
+	}
+	sessions := make([]mobileSummary, 0, len(list))
+	for _, item := range list {
+		if grant.ID != "" && item.bridgeOwner == grant.ID {
+			sessions = append(sessions, item)
+		}
+	}
+	return sessions, nil
+}
+
+func (s *Server) bridgeSession(w http.ResponseWriter, r *http.Request) {
+	if view, ok := s.authorizedMobileSession(w, r); ok {
+		mobileSessionReply(w, r, view)
+	}
+}
+
+func (s *Server) bridgeQuota(w http.ResponseWriter, r *http.Request) {
+	grant, _ := bridgeScope(r.Context())
+	sessions, err := s.bridgeSessionSummaries(grant)
+	if err != nil {
+		requestError(w, err)
+		return
+	}
+	accounts := make(map[string]bool, len(sessions))
+	for _, session := range sessions {
+		accounts[session.AccountID] = true
+	}
+	s.claudeAccounts.mu.Lock()
+	list, err := s.loadClaudeAccounts()
+	s.claudeAccounts.mu.Unlock()
+	if err != nil {
+		requestError(w, err)
+		return
+	}
+	type quotaView struct {
+		ID    string       `json:"account_id"`
+		Quota *claudeQuota `json:"quota"`
+	}
+	cached := []quotaView{}
+	for _, account := range list.Accounts {
+		if accounts[account.ID] && account.Enabled && account.Status == "ready" && account.Quota != nil {
+			cached = append(cached, quotaView{account.ID, account.Quota})
+		}
+	}
+	jsonReply(w, map[string]any{"accounts": cached})
+}
+
+func mobileSessionReply(w http.ResponseWriter, r *http.Request, view mobileSession) {
+	if _, ok := bridgeScope(r.Context()); ok {
+		view.Turns = append([]mobileTurn{}, view.Turns...)
+		for i := range view.Turns {
+			if approval := view.Turns[i].Approval; approval != nil {
+				view.Turns[i].Approval = &mobileApproval{Tool: approval.Tool, Preview: approval.Preview}
+			}
+		}
+		view.CanSend = view.BridgeReady
+	}
+	jsonReply(w, view)
+}
+
+func (s *Server) bridgeSupported() bool {
+	return runtime.GOOS == "linux" && !s.desktopEntry && !s.clientOnly && s.macosGuest == nil && s.windowsGuest == nil
+}

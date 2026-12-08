@@ -154,16 +154,12 @@ func (s *Server) proxyMutation(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	s.launch(w, "proxy", func() error { return s.changeProxy(action, input, &pauseVersion) })
 }
-func (s *Server) subscriptionClient(host bool) (*http.Client, error) {
+func (s *Server) subscriptionClient(cfg cage.Config, host bool) (*http.Client, error) {
 	if host {
 		return managedproxy.BootstrapClient(), nil
 	}
-	cfg, err := loadConfig(s.configPath)
-	if err != nil {
-		return nil, err
-	}
-	if err = cfg.RequireManagedProxy(s.profile); err != nil {
-		return nil, err
+	if err := cfg.RequireManagedProxy(s.profile); err != nil {
+		return nil, errors.New("当前没有可用的内置代理节点，无法经代理下载订阅。请勾选「通过主机网络下载这份订阅」或改用「本地 YAML」导入。")
 	}
 	e, err := cage.NewEgress(cfg)
 	if err != nil {
@@ -280,7 +276,7 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 		}
 		if in.URL != "" {
 			s.setMessage("正在下载节点订阅…")
-			client, e := s.subscriptionClient(in.HostDownload)
+			client, e := s.subscriptionClient(cfg, in.HostDownload)
 			if e != nil {
 				s.proxySourceFailure(in.ID, e)
 				return e
@@ -301,18 +297,24 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 			return err
 		}
 		candidate := p
-		if candidate.Selected == "" {
-			candidate.Selected = candidate.Sources[0].Nodes[0].ID
-		}
 		if _, ok := candidate.Find(candidate.Selected); !ok {
-			candidate.Selected = candidate.Sources[0].Nodes[0].ID
+			source := candidate.Sources[len(candidate.Sources)-1]
+			if action == "refresh" {
+				source = candidate.Sources[index]
+			}
+			candidate.Selected = source.Nodes[0].ID
+			candidate.Chain = nil
+			p.Selected = ""
+			p.Chain = nil
 		}
 		if err = validateProxyCore(ctx, s.profile, candidate); err != nil {
 			s.proxySourceFailure(in.ID, err)
 			return err
 		}
-		if _, ok := p.Find(p.Selected); !ok {
-			p.Selected = ""
+		// Import and refresh can save sources before a route has been applied.
+		// A saved revision can outlive the last selected node after deletion.
+		if cfg.RequireManagedProxy(s.profile) != nil {
+			return p.Save(s.profile)
 		}
 	}
 	if cfg.ProxyRevision != "" && cfg.ProxyURL == p.Endpoint() {

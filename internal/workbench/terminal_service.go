@@ -595,6 +595,9 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 			return nil, err
 		}
 		sharedRecord = record
+		if grant, bridge := bridgeScope(input.requestContext); bridge && !bridgeOwns(record, grant) {
+			return nil, errBridgeSession
+		}
 		if record.codex() {
 			return nil, errors.New("该会话需要通过 Codex 终端打开")
 		}
@@ -674,6 +677,9 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 			var connect func() error
 			if workspace, connect, err = s.prepareProject(input.Workspace, false); err == nil {
 				selection, err = connectAndSelect(connect, func() (claudeSelection, error) {
+					if sharedRecord != nil && sharedRecord.BridgeOwner != "" {
+						return s.selectClaudeAccount(input.ClaudeAccountID, false, workspace)
+					}
 					return s.selectTerminalClaudeAccount(command, input.ClaudeAccountID, false, workspace)
 				})
 				selected = true
@@ -686,6 +692,9 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 		}
 	}
 	herdrTakeover := s.shouldTakeoverWithHerdr()
+	if sharedRecord != nil && sharedRecord.BridgeOwner != "" {
+		herdrTakeover = false
+	}
 	launchCommand := command
 	if input.Kind == "claude" && (!sharedCLILauncher(command) || (input.sharedID == "" && herdrTakeover)) {
 		directories, err := s.projectAdditionalDirectories(workspace)

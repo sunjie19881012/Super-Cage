@@ -94,6 +94,7 @@ type terminalConversation struct {
 	Turns               []mobileTurn `json:"turns"`
 	CanSend             bool         `json:"can_send"`
 	ChannelReady        bool         `json:"channel_ready"`
+	BridgeReady         bool         `json:"bridge_ready"`
 	HasHistory          bool         `json:"has_history"`
 	Running             bool         `json:"running"`
 	ClaudeDesktop       bool         `json:"claude_desktop"`
@@ -425,6 +426,9 @@ func (s *Server) followClearedConversations(m *mobileCLIStore, known map[string]
 		if item.Connection == "" || owner == nil || owner.CLIID == item.CLIID || !validCLIUUID(item.CLIID) {
 			continue
 		}
+		if owner.BridgeOwner != "" {
+			continue
+		}
 		if sw := owner.Switch; sw != nil && sw.Phase != "completed" {
 			// An account handoff in progress decides this entry's id: a new id
 			// on its terminal meanwhile makes no entry and is linked, if it is
@@ -576,7 +580,7 @@ func (s *Server) terminalConversationView(ctx context.Context, id string) (mobil
 		// The open terminal's own connection decides. A look can be paced
 		// away, and this view then clears the record's connection, perhaps
 		// after an earlier view saw the old id end: the next view asks again.
-		if open && bound != "" || record.Connection != "" && s.terminals.forConversation(record.Connection) != nil || terminal != nil && terminal.ownsConversation() {
+		if record.BridgeOwner == "" && (open && bound != "" || record.Connection != "" && s.terminals.forConversation(record.Connection) != nil || terminal != nil && terminal.ownsConversation()) {
 			s.followConversationID()
 		}
 	}
@@ -635,6 +639,9 @@ func (s *Server) terminalConversationView(ctx context.Context, id string) (mobil
 		record.ConnectionNotice = strings.TrimSpace(record.ConnectionNotice + "\n" + macOSLegacyWorkspaceNotice)
 	}
 	record.CanSend, record.HistoryTruncated = &current.CanSend, current.HistoryTruncated
+	if record.BridgeOwner != "" {
+		record.BridgeReady = &current.BridgeReady
+	}
 	record.GuestConfig, record.Connection = current.Config, current.Connection
 	record.GuestWorkspace = current.Workspace
 	record.Resume = record.Resume || current.HasHistory
@@ -716,7 +723,14 @@ func (s *Server) terminalConversationAction(ctx context.Context, id string, inpu
 	if record.Deleted {
 		return mobileSession{}, os.ErrNotExist
 	}
-	if input["action"] == "send" {
+	grant, bridge := bridgeScope(ctx)
+	if bridge && !bridgeOwns(record, grant) {
+		return mobileSession{}, errBridgeSession
+	}
+	if bridge {
+		input["bridge"] = true
+	}
+	if input["action"] == "send" && !bridge {
 		for _, previous := range record.LegacyTurns {
 			if previous.ID == input["request_id"] {
 				if previous.Prompt != input["text"] {
@@ -817,6 +831,9 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 	if s.windowsGuest == nil && record.Terminal && record.Launcher != "" {
 		launcher = record.Launcher
 	}
+	if record.BridgeOwner != "" && (record.PermissionMode != "manual" || launcher != "claude") {
+		return "", nil, errors.New("桥接会话需要 Cage 托管的 Claude 和手动审批模式")
+	}
 	legacyWorkspace := ""
 	if existing != "" {
 		legacyWorkspace = s.macOSLegacyWorkspace(record)
@@ -842,6 +859,11 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 		record.Connection = record.Switch.ID
 	}
 	payload := map[string]any{"id": record.Connection, "session_id": record.CLIID, "prefix": prefix, "config": record.GuestConfig}
+	if record.PermissionMode == "manual" {
+		payload["permission_mode"] = record.PermissionMode
+		ready := false
+		record.BridgeReady = &ready
+	}
 	if len(directories) > 0 {
 		payload["additional_directories"] = directories
 	}
@@ -946,6 +968,9 @@ func (s *Server) stopTerminalConversation(ctx context.Context, view mobileSessio
 	s.mobileCLI.mu.Unlock()
 	if err != nil {
 		return view, err
+	}
+	if grant, bridge := bridgeScope(ctx); bridge && !bridgeOwns(record, grant) {
+		return view, errBridgeSession
 	}
 	// The view was read from the guest for this request and shows turnID
 	// running. One Esc per turn: a repeated or concurrent Stop before the

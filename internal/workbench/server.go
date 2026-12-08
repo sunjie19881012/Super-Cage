@@ -48,6 +48,7 @@ type Server struct {
 	scienceLast                                      claudeScienceLast
 	scienceHost                                      scienceHost
 	agentNativeQueue                                 agentNativeQueue
+	bridge                                           bridgeAccessState
 	conversationFollow                               atomic.Bool  // followConversationID runs
 	conversationFollowAt                             atomic.Int64 // when it last started (unix ns)
 	macSetupProjectsChecked                          time.Time
@@ -318,9 +319,6 @@ func serve(configPath string, clientOnly bool, fullConfigPath string) (returned 
 			_ = s.closeProxyGate("网络保持暂停，请手动恢复后再联网")
 		}
 		s.startMonitors()
-		// Continue an update chain the previous version began, or record a
-		// rollback and bring the environment back.
-		go s.resumeAppUpdateChain()
 		if err := s.restoreDevices(); err != nil {
 			diagnostics.Log("warn", "devices", "paired devices not fully restored: "+err.Error())
 		}
@@ -334,6 +332,14 @@ func serve(configPath string, clientOnly bool, fullConfigPath string) (returned 
 		return err
 	}
 	s.controlPublished = true
+	if workload && s.bridgeSupported() {
+		stopBridge, bridgeErr := s.startBridgeListener()
+		if bridgeErr != nil {
+			diagnostics.Log("warn", "bridge", "local bridge listener unavailable: "+bridgeErr.Error())
+		} else {
+			defer stopBridge()
+		}
+	}
 	if !workload {
 		defer os.Remove(filepath.Join(profile, "control.json"))
 	} else {
@@ -364,6 +370,14 @@ func serve(configPath string, clientOnly bool, fullConfigPath string) (returned 
 	if s.desktopEntry {
 		go s.watchDesktopOwners(serveDone)
 	}
+	if workload {
+		// Finish update recovery before submitting an optional boot-time
+		// container start through the normal workbench job queue.
+		go func() {
+			s.resumeAppUpdateChain()
+			s.autostartContainer()
+		}()
+	}
 	go func() {
 		select {
 		case <-signals.Done():
@@ -389,6 +403,9 @@ func (s *Server) handler() http.Handler {
 		jsonReply(w, mux.routes())
 	})
 	s.agentRoutes(mux)
+	mux.HandleFunc("POST /api/agent/bridge/credentials", s.bridgeAdmin)
+	mux.HandleFunc("POST /api/agent/bridge/credentials/{id}/bind", s.bridgeAdmin)
+	mux.HandleFunc("DELETE /api/agent/bridge/credentials/{id}", s.bridgeAdmin)
 	s.agentNativeRoutes(mux)
 	s.mobileCLIRoutes(mux)
 	s.mobileControlRoutes(mux)
@@ -579,6 +596,10 @@ func (s *Server) handler() http.Handler {
 		jsonReply(w, map[string]any{"password": s.credentials.VNCPassword, "display_scale": s.credentials.DisplayScale, "dynamic_scale": s.credentials.DynamicScale || s.windowsGuest != nil, "pixel_wheel": s.macosGuest == nil && s.windowsGuest == nil})
 	})
 	mux.HandleFunc("GET /api/vnc", s.vnc)
+	mux.HandleFunc("GET /api/manual-browser", s.manualBrowserStatus)
+	mux.HandleFunc("POST /api/manual-browser/{action}", s.manualBrowserAction)
+	mux.HandleFunc("GET /api/manual-browser/vnc-credentials", s.manualBrowserCredentials)
+	mux.HandleFunc("GET /api/manual-browser/vnc", s.manualBrowserVNC)
 	mux.HandleFunc("GET /api/claude-desktop", s.claudeDesktopStatus)
 	mux.HandleFunc("GET /api/claude-desktop/vnc-credentials", s.claudeDesktopCredentials)
 	mux.HandleFunc("GET /api/claude-desktop/vnc", s.claudeDesktopVNC)
@@ -847,7 +868,8 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		"keyboard":         s.preferences.Keyboard, "auto_timezone": s.preferences.AutoTimezone, "job": s.jobs.snapshot(),
 		"location": s.location, "network_error": s.currentNetworkErrorLocked(), "can_restore": e == nil,
 		"safety": s.safetyViewLocked(time.Now()), "environment_update_required": s.guestUpdateRequired, "environment_update_error": s.guestUpdateError,
-		"terminals_revision": terminals,
+		"terminals_revision":       terminals,
+		"manual_browser_available": s.manualBrowserAvailable(),
 	}
 	s.clientPresenceViewLocked(view)
 	if s.windowsGuest != nil {

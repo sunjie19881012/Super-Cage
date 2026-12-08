@@ -446,14 +446,52 @@ func (g *EgressGate) DialContext(ctx context.Context, network, addr string) (net
 	return g.dialDNS(ctx, network, addr)
 }
 
+// PrivateForwardAllowed is the lease check for a TCP target explicitly selected
+// by the container host. Public destinations still use Allows and DialContext.
+func (g *EgressGate) PrivateForwardAllowed() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.state.Mode == GateOpen && g.validLocked(g.epoch)
+}
+
+// IsPrivateForwardTarget limits which destinations a host policy may list.
+func IsPrivateForwardTarget(target netip.AddrPort) bool {
+	address, port := target.Addr(), target.Port()
+	loopback := netip.MustParseAddr("127.0.0.1")
+	if address == loopback {
+		return port == 22 || port >= 1024
+	}
+	if !address.Is4() || !address.IsPrivate() {
+		return false
+	}
+	if port == 22 {
+		return true
+	}
+	return address == netip.MustParseAddr("172.16.100.100") && (port == 48001 || port == 48003 || port == 48010)
+}
+
+// DialPrivateForward is only called after matching a host-owned destination rule.
+// Its connections are tracked and revoked with the same lease as public TCP.
+func (g *EgressGate) DialPrivateForward(ctx context.Context, target netip.AddrPort) (net.Conn, error) {
+	if !IsPrivateForwardTarget(target) {
+		return nil, ErrGateClosed
+	}
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	return g.dialOpen(ctx, dialer.DialContext, "tcp4", target.String())
+}
+
 // Shared guarded dial; the resolver is the only caller allowed to supply names.
 func (g *EgressGate) dialDNS(ctx context.Context, network, addr string) (net.Conn, error) {
+	return g.dialOpen(ctx, g.raw.DialContext, network, addr)
+}
+
+func (g *EgressGate) dialOpen(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), network, addr string) (net.Conn, error) {
 	ctx, done, epoch, err := g.operation(ctx, false)
 	if err != nil {
 		return nil, err
 	}
 	defer done()
-	c, err := g.raw.DialContext(ctx, network, addr)
+	c, err := dial(ctx, network, addr)
 	if err != nil {
 		return nil, err
 	}

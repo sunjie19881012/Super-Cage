@@ -46,7 +46,7 @@ func TestContainerNetworkARPAndClosedDNS(t *testing.T) {
 }
 
 func testContainerNetworkARPAndClosedDNS(t *testing.T, identity *guestidentity.Identity) {
-	network, err := newNetwork(cage.DefaultConfig(), identity)
+	network, err := newNetwork(cage.DefaultConfig(), identity, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

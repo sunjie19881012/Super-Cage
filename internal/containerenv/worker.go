@@ -86,6 +86,9 @@ func (r *Runtime) Start(ctx context.Context, configPath string, log io.Writer) e
 	if err := cfg.RequireManagedProxy(r.profile); err != nil {
 		return err
 	}
+	if _, err := loadPrivateSSH(r.profile); err != nil {
+		return err
+	}
 	if err := host.EnsurePrivateDir(r.InstanceDir()); err != nil {
 		return err
 	}
@@ -250,7 +253,11 @@ func (r *Runtime) ServeNetwork(ctx context.Context, configPath string) error {
 	if err != nil {
 		return err
 	}
-	network, err := newNetwork(cfg, identity)
+	sshRoutes, err := loadPrivateSSH(r.profile)
+	if err != nil {
+		return err
+	}
+	network, err := newNetwork(cfg, identity, sshRoutes)
 	if err != nil {
 		return err
 	}

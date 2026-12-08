@@ -94,7 +94,7 @@ func TestGuestIdentityNetworkUsesSavedMACs(t *testing.T) {
 	if len(configuration.NAT) != 0 || len(configuration.Forwards) != 0 || configuration.Ec2MetadataAccess {
 		t.Fatal("network isolation changed")
 	}
-	first, err := newNetwork(cage.DefaultConfig(), identity)
+	first, err := newNetwork(cage.DefaultConfig(), identity, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

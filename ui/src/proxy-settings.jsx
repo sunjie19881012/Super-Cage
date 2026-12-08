@@ -250,7 +250,11 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, initializ
       if (alive.current) setPending("");
     }
   };
+  const subscriptionNeedsHost = Boolean(
+    form && !form.id && mode === "url" && !proxy?.active && !form.host_download,
+  );
   const submit = () => {
+    if (subscriptionNeedsHost) return;
     let value = {
       id: form.id || "",
       name: form.name,
@@ -945,20 +949,27 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, initializ
                     </InlineSelect>
                   </label>
                   {!form.id && (
-                    <label className="check-line">
-                      <input
-                        type="checkbox"
-                        checked={form.host_download}
-                        onChange={(e) =>
-                          setForm({ ...form, host_download: e.target.checked })
-                        }
-                      />
-                      通过主机网络下载这份订阅
-                    </label>
+                    <>
+                      <label className="check-line">
+                        <input
+                          type="checkbox"
+                          checked={form.host_download}
+                          aria-describedby="subscription-download-help"
+                          onChange={(e) =>
+                            setForm({ ...form, host_download: e.target.checked })
+                          }
+                        />
+                        通过主机网络下载这份订阅
+                      </label>
+                      <p id="subscription-download-help" className={subscriptionNeedsHost ? "inline-info" : "field-help"}>
+                        {subscriptionNeedsHost
+                          ? "当前没有可用的内置代理节点。请勾选主机网络下载，或切换到「本地 YAML」导入。"
+                          : form.host_download
+                            ? "本次通过主机网络下载。请确认主机能访问订阅地址。"
+                            : "默认通过内置代理下载，失败时需要手动选择其他方式。"}
+                      </p>
+                    </>
                   )}
-                  <p className="field-help">
-                    默认经当前配置的代理下载。首次没有可用节点时，可勾选主机下载或导入本地文件；失败不会自动改用其他路径。
-                  </p>
                 </>
               )}
               {mode === "file" && !form.id && (
@@ -1130,6 +1141,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, initializ
                   disabled={
                     busy ||
                     readingFile ||
+                    subscriptionNeedsHost ||
                     (!form.id &&
                       (mode === "url"
                         ? !form.url || !form.name

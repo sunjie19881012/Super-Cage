@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -12,6 +13,106 @@ import (
 
 	"github.com/sylvinus/agent-vm/internal/managedproxy"
 )
+
+func proxyImportJob(t *testing.T, s *Server, action string, input proxyInput) Job {
+	t.Helper()
+	body, _ := json.Marshal(input)
+	w := request(s, "POST", "/api/proxy/"+action, s.origin, string(body), true)
+	if w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		job := s.jobs.snapshot()
+		if !job.Running {
+			return job
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("proxy import job did not finish")
+	return Job{}
+}
+
+func TestProxySubscriptionImportWithoutAppliedRoute(t *testing.T) {
+	const content = `proxies: [{name: new, type: socks5, server: example.com, port: 1080}]`
+	for _, state := range []string{"last source deleted", "stale selected node", "unapplied route"} {
+		t.Run(state, func(t *testing.T) {
+			s := testServer(t)
+			cfg, err := loadConfig(s.configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state != "unapplied route" {
+				if job := proxyImportJob(t, s, "delete", proxyInput{ID: "source"}); job.Error != "" {
+					t.Fatal(job.Error)
+				}
+			}
+			store, err := managedproxy.Load(s.profile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			selected := store.Selected
+			switch state {
+			case "stale selected node":
+				store.Selected = "removed"
+				store.Chain = []string{store.Selected}
+			case "unapplied route":
+				store.Revision = "unapplied-revision"
+			}
+			if err := store.Save(s.profile); err != nil {
+				t.Fatal(err)
+			}
+			// Reproduce a running environment whose gate controller is unavailable.
+			if err := os.MkdirAll(s.instanceDir(), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfg.RecordRunningAt(s.instanceDir()); err != nil || !s.vmRunning() {
+				t.Fatal("running environment fixture unavailable", err, filepath.Base(s.instanceDir()))
+			}
+			if _, err := s.gateClient(); err == nil {
+				t.Fatal("expected an unavailable gate controller")
+			}
+
+			oldValidate, oldFetch := validateProxyCore, fetchProxySource
+			t.Cleanup(func() { validateProxyCore, fetchProxySource = oldValidate, oldFetch })
+			validated, fetched := 0, 0
+			validateProxyCore = func(_ context.Context, profile string, candidate managedproxy.Store) error {
+				validated++
+				_, err := candidate.Runtime(profile)
+				return err
+			}
+			fetchProxySource = func(_ context.Context, client *http.Client, _ string) ([]byte, string, error) {
+				fetched++
+				if _, usesCageProxy := client.Transport.(*http.Transport); usesCageProxy {
+					t.Error("explicit host download did not use the bootstrap transport")
+				}
+				return []byte(content), "", nil
+			}
+			input := proxyInput{Name: "subscription", URL: "https://example.com/sub"}
+			if job := proxyImportJob(t, s, "import", input); !strings.Contains(job.Error, "当前没有可用的内置代理节点") ||
+				!strings.Contains(job.Error, "通过主机网络下载这份订阅") || !strings.Contains(job.Error, "本地 YAML") {
+				t.Errorf("expected subscription download guidance, got %q", job.Error)
+			}
+			if fetched != 0 || validated != 0 {
+				t.Fatal("implicit host download or validation occurred without an applied route")
+			}
+			input.HostDownload = true
+			if job := proxyImportJob(t, s, "import", input); job.Error != "" {
+				t.Fatal(job.Error)
+			}
+			if fetched != 1 || validated != 1 {
+				t.Fatal("explicit host download should fetch and validate once", fetched, validated)
+			}
+			saved, err := managedproxy.Load(s.profile)
+			if err != nil || len(saved.Sources) != len(store.Sources)+1 || saved.Selected != selected || len(saved.Chain) != 0 {
+				t.Fatalf("valid subscription not saved independently of route selection: %+v", err)
+			}
+			if updated, err := loadConfig(s.configPath); err != nil || updated.ProxyRevision != cfg.ProxyRevision || updated.ProxyURL != cfg.ProxyURL {
+				t.Fatal("import changed the applied proxy configuration", err)
+			}
+		})
+	}
+}
 
 func TestProxyImportAPIReportsPartialSuccessAndProtectsRefresh(t *testing.T) {
 	s := testServer(t)
@@ -32,22 +133,7 @@ func TestProxyImportAPIReportsPartialSuccessAndProtectsRefresh(t *testing.T) {
  - {name: unsupported, type: socks5, server: example.com, port: 1080, INTERFACE_NAME: private-field-value}
 `
 	mutate := func(action string, input proxyInput) Job {
-		t.Helper()
-		body, _ := json.Marshal(input)
-		w := request(s, "POST", "/api/proxy/"+action, s.origin, string(body), true)
-		if w.Code != http.StatusOK {
-			t.Fatal(w.Code, w.Body.String())
-		}
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			job := s.jobs.snapshot()
-			if !job.Running {
-				return job
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		t.Fatal("proxy import job did not finish")
-		return Job{}
+		return proxyImportJob(t, s, action, input)
 	}
 	if job := mutate("import", proxyInput{Name: "feedback", Content: content, Interval: 24}); job.Error != "" {
 		t.Fatal(job.Error)

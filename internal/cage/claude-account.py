@@ -785,7 +785,9 @@ def main(args, *, mobile_settings_fd=None, verify_mobile=None, quiet=False, befo
         shared_profile_resources(base)
         if not settings_flags(rest) and not has_status_line(base):
             rest = ["--settings", json.dumps({"statusLine": {"type": "command", "command": _runtime["command_text"](__file__, ["statusline", account_id])}}), *rest]
-        rest = shared_launch_arguments(base, rest, mobile_settings_fd)
+        if not _runtime["controlled_bridge_arguments"](rest):
+            rest = shared_launch_arguments(base, rest, mobile_settings_fd)
+            rest = _runtime["personal_claude_arguments"](rest)
         # Profile/project settings can override inherited authentication. Check
         # the actual CLI method in the project before launching the conversation.
         options = settings_flags(rest)
@@ -992,6 +994,8 @@ def auto(args):
     if not binary:
         print("未找到 claude 命令。", file=sys.stderr)
         return 127
+    if not args or args[0] not in UNSCHEDULED:
+        args = _runtime["personal_claude_arguments"](args)
     os.execv(binary, [binary, *args])
 
 

@@ -179,6 +179,7 @@ func agentBodyRefusal(rules []agentBodyRule, body []byte) *AgentError {
 // chooser. Patterns are the registered ones; /api/client/ routes, which are
 // dispatched outside the mux, are listed with their concrete paths.
 var agentRoutes = []string{
+	"POST /api/agent/bridge/credentials", "POST /api/agent/bridge/credentials/{id}/bind", "DELETE /api/agent/bridge/credentials/{id}",
 	"POST /api/start", "POST /api/stop", "POST /api/restore", "POST /api/settings", "POST /api/settings/probe", "POST /api/agent/settings",
 	"POST /api/agent/native", "POST /api/appearance", "POST /api/favorites", "POST /api/diagnostics/events",
 	"DELETE /api/environment/guest-systems", "POST /api/environment/guest-systems/activate", "POST /api/environment/guest-profile/preview",

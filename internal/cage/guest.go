@@ -76,6 +76,7 @@ sudo chmod 0755 /usr/local/bin/cage-agent
 
 func claudeAccountScript() string {
 	return clientRuntimeScript() + agentRuntimeScript() +
+		`sudo python3 -I -c 'import runpy; runpy.run_path("/usr/local/bin/client_runtime.py")["install_claude_policy"]()'` + "\n" +
 		"sudo tee /usr/local/bin/cage-claude-account >/dev/null <<'CAGE_CLAUDE_ACCOUNT'\n" + claudeAccountHelper + "\nCAGE_CLAUDE_ACCOUNT\nsudo chmod 0755 /usr/local/bin/cage-claude-account\n" +
 		`sudo install -d -m 0755 /usr/local/lib/cage-claude-bin
 sudo tee /usr/local/lib/cage-claude-bin/claude >/dev/null <<'CAGE_CLAUDE_SHIM'
@@ -87,16 +88,16 @@ sudo tee /etc/profile.d/cage-claude.sh >/dev/null <<'CAGE_CLAUDE_FUNCTION'
 # A plain claude typed in any guest shell (Herdr included) starts on the
 # account Super Cage schedules for new sessions; see cage-claude-account auto.
 claude() {
-  if [ -n "${CAGE_CLAUDE_ACCOUNT_ID:-}" ]; then
+  if [ "${CAGE_CLAUDE_ACCOUNT_ID:-}" = default ] && [ "${CAGE_ACCOUNT_SCHEDULING:-}" = off ]; then
+    /usr/local/bin/cage-claude-account auto "$@"
+  elif [ -n "${CAGE_CLAUDE_ACCOUNT_ID:-}" ]; then
     command claude "$@"
   elif [ -n "${CAGE_ORCA_SHIM_DIR:-}" ] && [ -x "$CAGE_ORCA_SHIM_DIR/claude" ]; then
     "$CAGE_ORCA_SHIM_DIR/claude" "$@"
   elif [ -x "$HOME/.local/share/cage/auto-shims/claude" ]; then
     "$HOME/.local/share/cage/auto-shims/claude" "$@"
-  elif [ -e "$HOME/.local/share/cage/claude-accounts/launch.json" ]; then
-    /usr/local/bin/cage-claude-account auto "$@"
   else
-    command claude "$@"
+    /usr/local/bin/cage-claude-account auto "$@"
   fi
 }
 CAGE_CLAUDE_FUNCTION

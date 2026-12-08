@@ -95,6 +95,9 @@ printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$1" > /etc/sudoers.d/cage
 chmod 0440 /etc/sudoers.d/cage
 sed -i "s/^AllowUsers cage$/AllowUsers $1/" /etc/ssh/sshd_config.d/10-cage.conf
 visudo -cf /etc/sudoers.d/cage >/dev/null
+# Starting an active service is a no-op. On a cold boot, this waits for
+# ssh.service to create its runtime directory before testing and reloading it.
+systemctl start ssh
 sshd -t
 systemctl reload ssh
 `

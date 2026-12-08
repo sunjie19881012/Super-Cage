@@ -61,6 +61,11 @@ func (s *Server) mobileOpenTerminal(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &input) {
 		return
 	}
+	_, bridge := bridgeScope(r.Context())
+	if bridge && (input.Automatic || input.RecoverTerminal != "") {
+		http.Error(w, "桥接会话只能打开已登记的 Cage 终端", http.StatusForbidden)
+		return
+	}
 	if input.RecoverTerminal != "" && (input.Automatic || !mobileTerminalID.MatchString(input.RecoverTerminal)) {
 		http.Error(w, "终端恢复请求无效", http.StatusBadRequest)
 		return
@@ -95,6 +100,11 @@ func (s *Server) mobileOpenTerminal(w http.ResponseWriter, r *http.Request) {
 	}
 	existing := s.boundTerminal(record)
 	needsTerminal := existing == nil || !existing.ownsConversation()
+	if bridge && !needsTerminal {
+		view.DesktopTerminalID = existing.id
+		mobileSessionReply(w, r, view)
+		return
+	}
 	if input.RecoverTerminal != "" {
 		if !record.canRecoverTerminal(input.RecoverTerminal) || needsTerminal && view.nativeResumeID != record.CLIID {
 			http.Error(w, errTerminalRecoveryUnavailable.Error(), http.StatusConflict)
@@ -188,6 +198,10 @@ func (s *Server) mobileOpenTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	view.DesktopTerminalID = terminal.id
+	if bridge {
+		ready := false
+		view.BridgeReady = &ready
+	}
 	if input.Automatic {
 		view, err = s.terminalConversationView(r.Context(), view.ID)
 		if err != nil {
@@ -195,7 +209,7 @@ func (s *Server) mobileOpenTerminal(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	jsonReply(w, view)
+	mobileSessionReply(w, r, view)
 }
 
 // openCodexSession opens a Codex session in its desktop terminal. Shipped
@@ -671,6 +685,11 @@ func (s *Server) mobileNewSession(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "项目未授权或已不可用", 403)
 		return
 	}
+	grant, bridge := bridgeScope(r.Context())
+	if bridge && (workspace != grant.Project || input.Provider == codexProvider) {
+		http.Error(w, "桥接只能在授权项目中创建 Claude 会话", http.StatusForbidden)
+		return
+	}
 	if input.Provider == codexProvider {
 		view, err := s.createCodexConversation(r.Context(), input.ID, workspace)
 		if errors.Is(err, errMobileLocked) {
@@ -685,9 +704,13 @@ func (s *Server) mobileNewSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	shared := sharedCLILauncher(claudeTerminalCommand(s.preferences))
+	launcher := claudeTerminalCommand(s.preferences)
 	s.mu.Unlock()
-	if !shared {
+	if bridge && launcher != "claude" {
+		http.Error(w, "桥接会话需要使用原生 Claude Code 启动命令 claude", http.StatusConflict)
+		return
+	}
+	if !sharedCLILauncher(launcher) {
 		http.Error(w, "当前启动命令无法连接手机，请在主机使用 claude 或 ccs 配置名", 409)
 		return
 	}
@@ -697,15 +720,24 @@ func (s *Server) mobileNewSession(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, errMobileLocked.Error(), 423)
 		return
 	}
-	view, err := s.mobileCLI.create(s.profile, workspace, input.ID)
+	var view mobileSession
+	if bridge {
+		view, err = s.mobileCLI.createWithGrant(s.profile, workspace, input.ID, "", nil, &grant)
+	} else {
+		view, err = s.mobileCLI.create(s.profile, workspace, input.ID)
+	}
 	s.account.mu.Unlock()
+	if errors.Is(err, errBridgeSession) {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
 	if err != nil {
 		http.Error(w, "无法创建会话，请检查编号、磁盘和目录权限", 409)
 		return
 	}
 	// Older phones do not send shared. The host chooses the common session
 	// implementation, so updating only the computer still fixes new sessions.
-	if len(view.Turns) == 0 {
+	if len(view.Turns) == 0 && (!bridge || view.DesktopTerminalID == "") {
 		if _, err := s.createTerminal(terminalRequest{Workspace: workspace, Kind: "claude", sharedID: view.ID, requestContext: r.Context()}); err != nil {
 			http.Error(w, err.Error(), 409)
 			return
@@ -717,7 +749,7 @@ func (s *Server) mobileNewSession(w http.ResponseWriter, r *http.Request) {
 		}
 		s.mobileCLI.mu.Unlock()
 	}
-	jsonReply(w, view)
+	mobileSessionReply(w, r, view)
 }
 func (s *Server) authorizedMobileSession(w http.ResponseWriter, r *http.Request) (mobileSession, bool) {
 	view, terminal, ok := s.authorizedMobileSessionRecord(w, r)
@@ -746,6 +778,11 @@ func (s *Server) authorizedMobileSessionRecord(w http.ResponseWriter, r *http.Re
 	m := &s.mobileCLI
 	m.mu.Lock()
 	record, err := m.record(s.profile, id)
+	if grant, bridge := bridgeScope(r.Context()); bridge && (err != nil || !bridgeOwns(record, grant)) {
+		m.mu.Unlock()
+		http.Error(w, errBridgeSession.Error(), http.StatusForbidden)
+		return mobileSession{}, false, false
+	}
 	var view mobileSession
 	if err == nil {
 		if record.Deleted {
@@ -862,13 +899,17 @@ func (s *Server) mobileMessage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "需要有效的发送编号和 32 KiB 以内的消息", 400)
 		return
 	}
+	if _, bridge := bridgeScope(r.Context()); bridge && (!view.TerminalAvailable || view.BridgeReady == nil || !*view.BridgeReady) {
+		http.Error(w, "桥接会话尚未确认手动审批模式或通道未就绪", http.StatusConflict)
+		return
+	}
 	if s.isTerminalConversation(view.ID) {
 		result, err := s.terminalConversationAction(r.Context(), view.ID, map[string]any{"action": "send", "request_id": input.ID, "text": input.Text})
 		if err != nil {
 			http.Error(w, err.Error(), 409)
 			return
 		}
-		jsonReply(w, result)
+		mobileSessionReply(w, r, result)
 		return
 	}
 	result, err := s.submitMobileTurn(r.Context(), view.ID, input.ID, input.Text)
@@ -907,7 +948,7 @@ func (s *Server) mobileStop(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), 409)
 			return
 		}
-		jsonReply(w, result)
+		mobileSessionReply(w, r, result)
 		return
 	}
 	s.account.mu.Lock()

@@ -1,10 +1,14 @@
 package cage
 
 import (
-	"github.com/sylvinus/agent-vm/internal/guestprofile"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/sylvinus/agent-vm/internal/guestprofile"
 )
 
 func TestConfiguredGuestScripts(t *testing.T) {
@@ -30,6 +34,35 @@ func TestConfiguredGuestScripts(t *testing.T) {
 		if b, e := cmd.CombinedOutput(); e != nil {
 			t.Fatalf("%s invalid: %v %s", name, e, b)
 		}
+	}
+}
+
+func TestRenderedGuestClientRuntimeRoutesClaude(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Linux guest client runtime")
+	}
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 is unavailable")
+	}
+	profile, err := guestprofile.New(guestprofile.Options{Username: "robin13", BrowserUsername: "web"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	helper := filepath.Join(home, "client_runtime.py")
+	if err := os.WriteFile(helper, []byte(profile.Linux(ClientRuntimeHelper)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(python, "-I", "-c", `
+import runpy
+import sys
+
+scope = runpy.run_path(sys.argv[1])["magpie_route"]
+assert scope("claude", cwd=sys.argv[2], home=sys.argv[2], env={})["state"] == "cage"
+`, helper, home)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Claude route in the rendered guest runtime: %v\n%s", err, out)
 	}
 }
 

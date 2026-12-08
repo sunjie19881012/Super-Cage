@@ -54,9 +54,11 @@ func networkConfiguration(gate *cage.EgressGate, identity *guestidentity.Identit
 	}
 }
 
-func NewNetwork(cfg cage.Config) (*Network, error) { return newNetwork(cfg, nil) }
+func NewNetwork(cfg cage.Config) (*Network, error) {
+	return newNetwork(cfg, nil, nil)
+}
 
-func newNetwork(cfg cage.Config, identity *guestidentity.Identity) (*Network, error) {
+func newNetwork(cfg cage.Config, identity *guestidentity.Identity, sshRoutes privateSSHRoutes) (*Network, error) {
 	if identity != nil {
 		if err := identity.Validate(); err != nil {
 			return nil, err
@@ -67,6 +69,7 @@ func newNetwork(cfg cage.Config, identity *guestidentity.Identity) (*Network, er
 		return nil, err
 	}
 	configuration := networkConfiguration(gate, identity)
+	sshRoutes.apply(gate, &configuration)
 	stack, err := virtualnetwork.New(&configuration)
 	if err != nil {
 		gate.Close("容器网络初始化失败")

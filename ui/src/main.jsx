@@ -92,6 +92,7 @@ const SettingsPanel = lazyNamed(loader(() => import("./settings")), "SettingsPan
 const TailscalePanel = lazyNamed(loader(() => import("./tailscale")), "TailscalePanel");
 const MacOSAppWindow = lazyNamed(loader(() => import("./macos-claude-window")), "MacOSAppWindow");
 const ClaudeDesktop = lazyNamed(loader(() => import("./claude-desktop")), "ClaudeDesktop");
+const ManualBrowser = lazyNamed(loader(() => import("./manual-browser")), "ManualBrowser");
 const BrowserSettingsPage = lazyNamed(loader(() => import("./browser-settings")), "BrowserSettingsPage");
 const ProjectDialog = lazyNamed(loader(() => import("./project-dialog")), "ProjectDialog");
 const SafetyPanel = lazyNamed(loader(() => import("./safety")), "SafetyPanel");
@@ -2308,6 +2309,8 @@ function App() {
             onNewTerminal={newTerminal}
             terminalMenuAt={terminalMenuAt}
             onBrowser={openBrowser}
+            onManualBrowser={status.manual_browser_available ? () => setManagementPage("manual-browser") : undefined}
+            manualBrowserOpen={managementPage === "manual-browser"}
             onTailscale={() => {
               setManagementPage("tailscale");
               if (window.matchMedia("(max-width: 520px)").matches) setSidebarCollapsed(true);
@@ -2364,11 +2367,12 @@ function App() {
             <main className="management-page" aria-labelledby={managementPageGroup + "-title"}>
               <header className="chrome management-header">
                 {sidebarButton()}
-                <h1 id={managementPageGroup + "-title"} tabIndex={-1}>{managementPage === "tailscale" ? "Tailscale" : managementPage === "claude-science" ? "Claude Science" : "账号管理"}</h1>
+                <h1 id={managementPageGroup + "-title"} tabIndex={-1}>{managementPage === "tailscale" ? "Tailscale" : managementPage === "claude-science" ? "Claude Science" : managementPage === "manual-browser" ? "手动浏览器" : "账号管理"}</h1>
               </header>
               <div className="management-content">
                 <Suspense fallback={quiet}>
-                {managementPage === "tailscale" ? <TailscalePanel status={status}
+                {managementPage === "manual-browser" ? <ManualBrowser visible={!settingsOpen && !storageRecovery && windowVisible} ready={status.ready && status.manual_browser_available} />
+                : managementPage === "tailscale" ? <TailscalePanel status={status}
                   onOpenBrowser={async url => Boolean(await openBrowserPage(url, false))}
                   onOpenLogin={async (value) => {
                     const tab = await openBrowserPage(value.auth_url, false);

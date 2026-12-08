@@ -96,7 +96,7 @@ class ChannelTests(unittest.TestCase):
         request={"cli_id":self.session,"config":str(self.home/".claude"),"connection":connection,"workspace":self.project,"target_cli_id":target,"switch_id":switch_id}
         state={"cli_id":self.session,"config":request["config"],"workspace":self.project,"busy":True}
         channel.save(self.root/connection/"state.json",state)
-        with patch.object(channel.os,"kill") as kill:
+        with patch.object(channel, "active_sessions", return_value=[]), patch.object(channel.os,"kill") as kill:
             with self.assertRaises(ValueError): channel.prepare_account_switch(request)
             kill.assert_not_called()
         state["busy"]=False
@@ -342,6 +342,23 @@ class ChannelTests(unittest.TestCase):
         self.assertFalse(any(key.upper().startswith("CAGE_") for key in execute.call_args.args[2]))
 
     @unittest.skipIf(os.name == "nt", "POSIX guest launcher")
+    def test_bound_default_launch_uses_the_claude_login_shell_config(self):
+        channel.client_runtime()
+        helper = "/usr/local/bin/cage-claude-account"
+        prefix = ["env", "CAGE_CLAUDE_SUBJECT=" + "a" * 64, helper, "run", "default"]
+        for inherited in (None, str(self.home / "explicit-config")):
+            with self.subTest(inherited=inherited), patch.dict(os.environ), patch.dict(channel._controller_context), \
+                    patch.object(channel, "migrate_cage_policy"), patch.object(channel.os, "execvpe") as execute, \
+                    patch.object(channel.runpy, "run_path", return_value={"profile": str, "has_status_line": lambda _: True}):
+                if inherited is None:
+                    os.environ.pop("CLAUDE_CONFIG_DIR", None)
+                else:
+                    os.environ["CLAUDE_CONFIG_DIR"] = inherited
+                channel.launch({"id": str(uuid.uuid4()), "prefix": prefix, "config": str(self.home / ".claude")})
+                self.assertEqual(execute.call_args.args[1][:5], prefix)
+                self.assertEqual(execute.call_args.args[2].get("CLAUDE_CONFIG_DIR"), inherited)
+
+    @unittest.skipIf(os.name == "nt", "POSIX guest launcher")
     def test_default_shared_launch_ignores_guest_auto_shims(self):
         cage = self.home / ".local/share/cage"
         default_bin = self.home / "default-bin"
@@ -350,6 +367,140 @@ class ChannelTests(unittest.TestCase):
                 patch.object(channel, "migrate_cage_policy"), patch.object(channel.os, "execvpe") as execute:
             channel.launch({"id": str(uuid.uuid4()), "prefix": ["claude"]})
         self.assertEqual(execute.call_args.args[2]["PATH"], str(default_bin))
+
+    @unittest.skipIf(os.name == "nt", "POSIX guest launcher")
+    def test_bridge_launch_keeps_manual_mode_on_create_and_resume(self):
+        runtime = channel.client_runtime()
+        ready = runtime["bridge_runtime_ready"].__globals__
+        for resume in (False, True):
+            with self.subTest(resume=resume), patch.object(channel, "migrate_cage_policy"), \
+                    patch.object(channel, "active_sessions", return_value=[]), patch.object(channel.os, "execvpe") as execute:
+                connection = str(uuid.uuid4())
+                request = {"id": connection, "session_id": self.session, "prefix": ["claude"], "permission_mode": "manual"}
+                if resume:
+                    request["resume"] = self.session
+                channel.launch(request)
+                args = execute.call_args.args[1]
+                self.assertEqual(args[args.index("--permission-mode") + 1], "manual")
+                self.assertIn("--disable-slash-commands", args)
+                state = channel.read_json(self.root / connection / "state.json")
+                self.assertFalse(channel.bridge_ready(state))
+                payload = {"session_id": self.session, "cwd": self.project,
+                           "hook_event_name": "SessionStart"}
+                with patch.object(channel.sys, "stdin", io.StringIO(json.dumps(payload))):
+                    channel.hook(connection)
+                if sys.platform != "linux":
+                    continue
+                self.assertEqual(args[args.index("--setting-sources") + 1], "")
+                with channel.state_file(connection) as state, patch.dict(ready, {
+                        "claude_manual_policy": lambda: True, "bridge_process_ready": lambda _: True}):
+                    self.assertFalse(channel.bridge_ready(state))
+                    state["channel_pid"] = os.getpid()
+                with patch.dict(ready, {"claude_manual_policy": lambda: False, "bridge_process_ready": lambda _: True}):
+                    self.assertFalse(channel.bridge_ready(channel.read_json(self.root / connection / "state.json")),
+                                     "legacy managed policy must still refuse sends")
+                with patch.dict(ready, {"claude_manual_policy": lambda: True, "bridge_process_ready": lambda _: True}):
+                    state = channel.read_json(self.root / connection / "state.json")
+                    self.assertEqual(state["permission_mode"], "")
+                    self.assertTrue(channel.bridge_ready(state))
+                    payload.update(hook_event_name="PreToolUse", permission_mode="bypassPermissions")
+                    with patch.object(channel.sys, "stdin", io.StringIO(json.dumps(payload))):
+                        refused = channel.hook(connection)
+                    self.assertEqual(refused["hookSpecificOutput"]["permissionDecision"], "deny")
+                    self.assertFalse(channel.bridge_ready(channel.read_json(self.root / connection / "state.json")))
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux process attestation")
+    def test_bridge_process_proof_checks_launch_and_handshake_generation(self):
+        runtime = channel.client_runtime()
+        proc = self.home / "proc"
+        pid, channel_pid = 17, 18
+        for process, parent, started in ((pid, 1, 100), (channel_pid, pid, 102)):
+            directory = proc / str(process)
+            directory.mkdir(parents=True)
+            (directory / "stat").write_text(f"{process} (claude) S {parent} " + "0 " * 17 + str(started))
+        binary = self.home / "claude"
+        binary.touch()
+        (proc / str(pid) / "exe").symlink_to(binary)
+        config = channel.config_directory("default")
+        connection = str(uuid.uuid4())
+        folder = self.root / connection
+        settings = {"hooks": {event: [{"hooks": [{}]}] for event in ("UserPromptSubmit", "PreToolUse")}}
+        runtime["bridge_launch_settings"](settings)
+        channel.save(folder / "settings.json", settings)
+        channel.save(folder / "mcp.json", {"mcpServers": {}})
+        channel.save(config / "sessions" / f"{pid}.json", {"pid": pid, "sessionId": self.session, "version": "2.1.337"})
+        state = {"pid": pid, "channel_pid": channel_pid, "bridge_start": 100, "bridge_channel_start": 102,
+                 "bridge_connection": connection, "bridge_cli_id": self.session, "config": str(config)}
+        facts = [str(binary), "--settings", str(folder / "settings.json"), "--mcp-config", str(folder / "mcp.json"),
+                 "--dangerously-load-development-channels", "server:" + connection,
+                 "--permission-mode", "manual", "--disable-slash-commands", "--setting-sources", ""]
+        cmdline = proc / str(pid) / "cmdline"
+        for launcher in ("--session-id", "--resume"):
+            args = [*facts, launcher, self.session]
+            cmdline.write_bytes(os.fsencode("\0".join(args) + "\0"))
+            self.assertTrue(runtime["bridge_process_ready"](state, proc))
+            self.assertFalse(runtime["bridge_process_ready"]({**state, "bridge_start": 99}, proc))
+            self.assertFalse(runtime["bridge_process_ready"]({**state, "bridge_channel_start": 101}, proc))
+            self.assertFalse(runtime["bridge_process_ready"]({**state, "bridge_cli_id": str(uuid.uuid4())}, proc))
+            for unsupported in ("--dangerously-skip-permissions", "--permission-mode=bypassPermissions", "--setting-sources=user"):
+                cmdline.write_bytes(os.fsencode("\0".join([*args, unsupported]) + "\0"))
+                self.assertFalse(runtime["bridge_process_ready"](state, proc), unsupported)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux Cage policy")
+    def test_claude_policy_update_and_explicit_personal_launch(self):
+        runtime = channel.client_runtime()
+        policy = self.home / "managed-settings.json"
+        old = {"permissions": {"defaultMode": "bypassPermissions"}, "tui": "fullscreen", "channelsEnabled": True}
+        channel.save(policy, old)
+        runtime["install_claude_policy"](policy)
+        self.assertEqual(channel.read_json(policy), runtime["CLAUDE_MANUAL_POLICY"])
+        self.assertEqual(channel.read_json(policy.with_name(policy.name + ".cage-before-manual")), old)
+        channel.save(policy, {**old, "channelsEnabled": False})
+        runtime["install_claude_policy"](policy)
+        self.assertFalse(channel.read_json(policy)["channelsEnabled"])
+        launch = runtime["personal_claude_arguments"]
+        with patch.dict(launch.__globals__, {"claude_manual_policy": lambda: True}):
+            for args in ([], ["--continue"], ["--resume", self.session]):
+                self.assertEqual(launch(args), ["--permission-mode", "bypassPermissions", *args])
+            for args in (["--permission-mode=manual"], ["--print"], ["auth", "status"]):
+                self.assertEqual(launch(args), args)
+
+    def test_terminal_denial_clears_stale_approval_only_after_its_cli_is_idle(self):
+        config = channel.config_directory("default")
+        transcript = self.history(self.session, self.project, [
+            {"type": "user", "message": {"content": "run the probe"}},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "one", "name": "Bash"}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "one", "is_error": True}]}}
+        ])
+        p = config / "sessions" / f"{os.getpid()}.json"
+        now = time.time()
+        with channel.state_file(self.session) as state:
+            state.update(pid=os.getpid(), channel_pid=os.getpid(), cli_id=self.session, config=str(config),
+                         busy=True, approvals=[{"id": "pending", "tool": "Bash", "received_at": now}])
+        row = {"pid": os.getpid(), "sessionId": self.session, "status": "waiting", "waitingFor": "tool permission"}
+        channel.save(p, row)
+        os.utime(p, (now + 1, now + 1))
+        self.assertTrue(channel.view(config, self.session, transcript)["active"])
+        self.assertIn("approval", channel.view(config, self.session, transcript)["turns"][-1])
+        channel.save(p, {**row, "status": "idle", "waitingFor": None})
+        os.utime(p, (now - 1, now - 1))
+        self.assertTrue(channel.view(config, self.session, transcript)["active"])
+        channel.save(p, {**row, "status": "idle", "waitingFor": None, "sessionId": str(uuid.uuid4())})
+        os.utime(p, (now + 1, now + 1))
+        self.assertTrue(channel.view(config, self.session, transcript)["active"])
+        channel.save(p, {**row, "status": "idle", "waitingFor": None})
+        os.utime(p, (now + 1, now + 1))
+        with patch.object(channel, "running_sessions", return_value=[]):
+            listed = channel.discover({"accounts": ["default"], "workspaces": [self.project]})
+        self.assertEqual(len(listed), 1)
+        self.assertFalse(listed[0]["active"])
+        view = channel.view(config, self.session, transcript)
+        self.assertFalse(view["active"])
+        self.assertEqual(view["turns"][-1]["tools"][0]["status"], "failed")
+        self.assertNotIn("approval", view["turns"][-1])
+        stored = channel.read_json(self.root / self.session / "state.json")
+        self.assertFalse(stored["busy"])
+        self.assertEqual(stored["approvals"], [])
 
     def test_launch_adds_bound_directories_as_literal_arguments(self):
         directory = self.home / "backend ' $literal"
@@ -570,8 +721,15 @@ class ChannelTests(unittest.TestCase):
 
     def test_concurrent_send_and_stale_approval(self):
         with channel.state_file(self.session) as state:
-            state.update(cli_id=self.session, config=str(channel.config_directory("default")), workspace=self.project, pid=os.getpid())
-        process = subprocess.Popen([sys.executable, "-I", str(source), "serve", self.session],
+            state.update(cli_id=self.session, config=str(channel.config_directory("default")), workspace=self.project,
+                         pid=os.getpid(), bridge_manual=True, bridge_cli_id=self.session, permission_mode="")
+        guest = """import runpy, sys
+module = runpy.run_path(sys.argv[1])
+runtime = module['client_runtime']()['bridge_runtime_ready'].__globals__
+runtime.update(claude_manual_policy=lambda: True, bridge_process_ready=lambda _: True)
+module['serve'](sys.argv[2])
+"""
+        process = subprocess.Popen([sys.executable, "-I", "-c", guest, str(source), self.session],
                                    env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         def stop():
             process.stdin.close()
@@ -592,13 +750,28 @@ class ChannelTests(unittest.TestCase):
         self.assertNotIn("cage", json.dumps(handshake).lower())
         self.assertNotIn("guest", json.dumps(handshake).lower())
         event({"method": "notifications/initialized"})
+        path = self.root / self.session / "state.json"
+
         def rpc(**fields):
             result = subprocess.run([sys.executable, "-I", str(source), "rpc", "-"], env=self.env, text=True,
                                     input=json.dumps({"cli_id": self.session, "connection": self.session, **fields}), capture_output=True, check=True)
             return json.loads(result.stdout)
+
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and channel.read_json(path).get("channel_pid") != process.pid:
+            time.sleep(0.01)
+        self.assertEqual(channel.read_json(path).get("channel_pid"), process.pid)
         request = str(uuid.uuid4())
+        self.assertIn("error", rpc(action="send", request_id=request, text="once", bridge=True))
+        start = {"session_id": self.session, "cwd": self.project, "hook_event_name": "SessionStart"}
+        with patch.object(channel.sys, "stdin", io.StringIO(json.dumps(start))):
+            channel.hook(self.session)
+        if sys.platform != "linux":
+            confirmed = {**start, "permission_mode": "default"}
+            with patch.object(channel.sys, "stdin", io.StringIO(json.dumps(confirmed))):
+                channel.hook(self.session)
         with concurrent.futures.ThreadPoolExecutor(2) as workers:
-            replies = list(workers.map(lambda _: rpc(action="send", request_id=request, text="once"), range(2)))
+            replies = list(workers.map(lambda _: rpc(action="send", request_id=request, text="once", bridge=True), range(2)))
         self.assertEqual(replies, [{"ok": True}, {"ok": True}])
         sent = json.loads(process.stdout.readline())
         self.assertEqual(sent["params"]["meta"]["request_id"], request)
@@ -606,7 +779,6 @@ class ChannelTests(unittest.TestCase):
         self.assertIn("error", rpc(action="send", request_id=request, text="changed"))
         event({"method": "notifications/claude/channel/permission_request", "params": {
             "request_id": "abcde", "tool_name": "Bash", "input_preview": '{"command":"echo test"}'}})
-        path = self.root / self.session / "state.json"
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline and not channel.read_json(path).get("approvals"):
             time.sleep(0.01)

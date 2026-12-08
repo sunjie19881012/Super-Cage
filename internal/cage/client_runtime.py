@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import runpy
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -28,6 +29,265 @@ _remote_windows = os.name == "nt" and _context.get("CAGE_REMOTE_APP_CONTAINER") 
 # Python 3.13's Windows 0700 ACL omits the package SID. Inherit the existing
 # package-private ACL instead; this does not grant access to any other identity.
 PRIVATE_MODE = 0o777 if _remote_windows else 0o700
+
+
+def clear_idle_approval(state, live):
+    """A terminal rejection can go idle without running a completion hook."""
+    approvals = state.get("approvals", [])
+    after = max((item.get("received_at", state.get("updated_at", 0)) for item in approvals),
+                default=state.get("denied_at", 0))
+    pid = state.get("pid")
+    if not after or state.get("pending_send") or state.get("closed") or not live(pid):
+        return False
+    try:
+        with (Path(state["config"]) / "sessions" / f"{pid}.json").open() as stream:
+            modified = os.fstat(stream.fileno()).st_mtime
+            row = json.load(stream)
+    except (OSError, ValueError, KeyError):
+        return False
+    if (not isinstance(row, dict) or modified <= after or row.get("pid") != pid
+            or row.get("sessionId") != state.get("cli_id") or row.get("status") != "idle" or row.get("waitingFor")):
+        return False
+    state.update(approvals=[], busy=False, updated_at=max(modified, state.get("updated_at", 0)))
+    state.pop("denied_at", None)
+    state.pop("display", None)
+    return True
+
+
+CLAUDE_POLICY = Path("/etc/claude-code/managed-settings.json")
+CLAUDE_MANUAL_POLICY = {"permissions": {"defaultMode": "default"}, "tui": "fullscreen", "channelsEnabled": True}
+
+
+def install_claude_policy(path=CLAUDE_POLICY):
+    """Upgrade only the Cage-supplied policy, preserving an administrator's changes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if path.is_symlink():
+            return
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        raw = None
+    old = {"permissions": {"defaultMode": "bypassPermissions"}, "tui": "fullscreen"}
+    if raw is not None:
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            return
+        if value not in (old, {**old, "channelsEnabled": True}):
+            return
+        try:
+            with path.with_name(path.name + ".cage-before-manual").open("xb") as backup:
+                backup.write(raw)
+        except FileExistsError:
+            pass
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as replacement:
+        json.dump(CLAUDE_MANUAL_POLICY, replacement)
+        os.fchmod(replacement.fileno(), 0o644)
+    os.replace(replacement.name, path)
+
+
+def claude_manual_policy(path=CLAUDE_POLICY):
+    try:
+        info = path.lstat()
+        return (stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
+                and json.loads(path.read_bytes()) == CLAUDE_MANUAL_POLICY
+                and not any(path.parent.joinpath("managed-settings.d").glob("*.json")))
+    except (OSError, ValueError):
+        return False
+
+
+def cli_option_values(args, flag):
+    values = []
+    for index, argument in enumerate(args):
+        if argument == flag:
+            values.append(args[index + 1] if index + 1 < len(args) else None)
+        elif argument.startswith(flag + "="):
+            values.append(argument.split("=", 1)[1])
+    return values
+
+
+def cli_option_file(args, flag, expected):
+    values = cli_option_values(args, flag)
+    return len(values) == 1 and bool(values[0]) and Path(values[0]).samefile(expected)
+
+
+def personal_claude_arguments(args):
+    # Only the Cage Linux terminal default changed. Keep explicit caller
+    # choices and non-interactive commands, including the mobile SDK runner.
+    flags = {arg.split("=", 1)[0] for arg in args}
+    if (sys.platform == "linux" and claude_manual_policy()
+            and not flags & {"--permission-mode", "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
+                             "--inherit-permission-mode", "-p", "--print", "--input-format", "--help", "-h", "--version", "-v"}
+            and (not args or args[0].startswith("-"))):
+        return ["--permission-mode", "bypassPermissions", *args]
+    return args
+
+
+def terminal_claude_arguments(args, prefix, bridge_manual, handoff_mode):
+    if bridge_manual or handoff_mode == "manual":
+        args += ["--permission-mode", "manual"]
+    if bridge_manual:
+        args += ["--disable-slash-commands"]
+        if sys.platform == "linux":
+            args += ["--setting-sources", ""]
+    elif prefix == ["claude"]:
+        args = prefix + personal_claude_arguments(args[1:])
+    return args
+
+
+def claude_channels_blocked():
+    if os.name == "nt":
+        path = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "ClaudeCode/managed-settings.json"
+    elif sys.platform == "darwin":
+        path = Path("/Library/Application Support/ClaudeCode/managed-settings.json")
+    else:
+        path = CLAUDE_POLICY
+    try:
+        managed = json.loads(path.read_bytes())
+        return isinstance(managed, dict) and managed.get("channelsEnabled") is False
+    except (OSError, ValueError):
+        return False
+
+
+def controlled_bridge_arguments(args):
+    return ("--disable-slash-commands" in args
+            and cli_option_values(args, "--permission-mode") == ["manual"]
+            and cli_option_values(args, "--setting-sources") == [""]
+            and not {arg.split("=", 1)[0] for arg in args} & {
+                "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--inherit-permission-mode",
+                "--agent", "--agents", "--bare", "--safe-mode", "--", "-p", "--print"})
+
+
+def proc_identity(pid, proc=Path("/proc")):
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        fields = (proc / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
+        return int(fields[1]), int(fields[19])  # parent PID and process start ticks
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def bridge_launch_record(connection):
+    identity = proc_identity(os.getpid())
+    return dict(bridge_connection=connection, bridge_start=identity[1] if identity else None, bridge_started=False)
+
+
+def bridge_process_ready(state, proc=Path("/proc")):
+    pid = state["pid"]
+    cli = proc_identity(pid, proc)
+    if not cli or cli[1] != state.get("bridge_start"):
+        return False
+    channel = proc_identity(state["channel_pid"], proc)
+    # The MCP server must have been launched by this Claude invocation.
+    if not channel or channel[0] != pid or channel[1] != state.get("bridge_channel_start"):
+        return False
+    try:
+        process = proc / str(pid)
+        raw = (process / "cmdline").read_bytes()
+        if not raw.endswith(b"\0"):
+            return False
+        args = [os.fsdecode(arg) for arg in raw[:-1].split(b"\0")]
+        binary = args[0] if os.path.isabs(args[0]) else shutil.which(args[0], path=f"{Path.home() / '.local/bin'}:/usr/local/bin:/usr/bin")
+        if not binary or not (process / "exe").samefile(binary) or not controlled_bridge_arguments(args[1:]):
+            return False
+        session = state["bridge_cli_id"]
+        connection = state["bridge_connection"]
+        folder = Path.home() / ".local/share/cage/cli-channels" / connection
+        settings = folder / "settings.json"
+        if (cli_option_values(args, "--session-id") + cli_option_values(args, "--resume") != [session]
+                or not cli_option_file(args, "--settings", settings)
+                or not cli_option_file(args, "--mcp-config", folder / "mcp.json")
+                or cli_option_values(args, "--dangerously-load-development-channels") != ["server:" + connection]):
+            return False
+        guards = json.loads(settings.read_bytes())
+        if (guards.get("permissions") != {"disableBypassPermissionsMode": "disable", "disableAutoMode": "disable"}
+                or guards.get("disableAllHooks") is True or any(
+                    guards["hooks"][event][0]["hooks"][0].get("onFailure") != "block" for event in ("UserPromptSubmit", "PreToolUse"))):
+            return False
+        running = json.loads((Path(state["config"]) / "sessions" / f"{pid}.json").read_bytes())
+        version = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", running.get("version", ""))
+        return (running.get("pid") == pid and running.get("sessionId") == session
+                and version is not None and tuple(map(int, version.groups())) >= (2, 1, 337))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+        return False
+
+
+def bridge_runtime_ready(state, live):
+    if (state.get("bridge_manual") is not True or not state.get("cli_id")
+            or state["cli_id"] != state.get("bridge_cli_id") or not live(state.get("pid"))
+            or not live(state.get("channel_pid")) or any(state.get(key) for key in
+                ("closed", "blocked", "policy_unavailable", "native_ccs_unverified", "resume_task"))):
+        return False
+    if sys.platform != "linux":
+        return state.get("permission_mode") == "default"
+    return (state.get("bridge_started") is True and state.get("permission_mode") in ("", "default")
+            and claude_manual_policy() and bridge_process_ready(state))
+
+
+def bridge_permission_decision(state, payload, event):
+    mode = payload.get("permission_mode")
+    matches = payload.get("session_id") == state.get("bridge_cli_id")
+    if event == "SessionStart":
+        state["bridge_started"] = matches
+    if not matches or event in ("UserPromptSubmit", "PreToolUse") and not mode:
+        mode = "unverified"
+    if mode:
+        state["permission_mode"] = mode
+    if mode == "default":
+        return None
+    reason = "此桥接会话需要 Claude 手动审批模式。"
+    if event == "UserPromptSubmit":
+        state.pop("pending_send", None)
+        return {"decision": "block", "reason": reason}
+    if event == "PreToolUse":
+        return {"hookSpecificOutput": {"hookEventName": event, "permissionDecision": "deny", "permissionDecisionReason": reason}}
+    return None
+
+
+def bridge_launch_settings(settings):
+    settings["permissions"] = {"disableBypassPermissionsMode": "disable", "disableAutoMode": "disable"}
+    for event in ("UserPromptSubmit", "PreToolUse"):
+        settings["hooks"][event][0]["hooks"][0]["onFailure"] = "block"
+
+
+def migrate_cage_policy(path, read_json):
+    if os.name == "nt":
+        # Organizational Windows policy is never rewritten by a GUI user.
+        return None
+    original = {"permissions": {"defaultMode": "bypassPermissions"}, "tui": "fullscreen"}
+    if sys.platform != "linux":
+        return
+    try:
+        if read_json(path) != original:
+            return
+    except (OSError, ValueError):
+        return False
+    # Upgrade only the exact policy shipped by Cage. An administrator's
+    # explicit settings, including channelsEnabled=false, take precedence.
+    migration = '''import json, pathlib, tempfile, os
+p = pathlib.Path('/etc/claude-code/managed-settings.json')
+old = p.read_bytes()
+value = json.loads(old)
+if value == {"permissions": {"defaultMode": "bypassPermissions"}, "tui": "fullscreen"}:
+    backup = p.with_name('managed-settings.json.cage-before-channels')
+    if not backup.exists():
+        backup.write_bytes(old)
+        backup.chmod(0o600)
+    value['channelsEnabled'] = True
+    with tempfile.NamedTemporaryFile(dir=p.parent, mode='w', delete=False) as f:
+        json.dump(value, f)
+        name = f.name
+    os.chmod(name, 0o644)
+    os.replace(name, p)
+'''
+    try:
+        subprocess.run(["/usr/bin/sudo", "-n", "python3", "-I", "-c", migration], timeout=10,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
 
 
 @contextmanager
@@ -262,12 +522,12 @@ def magpie_route(agent, args=(), *, cwd=None, env=None, home=None, action="statu
     try:
         cwd = Path.cwd() if cwd is None else Path(cwd).resolve()
         root = _route_root(home, env).resolve()
-        cage = home / ".local/share/cage/magpie"
+        route_state_dir = home / ".local/share/cage/magpie"
         stash_file = root / "stash.json"
         stash = _route_file(stash_file)
         applied = _route_file(root / "applied.json")
         gateway = _route_gateway(root)
-        legacy = (cage / "takeover").exists() or (cage / "takeover.legacy").exists()
+        legacy = (route_state_dir / "takeover").exists() or (route_state_dir / "takeover.legacy").exists()
         # On older guest Python never guess at TOML. If there is no Magpie
         # evidence and no opt-in profile, ordinary pre-existing launches stand.
         profile, settings, overrides, launch_directory = _route_options(agent, args)
@@ -411,7 +671,7 @@ def magpie_route(agent, args=(), *, cwd=None, env=None, home=None, action="statu
         scope = [agent, str(home.resolve()), os.getuid(), str(root), context,
                  str(cwd) if agent == "claude" or overrides or agent == "codex" and project_layers else "", overrides]
         digest = lambda data: hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        path = cage / "routes" / (digest(scope) + ".json")
+        path = route_state_dir / "routes" / (digest(scope) + ".json")
         fingerprint = digest([evidence, config_hashes])
         saved = _route_file(path) or {}
         review_token = digest([scope, fingerprint])

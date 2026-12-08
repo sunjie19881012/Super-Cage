@@ -7,7 +7,7 @@ root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path('/usr/share/novnc')
 path = root / 'core/rfb.js'
 source = path.read_text()
 original = path.with_name('rfb.cage-original.js')
-if 'cagePasteText(text)' in source:
+if 'cagePasteText(' in source:
     if not original.exists():
         raise SystemExit('Restore the package rfb.js before applying a new clipboard patch')
     source = original.read_text()
@@ -102,11 +102,11 @@ replace_once('    clipboardPasteFrom(text) {', '''    // Cage: serialize the cli
         });
     }
 
-    cagePasteText(text) {
-        return this._cageQueueInput(() => this._cagePasteText(text));
+    cagePasteText(text, { requestOnPaste = false } = {}) {
+        return this._cageQueueInput(() => this._cagePasteText(text, requestOnPaste));
     }
 
-    _cagePasteText(text) {
+    _cagePasteText(text, requestOnPaste = false) {
         return new Promise((resolve, reject) => {
             if (this._rfbConnectionState !== 'connected' || this._viewOnly ||
                 !this._supportsFence ||
@@ -120,9 +120,24 @@ replace_once('    clipboardPasteFrom(text) {', '''    // Cage: serialize the cli
                 if (this._cagePasteJob?.id === id) this._cagePasteJob = null;
                 reject(new Error('Remote application did not accept the paste'));
             }, 4000);
-            this._cagePasteJob = {id, timer, resolve, phase: 'data'};
+            this._cagePasteJob = {id, timer, resolve, requestOnPaste, phase: 'data'};
             this.clipboardPasteFrom(text);
+            // A standard TigerVNC desktop requests the bytes only when an
+            // application asks for the clipboard selection.
+            if (requestOnPaste) this._cageSendPasteKeys();
         });
+    }
+
+    _cageSendPasteKeys() {
+        // Paste with plain Ctrl+V, then restore physical modifiers. Queued
+        // host key releases still follow in their normal order.
+        const modifiers = [...(this._cageModifiers || [])];
+        for (const [code, sym] of modifiers) this._cageSendKey(sym, code, false);
+        this._cageSendKey(0xffe3, 'ControlLeft', true);
+        this._cageSendKey(0x76, 'KeyV', true);
+        this._cageSendKey(0x76, 'KeyV', false);
+        this._cageSendKey(0xffe3, 'ControlLeft', false);
+        for (const [code, sym] of modifiers) this._cageSendKey(sym, code, true);
     }
 
     clipboardPasteFrom(text) {''')
@@ -177,16 +192,7 @@ replace_once('''        if (!(flags & (1<<31))) {
             if (payload.startsWith('cage-input-')) return true;
             const job = this._cagePasteJob;
             if (job && job.phase === 'fence' && payload === job.id) {
-                // Punctuation can commit while Shift is still physically held.
-                // Paste with a plain Ctrl+V, then restore the wire modifiers;
-                // queued host key releases will follow in their normal order.
-                const modifiers = [...(this._cageModifiers || [])];
-                for (const [code, sym] of modifiers) this._cageSendKey(sym, code, false);
-                this._cageSendKey(0xffe3, 'ControlLeft', true);
-                this._cageSendKey(0x76, 'KeyV', true);
-                this._cageSendKey(0x76, 'KeyV', false);
-                this._cageSendKey(0xffe3, 'ControlLeft', false);
-                for (const [code, sym] of modifiers) this._cageSendKey(sym, code, true);
+                if (!job.requestOnPaste) this._cageSendPasteKeys();
                 job.phase = 'keys';
                 RFB.messages.clientFence(this._sock, (1 << 31) | 1, job.id + '-keys');
                 return true;

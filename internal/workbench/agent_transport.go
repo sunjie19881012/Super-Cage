@@ -57,6 +57,14 @@ func AgentRequest(ctx context.Context, configPath string, target AgentTarget, me
 	if refusal := agentRouteRefusal(method, u.Path); refusal != nil {
 		return result, refusal
 	}
+	if strings.HasPrefix(u.Path, "/api/agent/bridge/") {
+		if (target.Scope != "" && target.Scope != "local") || target.Connection != "" {
+			return result, &AgentError{Code: "invalid_input", Message: "Manage bridge credentials on the local Cage workload."}
+		}
+		if method == http.MethodPost && u.Path == "/api/agent/bridge/credentials" && output == "" {
+			return result, &AgentError{Code: "invalid_input", Message: "Issuing a bridge credential requires --output with a new private file."}
+		}
+	}
 	// Routes with body rules: read the body once, check it, send those bytes.
 	if rules := agentBodyRulesFor(method, u.Path); len(rules) > 0 {
 		var body []byte

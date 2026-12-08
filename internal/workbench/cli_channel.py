@@ -227,6 +227,18 @@ def connection_for(session_id, config):
     return max(matches, key=lambda item: (live(item[1].get("pid")) and not item[1].get("closed"), live(item[1].get("channel_pid")), item[1].get("updated_at", 0)), default=("", {}))
 
 
+def clear_idle_approval(state):
+    if state.get("approvals") or state.get("denied_at"):
+        check = client_runtime().get("clear_idle_approval")
+        return bool(check and check(state, live))
+    return False
+
+
+def bridge_ready(state):
+    check = client_runtime().get("bridge_runtime_ready") if state.get("bridge_manual") else None
+    return bool(check and check(state, live))
+
+
 def view(config, session_id, path=None):
     connection, state = connection_for(session_id, config)
     path = path or next((config / "projects").glob("*/" + session_id + ".jsonl"), None)
@@ -237,9 +249,10 @@ def view(config, session_id, path=None):
             path = frozen
     turns, workspace, title, received = transcript(path)
     has_history = bool(turns)
-    if connection and any(sent["id"] in received for sent in state.get("sent", [])):
+    if connection and (any(sent["id"] in received for sent in state.get("sent", [])) or clear_idle_approval(dict(state))):
         with state_file(connection) as latest:
             latest["sent"] = [sent for sent in latest.get("sent", []) if sent["id"] not in received]
+            clear_idle_approval(latest)
             state = dict(latest)
     running = live(state.get("pid")) and not state.get("closed")
     channel = running and live(state.get("channel_pid")) and not state.get("blocked") and not state.get("policy_unavailable") and not state.get("native_ccs_unverified")
@@ -264,7 +277,7 @@ def view(config, session_id, path=None):
         approvals = state.get("approvals", [])
         if running and approvals:
             turns[-1]["status"] = "running"
-            turns[-1]["approval"] = {key: value for key, value in approvals[0].items() if key != "relay_id"}
+            turns[-1]["approval"] = {key: value for key, value in approvals[0].items() if key not in ("relay_id", "received_at")}
     shortened = any(turn.get("prompt_truncated") for turn in turns)
     while len(turns) > 1 and len(json.dumps(turns, ensure_ascii=False).encode()) > HISTORY_LIMIT:
         turns.pop(0)
@@ -279,7 +292,8 @@ def view(config, session_id, path=None):
             "workspace": workspace or state.get("workspace", ""), "title": title or (turns[0]["prompt"][:40] if turns else "Claude Code"),
             "updated_at": modified, "turns": turns, "running": bool(running), "active": bool(running and (state.get("busy") or state.get("approvals"))), "channel_ready": bool(channel), "can_send": bool(channel and not state.get("resume_task")), "has_history": has_history, "history_truncated": shortened,
             "connection_notice": "" if channel else notice, "account_failure": state.get("account_failure", ""),
-            "resume_pending": bool(state.get("resume_task")), "native_history": native_history}
+            "resume_pending": bool(state.get("resume_task")), "native_history": native_history,
+            "bridge_ready": bridge_ready(state)}
 
 
 def history_summary(path):
@@ -354,6 +368,7 @@ def discover(request):
             if not any(workspace_within(workspace, root) for root in allowed):
                 continue
             connection, state = connection_for(session_id, config)
+            clear_idle_approval(state)
             process = process_state(session_id)
             item = {"cli_id": session_id, "config": config_name, "connection": connection,
                     "workspace": workspace, "title": title or "Claude Code", "updated_at": path.stat().st_mtime,
@@ -381,6 +396,10 @@ def hook(connection):
     payload = json.load(sys.stdin)
     event = payload.get("hook_event_name")
     with state_file(connection) as state:
+        if state.get("bridge_manual"):
+            decision = client_runtime()["bridge_permission_decision"](state, payload, event)
+            if decision:
+                return decision
         if state.get("account_switch"):
             if event == "UserPromptSubmit":
                 return {"decision": "block", "reason": "Cage 正在切换账号，请在目标会话中继续。"}
@@ -398,8 +417,9 @@ def hook(connection):
             state.pop("account_failure", None)
             state.pop("stopped", None)
             state.pop("pending_send", None)
-        if event in ("UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop", "SessionEnd"):
+        if event in ("UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop", "StopFailure", "SessionEnd"):
             state["approvals"] = []
+            state.pop("denied_at", None)
         if event in ("Stop", "StopFailure", "SessionEnd"):
             state["busy"] = False
             state.pop("display", None)
@@ -419,43 +439,9 @@ def hook(connection):
 
 
 def migrate_cage_policy():
-    if os.name == "nt":
-        # Organizational Windows policy is never rewritten by a GUI user.
-        return None
-    path = Path("/etc/claude-code/managed-settings.json")
-    original = {"permissions": {"defaultMode": "bypassPermissions"}, "tui": "fullscreen"}
-    if sys.platform != "linux":
-        return
-    try:
-        if read_json(path) != original:
-            return
-    except (OSError, ValueError):
-        return False
-    # Upgrade only the exact policy shipped by Cage. An administrator's
-    # explicit settings, including channelsEnabled=false, take precedence.
-    migration = '''import json, pathlib, tempfile, os
-p = pathlib.Path('/etc/claude-code/managed-settings.json')
-old = p.read_bytes()
-value = json.loads(old)
-if value == {"permissions": {"defaultMode": "bypassPermissions"}, "tui": "fullscreen"}:
-    backup = p.with_name('managed-settings.json.cage-before-channels')
-    if not backup.exists():
-        backup.write_bytes(old)
-        backup.chmod(0o600)
-    value['channelsEnabled'] = True
-    with tempfile.NamedTemporaryFile(dir=p.parent, mode='w', delete=False) as f:
-        json.dump(value, f)
-        name = f.name
-    os.chmod(name, 0o644)
-    os.replace(name, p)
-'''
-    try:
-        subprocess.run(["/usr/bin/sudo", "-n", "python3", "-I", "-c", migration], timeout=10,
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return True
-
+    migrate = client_runtime().get("migrate_cage_policy")
+    if migrate:
+        return migrate(Path("/etc/claude-code/managed-settings.json"), read_json)
 
 def active_sessions(session_id, config=""):
     return [row for row in running_sessions(config) if row.get("sessionId") == session_id]
@@ -714,7 +700,8 @@ def launch(request):
     _runtime = client_runtime()
     if os.name == "nt" and request.get("ccs_profile"):
         return _platform["launch_ccs_parent"](request, globals())
-    policy_available = migrate_cage_policy()
+    bridge_manual = request.get("permission_mode") == "manual"
+    policy_available = None if bridge_manual else migrate_cage_policy()
     connection = identifier(request["id"])
     folder = ROOT / connection
     folder.mkdir(parents=True, exist_ok=True, mode=PRIVATE_MODE)
@@ -727,7 +714,11 @@ def launch(request):
         prefix = [_controller_context["CAGE_CLI_BINARY"]]
         request["prefix"] = prefix
     elif len(prefix) == 5 and Path(prefix[2]).name == "cage-claude-account" and prefix[3] == "run":
-        os.environ["CLAUDE_CONFIG_DIR"] = str(config_directory(prefix[4]))
+        # Explicitly setting ~/.claude makes the CLI read its account metadata
+        # from there instead of ~/.claude.json. Keep the default login shell's
+        # configuration, just as the subscription snapshot does.
+        if prefix[4] != "default":
+            os.environ["CLAUDE_CONFIG_DIR"] = str(config_directory(prefix[4]))
         _controller_context["CAGE_CLAUDE_SUBJECT"] = prefix[1].split("=", 1)[1]
     elif request.get("config"):
         os.environ["CLAUDE_CONFIG_DIR"] = request["config"]
@@ -743,6 +734,8 @@ def launch(request):
         argv = _runtime["command"](__file__, ["hook", connection])
         handler = {"type": "command", "command": argv[0], "args": argv[1:], "timeout": 5}
     settings = {"hooks": {event: [{"hooks": [handler.copy()]}] for event in events}}
+    if bridge_manual:
+        _runtime["bridge_launch_settings"](settings)
     prefix = request["prefix"]
     if os.name == "nt":
         account = runpy.run_path(_controller_context["CAGE_CLI_ACCOUNT_HELPER"])
@@ -764,6 +757,9 @@ def launch(request):
                      workspace=str(Path.cwd()), pid=os.getpid(), closed=False, updated_at=time.time(), approvals=[], busy=False,
                      channel_pid=None, pending_send=None, display=None, stopped=False,
                      requests=previous.get("requests", {}), sent=previous.get("sent", []))
+        state.update(bridge_manual=bridge_manual, bridge_cli_id=session_id if bridge_manual else "", permission_mode="")
+        if bridge_manual and "bridge_launch_record" in _runtime:
+            state.update(_runtime["bridge_launch_record"](connection))
         receipt = handoff_receipt(config_directory("default"), session_id)
         transfer = read_json(receipt, {})
         state["resume_task"] = previous.get("resume_task", False) or transfer.get("resume_task", False)
@@ -779,12 +775,7 @@ def launch(request):
         receipt.unlink(missing_ok=True)
         for sent in state.get("sent", []):
             sent["interrupted"] = True
-        try:
-            policy = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "ClaudeCode/managed-settings.json" if os.name == "nt" else Path("/Library/Application Support/ClaudeCode/managed-settings.json") if sys.platform == "darwin" else Path("/etc/claude-code/managed-settings.json")
-            managed = read_json(policy, {})
-            state["blocked"] = isinstance(managed, dict) and managed.get("channelsEnabled") is False
-        except (OSError, ValueError):
-            state["blocked"] = False
+        state["blocked"] = _runtime.get("claude_channels_blocked", lambda: False)()
         state["policy_unavailable"] = policy_available is False
     args = [*request["prefix"], "--settings", _runtime["path"](folder / "settings.json"), "--mcp-config", _runtime["path"](folder / "mcp.json"),
             "--dangerously-load-development-channels", "server:" + connection]
@@ -801,7 +792,9 @@ def launch(request):
         args += ["--resume", str(Path(_runtime["path"](expected.parent)) / expected.name), "--fork-session", "--session-id", session_id]
     else:
         args += ["--resume", session_id] if request.get("resume") else ["--session-id", session_id]
-    if state.get("handoff_permission_mode") == "manual":
+    if finalize := _runtime.get("terminal_claude_arguments"):
+        args = finalize(args, prefix, bridge_manual, state.get("handoff_permission_mode"))
+    elif bridge_manual or state.get("handoff_permission_mode") == "manual":
         args += ["--permission-mode", "manual"]
     if os.name == "nt":
         return _platform["launch_cli"](args, request, connection, state_file)
@@ -851,6 +844,9 @@ def serve(connection):
                     if state.get("account_switch"):
                         raise ValueError("此会话正在切换账号，请等待交接完成")
                     if action == "send":
+                        if request.get("bridge") and not bridge_ready(state):
+                            raise ValueError("桥接会话尚未确认手动审批模式或通道未就绪")
+                        clear_idle_approval(state)
                         request_id = identifier(request["request_id"])
                         text = request["text"]
                         if not text.strip() or len(text.encode()) > PROMPT_LIMIT:
@@ -877,6 +873,8 @@ def serve(connection):
                         if not pending or pending[0]["id"] != request["approval_id"] or type(request["allow"]) is not bool:
                             raise ValueError("审批已结束，请重新读取会话")
                         approval = pending.pop(0)
+                        if not request["allow"] and not pending:
+                            state["denied_at"] = time.time()
                         emit({"method": "notifications/claude/channel/permission", "params": {
                             "request_id": approval["relay_id"], "behavior": "allow" if request["allow"] else "deny"}})
                     elif action == "stop":
@@ -927,6 +925,8 @@ def serve(connection):
                 elif method == "notifications/initialized":
                     with state_file(connection) as state:
                         state["channel_pid"] = os.getpid()
+                        if state.get("bridge_start"):
+                            _, state["bridge_channel_start"] = client_runtime()["proc_identity"](os.getpid())
                         state["updated_at"] = time.time()
                 elif method == "notifications/claude/channel/permission_request":
                     params = message["params"]
@@ -937,7 +937,7 @@ def serve(connection):
                         arguments = {"preview": preview}
                     with state_file(connection) as state:
                         state.setdefault("approvals", []).append({"id": str(uuid.uuid4()), "relay_id": params["request_id"],
-                            "tool": params["tool_name"], "input": arguments, "preview": True})
+                            "tool": params["tool_name"], "input": arguments, "preview": True, "received_at": time.time()})
                         state["updated_at"] = time.time()
                 elif "id" in message:
                     if method == "ping":

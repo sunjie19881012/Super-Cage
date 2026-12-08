@@ -107,6 +107,8 @@ export function WorkspaceSidebar({
   onInstallAgents,
   onClaudeWeb,
   onClaudeDesktop,
+  onManualBrowser,
+  manualBrowserOpen,
   desktopOpen,
   onClaudeScience,
   claudeScienceOpen,
@@ -298,6 +300,7 @@ export function WorkspaceSidebar({
               </button>
             </div>
           )}
+          {onManualBrowser && <button className={`sidebar-link ${manualBrowserOpen ? "selected" : ""}`} aria-current={manualBrowserOpen ? "page" : undefined} onClick={onManualBrowser} disabled={!ready || busy}><Globe2 size={17} />手动浏览器</button>}
           <button className={`sidebar-link ${desktopOpen ? "selected" : ""}`} onClick={onClaudeDesktop} disabled={!running || busy} title="安装或打开 Claude Desktop"><Monitor size={17} />Claude Desktop</button>
           <button className={`sidebar-link ${claudeScienceOpen ? "selected" : ""}`} aria-current={claudeScienceOpen ? "page" : undefined} onClick={onClaudeScience} disabled={!running} title="安装或打开 Claude Science"><FlaskConical size={17} />Claude Science</button>
         </div>
