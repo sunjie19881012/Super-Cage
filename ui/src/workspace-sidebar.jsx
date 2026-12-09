@@ -27,7 +27,7 @@ import { BrandMark } from "./brand";
 import { projectName } from "./workspace-state.mjs";
 import { WorkspaceTabs } from "./workspace-tabs";
 import { sessionKey } from "./session-order.mjs";
-import { mixedSessionRows } from "./session-provider.mjs";
+import { sidebarProjectSessions } from "./session-provider.mjs";
 import { AccountMenu } from "./account";
 import { orphanLoginTerminals } from "./login-terminals.mjs";
 import { useSSHNavigation } from "./remote-hosts";
@@ -52,6 +52,7 @@ export function WorkspaceSidebar({
   projectGroups = [],
   tabs,
   sessions = [],
+  sessionBaseline,
   sessionError,
   sessionRefreshing,
   onSessionRefresh,
@@ -124,7 +125,6 @@ export function WorkspaceSidebar({
   const [showVirtualMachines, setShowVirtualMachines] = useState(false);
   const [collapsed, setCollapsed] = useState({});
   const [allSessionsShown, setAllSessionsShown] = useState({});
-  const sessionBaseline = useRef(new Map());
   const activeFolder = tabs.find((tab) => tab.id === active)?.workspace;
   const activeWorkspace = projectGroups.find(group => group.folders.includes(activeFolder))?.workspace || activeFolder;
   useEffect(() => {
@@ -430,8 +430,7 @@ export function WorkspaceSidebar({
           const group = projectGroups.find(group => group.workspace === path);
           const folders = group?.folders || [path];
           const project = projectName(path, projectGroups);
-          const rows = mixedSessionRows(tabs.filter(tab => tab.kind === "terminal" && folders.includes(tab.workspace)),
-            sessions.filter(session => folders.includes(session.workspace)), saved, saved.sessionOrder?.[path], sessionBaseline.current)
+          const rows = sidebarProjectSessions(path, folders, tabs, sessions, saved, sessionBaseline)
             // A Codex session's account, on its history row or its open tab: "Codex · 工作".
             .map(row => {
               const session = row.historySession || (row.cli_session_provider === "codex" && sessions.find(item => item.id === row.cli_session_id));

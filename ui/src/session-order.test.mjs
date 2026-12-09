@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { projectSessionRows, sessionKey } from "./session-order.mjs";
+import { archiveSessionDestination, projectSessionRows, sessionKey } from "./session-order.mjs";
+import { sidebarProjectSessions } from "./session-provider.mjs";
 
 const sessions = [
   { id: "one", title: "第一段", pinned: true },
@@ -38,4 +39,38 @@ test("manual order overrides activity and pinning, survives terminal ID changes"
   }
   const rows = projectSessionRows([], [...sessions, { id: "new", active: true }], {}, manual, new Map());
   assert.deepEqual(keys(rows), [...manual, "session:new"]);
+});
+
+const archiveRows = (ids, order = ids) => sidebarProjectSessions("/project", ["/project", "/related"], [
+  { id: "browser", kind: "browser", workspace: "/project" },
+  { id: "terminal:shell", kind: "terminal", workspace: "/project" },
+], [
+  ...ids.map(id => ({ id, workspace: id === "previous" ? "/related" : "/project" })),
+  { id: "other-project", workspace: "/somewhere-else", active: true },
+], { sessionOrder: { "/project": order.map(id => `session:${id}`) } }, new Map());
+
+test("archiving the current conversation opens the next sidebar conversation in the project", () => {
+  const rows = archiveRows(["next", "current", "previous"], ["previous", "current", "next"]);
+  assert.equal(archiveSessionDestination(rows, "current", "current").historySession.id, "next");
+});
+
+test("archiving the last conversation opens the previous one, including a related project folder", () => {
+  const rows = archiveRows(["first", "previous", "current"]);
+  assert.equal(archiveSessionDestination(rows, "current", "current").historySession.id, "previous");
+});
+
+test("archiving the only conversation goes home even if a browser, shell or other project is open", () => {
+  assert.equal(archiveSessionDestination(archiveRows(["current"]), "current", "current"), null);
+});
+
+test("archiving a background conversation keeps the selected conversation or page", () => {
+  const rows = archiveRows(["current", "background"]);
+  assert.equal(archiveSessionDestination(rows, "background", "current"), undefined);
+  assert.equal(archiveSessionDestination(rows, "background", undefined), undefined);
+});
+
+test("an occupied Claude history row is skipped like a disabled sidebar row", () => {
+  const rows = archiveRows(["current", "occupied", "next"]);
+  rows.find(row => row.cli_session_id === "occupied").sessionRunningElsewhere = true;
+  assert.equal(archiveSessionDestination(rows, "current", "current").historySession.id, "next");
 });

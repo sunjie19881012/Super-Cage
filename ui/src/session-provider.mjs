@@ -102,6 +102,11 @@ export function mixedSessionRows(tabs, sessions, saved, manualOrder, baseline) {
   });
 }
 
+export function sidebarProjectSessions(path, folders, tabs, sessions, saved, baseline) {
+  return mixedSessionRows(tabs.filter(tab => tab.kind === "terminal" && folders.includes(tab.workspace)),
+    sessions.filter(session => folders.includes(session.workspace)), saved, saved.sessionOrder?.[path], baseline);
+}
+
 // A bound Codex terminal shows its output at once: no Claude startup veil and
 // no Claude account header.
 export function shouldGateStartup(tab) {

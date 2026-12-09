@@ -25,7 +25,8 @@ import { AppearanceProvider } from "./appearance";
 import { WorkspaceSidebar } from "./workspace-sidebar";
 import { sidebarDrawer, useSidebarDrawer } from "./sidebar-drawer.mjs";
 import { useCLISessions, sessionsChanged, SessionListView, useSessionSnapshot } from "./cli-sessions";
-import { archiveCopy, codexMenuLabel, codexSessionAccountLabel, codexSessionAction, isCodexSession, isCodexTab, READONLY_REASONS, SESSION_PROVIDERS } from "./session-provider.mjs";
+import { archiveCopy, codexMenuLabel, codexSessionAccountLabel, codexSessionAction, isCodexSession, isCodexTab, READONLY_REASONS, SESSION_PROVIDERS, sidebarProjectSessions } from "./session-provider.mjs";
+import { archiveSessionDestination } from "./session-order.mjs";
 import { CodexOpening, CodexTerminalActions, CodexTerminalDetail, codexOutputArrived } from "./codex-terminal-header";
 import { NetworkStatusButton } from "./network-explanation";
 import { TerminalMenu } from "./terminal-menu";
@@ -268,6 +269,11 @@ function App() {
   const sessionCapabilities = useSessionSnapshot(sessionList, (list) => list.capabilities);
   const sessionsHeld = useSessionSnapshot(sessionList, (list) => list.held);
   const sessionPane = managementPage.startsWith(sessionPanePrefix) ? managementPage.slice(sessionPanePrefix.length) : "";
+  const sessionBaseline = useRef(new Map());
+  const archiveView = useRef(null);
+  const archiveNavigationPending = useRef(false);
+  archiveView.current = { active, home, desktopOpen, managementPage,
+    sessionId: sessionPane || (!showHome && terminal && !managementPage ? current.cli_session_id : undefined) };
   const isAccountsPage = managementPage === "claude-accounts" || managementPage === "codex-accounts" || managementPage.startsWith("agent-accounts:");
   const activeAccountsTab = managementPage === "codex-accounts"
     ? "codex"
@@ -445,7 +451,7 @@ function App() {
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
   useEffect(() => {
-    if (!layout.other) return;
+    if (!layout.other || archiveNavigationPending.current) return;
     if (!status?.vm_running || !other || !current) {
       const survivor = current || other;
       setLayout({ active: survivor?.id || "" });
@@ -1115,11 +1121,39 @@ function App() {
   const archiveSession = async (session, anchor, closing = false) => {
     await confirm({...archiveCopy(session, { closing }), pendingLabel:"正在归档…", anchor,
       submit: async () => {
-        await api("/cli/sessions/" + session.id + "/archive", {});
-        if (terminalFocus.current?.pane === session.id || terminalFocus.current?.conversation === session.id) rememberTerminalFocus(null);
-        setTabs(list => list.filter(tab => tab.cli_session_id !== session.id));
-        if (managementPage === sessionPanePrefix + session.id) setManagementPage("");
-        sessionsChanged();
+        const view = archiveView.current;
+        const sessions = sessionList.getSnapshot().sessions;
+        const folder = session.workspace || sessions.find(item => item.id === session.id)?.workspace;
+        const group = groups.find(item => (item.folders || [item.workspace]).includes(folder));
+        const isCurrent = view.sessionId === session.id;
+        const rows = isCurrent && folder
+          ? sidebarProjectSessions(group?.workspace || folder, group?.folders || [folder], displayTabs, sessions, metadata, sessionBaseline.current) : [];
+        const destination = archiveSessionDestination(rows, session.id, view.sessionId);
+        archiveNavigationPending.current = isCurrent;
+        try {
+          await api("/cli/sessions/" + session.id + "/archive", {});
+          if (terminalFocus.current?.pane === session.id || terminalFocus.current?.conversation === session.id) rememberTerminalFocus(null);
+          setTabs(list => list.filter(tab => tab.cli_session_id !== session.id));
+          sessionsChanged();
+          const latest = archiveView.current;
+          // A status refresh can remove the old tab before the archive response.
+          // Compare the page selection itself so that this is not mistaken for navigation.
+          if (destination !== undefined && latest.active === view.active && latest.managementPage === view.managementPage
+              && latest.home === view.home && latest.desktopOpen === view.desktopOpen) {
+            if (destination && !destination.historySession) await select(destination.id);
+            else {
+              browserDismissed.current = true;
+              setManagementPage("");
+              setDesktopOpen(false);
+              setLayout({ active: "" });
+              goHome();
+              if (destination) {
+                const message = await openSessionTerminal(destination.historySession);
+                if (message) notify(message);
+              }
+            }
+          }
+        } finally { archiveNavigationPending.current = false; }
         refreshStatus.current?.();
       },
     });
@@ -1191,7 +1225,7 @@ function App() {
   const closeTab = async (tab, anchor) => {
     if (macGuest && tab.native_window) { closeBrowser(); return; }
     // A live bound Codex tab archives on close; one whose Codex has quit only goes.
-    if (tab.cli_session_id && !(isCodexTab(tab) && tab.closed)) return archiveSession({id:tab.cli_session_id, title:tab.title,
+    if (tab.cli_session_id && !(isCodexTab(tab) && tab.closed)) return archiveSession({id:tab.cli_session_id, title:tab.title, workspace:tab.workspace,
       ...(isCodexTab(tab) && { provider:"codex", owner:"desktop" })}, anchor, isCodexTab(tab));
     // Nothing runs yet; a terminal that still arrives is closed then.
     if (tab.pending) { if (!tab.error) pendingClosed.current.add(tab.id); }
@@ -1429,6 +1463,10 @@ function App() {
               ...all.filter((item) => !previous.some((p) => p.id === item.id)),
             ]);
           });
+          if (archiveNavigationPending.current) {
+            browserIds.current = new Set(b.tabs.map(item => item.id));
+            return;
+          }
           const focused = terminalFocus.current;
           if (fetched && focused?.terminal) {
             const recovery = terminalFocusAction(focused, t);
@@ -2280,6 +2318,7 @@ function App() {
             projectGroups={groups}
             tabs={displayTabs}
             sessions={numberSessions(list.sessions)}
+            sessionBaseline={sessionBaseline.current}
             sessionError={list.error}
             sessionRefreshing={list.loading}
             onSessionRefresh={() => sessionList.refresh({ user: true })}

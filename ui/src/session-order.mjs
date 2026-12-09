@@ -1,5 +1,13 @@
 export const sessionKey = tab => tab.cli_session_id ? `session:${tab.cli_session_id}` : tab.id;
 
+export function archiveSessionDestination(rows, archivedId, currentId) {
+  if (archivedId !== currentId) return undefined;
+  const index = rows.findIndex(row => row.cli_session_id === archivedId);
+  if (index === -1) return null;
+  const canOpen = row => row.cli_session_id && !row.pending && !row.sessionRunningElsewhere;
+  return rows.slice(index + 1).find(canOpen) ?? rows.slice(0, index).findLast(canOpen) ?? null;
+}
+
 export function projectSessionRows(tabs, sessions, saved, manualOrder, baseline) {
   const live = tabs.filter(tab => !tab.closed || !sessions.some(session => session.id === tab.cli_session_id));
   const rows = [
