@@ -33,6 +33,7 @@ require (
 	github.com/sirupsen/logrus v1.10.2
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	github.com/spf13/cobra v1.10.2
+	github.com/ulikunitz/xz v0.5.15
 	golang.org/x/crypto v0.58.0
 	golang.org/x/sys v0.49.0
 	golang.org/x/term v0.47.0
@@ -146,6 +147,5 @@ require (
 	github.com/elliotwutingfeng/asciiset v0.0.0-20260129054604-cfde2086bc57 // indirect
 	github.com/hhrutter/tiff v1.0.7 // indirect
 	github.com/pkg/xattr v0.4.12 // indirect
-	github.com/ulikunitz/xz v0.5.15 // indirect
 	github.com/xdg-go/stringprep v1.0.4 // indirect
 )

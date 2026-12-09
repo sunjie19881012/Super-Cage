@@ -1,4 +1,4 @@
-"""Guest-side Claude terminal discovery and authenticated local channel bridge."""
+# Guest-side Claude terminal discovery and authenticated local channel bridge.
 import contextlib
 import hashlib
 import json
@@ -423,6 +423,7 @@ def hook(connection):
         if event in ("Stop", "StopFailure", "SessionEnd"):
             state["busy"] = False
             state.pop("display", None)
+            state.pop("bridge_external", None)
         if event == "StopFailure":
             state["account_failure"] = payload.get("error", "unknown")
         if event == "SessionEnd":
@@ -435,6 +436,9 @@ def hook(connection):
                 current["text"] = clip_text(current["text"] + payload.get("delta", ""), REPLY_LIMIT)
                 current["index"] = payload.get("index", 0)
             state["display"] = current
+        if event == "PreToolUse" and state.get("bridge_manual"):
+            if policy := client_runtime().get("bridge_tool_decision"):
+                return policy(state, payload.get("tool_name"))
     return {}
 
 
@@ -700,7 +704,10 @@ def launch(request):
     _runtime = client_runtime()
     if os.name == "nt" and request.get("ccs_profile"):
         return _platform["launch_ccs_parent"](request, globals())
-    bridge_manual = request.get("permission_mode") == "manual"
+    bridge_mode = request.get("permission_mode")
+    bridge_auto = bridge_mode == "auto"
+    bridge_manual = bridge_mode in ("manual", "auto")
+    bridge_read = bridge_manual and request.get("bridge_read") is True
     policy_available = None if bridge_manual else migrate_cage_policy()
     connection = identifier(request["id"])
     folder = ROOT / connection
@@ -735,7 +742,12 @@ def launch(request):
         handler = {"type": "command", "command": argv[0], "args": argv[1:], "timeout": 5}
     settings = {"hooks": {event: [{"hooks": [handler.copy()]}] for event in events}}
     if bridge_manual:
-        _runtime["bridge_launch_settings"](settings)
+        if bridge_auto:
+            _runtime["bridge_auto_settings"](settings, request)
+        else:
+            _runtime["bridge_launch_settings"](settings)
+        if "bridge_env" in request:
+            settings["env"] = request["bridge_env"]
     prefix = request["prefix"]
     if os.name == "nt":
         account = runpy.run_path(_controller_context["CAGE_CLI_ACCOUNT_HELPER"])
@@ -748,7 +760,8 @@ def launch(request):
             settings["statusLine"] = {"type": "command", "command": _runtime["command_text"](prefix[2], ["statusline", prefix[4]])}
     save(folder / "settings.json", settings)
     argv = _runtime["command"](__file__, ["serve", connection])
-    config = {"mcpServers": {connection: {"command": argv[0], "args": argv[1:]}}}
+    config = {"mcpServers": {connection: {"command": argv[0], "args": argv[1:]},
+                             **(request.get("bridge_mcp", {}) if bridge_manual else {})}}
     save(folder / "mcp.json", config)
     with state_file(connection) as state:
         if live(state.get("pid")) and not state.get("closed"):
@@ -758,6 +771,7 @@ def launch(request):
                      channel_pid=None, pending_send=None, display=None, stopped=False,
                      requests=previous.get("requests", {}), sent=previous.get("sent", []))
         state.update(bridge_manual=bridge_manual, bridge_cli_id=session_id if bridge_manual else "", permission_mode="")
+        state.update(bridge_read=bridge_read, bridge_auto=bridge_auto, bridge_external=False)
         if bridge_manual and "bridge_launch_record" in _runtime:
             state.update(_runtime["bridge_launch_record"](connection))
         receipt = handoff_receipt(config_directory("default"), session_id)
@@ -779,6 +793,8 @@ def launch(request):
         state["policy_unavailable"] = policy_available is False
     args = [*request["prefix"], "--settings", _runtime["path"](folder / "settings.json"), "--mcp-config", _runtime["path"](folder / "mcp.json"),
             "--dangerously-load-development-channels", "server:" + connection]
+    if bridge_read:
+        args.append("--strict-mcp-config")
     for directory in request.get("additional_directories", []):
         if not isinstance(directory, str) or not Path(directory).is_absolute() or not Path(directory).is_dir():
             raise ValueError("项目文件夹未连接，请重新打开项目")
@@ -793,7 +809,7 @@ def launch(request):
     else:
         args += ["--resume", session_id] if request.get("resume") else ["--session-id", session_id]
     if finalize := _runtime.get("terminal_claude_arguments"):
-        args = finalize(args, prefix, bridge_manual, state.get("handoff_permission_mode"))
+        args = finalize(args, prefix, bridge_mode, state.get("handoff_permission_mode"))
     elif bridge_manual or state.get("handoff_permission_mode") == "manual":
         args += ["--permission-mode", "manual"]
     if os.name == "nt":
@@ -845,7 +861,7 @@ def serve(connection):
                         raise ValueError("此会话正在切换账号，请等待交接完成")
                     if action == "send":
                         if request.get("bridge") and not bridge_ready(state):
-                            raise ValueError("桥接会话尚未确认手动审批模式或通道未就绪")
+                            raise ValueError("桥接会话尚未确认审批模式或通道未就绪")
                         clear_idle_approval(state)
                         request_id = identifier(request["request_id"])
                         text = request["text"]
@@ -862,6 +878,7 @@ def serve(connection):
                                 raise ValueError("这段会话已有消息正在处理，请等待后重试")
                             state.pop("stopped", None)
                             state["pending_send"] = request_id
+                            state["bridge_external"] = True
                             requests[request_id] = digest
                             state.setdefault("sent", []).append({"id": request_id, "text": text})
                             # Persist admission before writing to the CLI. A lost
@@ -885,6 +902,7 @@ def serve(connection):
                         if state.get("resume_task"):
                             state["resume_task"] = False
                             state["busy"] = True
+                            state["bridge_external"] = True
                             # Commit before notification; reconnecting must not
                             # inject the same continuation twice.
                             save(ROOT / connection / "state.json", state)

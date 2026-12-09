@@ -18,13 +18,14 @@ import (
 // guest component update (local npm pack files pinned per Agent CLI and the
 // CLIs' own provider sign-ins such as pi's Google AI Ultra plan, after API key
 // accounts' model lists, authorization navigation feedback, hidden-target
-// favicons, launch-scoped Magpie routing and verification of Claude manual
-// mode for bridge sessions; shipped via 更新环境组件).
+// favicons, launch-scoped Magpie routing, and Claude bridge session permission
+// checks including preservation of owner-elected Auto settings by the Claude
+// subscription launcher; shipped via 更新环境组件).
 // If this fails you changed a hashed input: either undo it, or, if the change
 // is a product decision that is meant to ship with 更新环境组件, set the new
 // value here in the same commit and say so in the message. Work on 其他客户端
 // never does.
-const guestRevisionAtOtherClientsBase = "4102e392f73655d20b25c3a1cf33faa4600c28349310a68e9a958be4571fd40e"
+const guestRevisionAtOtherClientsBase = "628995e1a9aa8f2213e97e14653846e14ef64094356c204c4d78ff03c7ded3bb"
 
 func TestGuestRevisionIsPinnedForOtherClients(t *testing.T) {
 	if got := guestRevision(); got != guestRevisionAtOtherClientsBase {

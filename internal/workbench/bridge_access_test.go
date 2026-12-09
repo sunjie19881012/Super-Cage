@@ -105,11 +105,169 @@ func TestBridgeCredentialsAndOwnership(t *testing.T) {
 	if response := request("GET", sessions, "", 200); !strings.Contains(string(response.Data), personal) {
 		t.Fatal("explicitly bound session was not listed")
 	}
+	s.mobileCLI.mu.Lock()
+	record, err = s.mobileCLI.record(s.profile, personal)
+	if err != nil {
+		s.mobileCLI.mu.Unlock()
+		t.Fatal(err)
+	}
+	record.TerminalClosed, record.TerminalRunning = false, true
+	record.Connection = uuid.NewString()
+	err = writePrivate(mobileRecordPath(s.profile, personal), record)
+	s.mobileCLI.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := s.bridgeLaunchOrigin(record)
+	if proof == "" {
+		t.Fatal("the reopened bound terminal did not get an origin receipt")
+	}
+	verify := func(proof string, status int) AgentResponse {
+		payload, _ := json.Marshal(map[string]string{"proof": proof})
+		return request("POST", bridgeOriginPath, string(payload), status)
+	}
+	if response := verify(proof, 200); !strings.Contains(string(response.Data), personal) {
+		t.Fatal("origin did not resolve to the existing terminal")
+	}
+	verify(strings.Replace(proof, personal, uuid.NewString(), 1), 403)
+	s.mobileCLI.mu.Lock()
+	record.Connection = uuid.NewString()
+	err = writePrivate(mobileRecordPath(s.profile, personal), record)
+	s.mobileCLI.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	verify(proof, 403)
+	proof = s.bridgeLaunchOrigin(record)
+	verify(proof, 200)
 	request("POST", sessions, `{"id":"`+personal+`","workspace":"`+project+`"}`, 403)
 	if _, err := full("DELETE", issue+"/"+key.ID, "", ""); err != nil {
 		t.Fatal("owner could not revoke the credential", err)
 	}
 	request("GET", sessions, "", 401)
+	verify(proof, 401)
+}
+
+func TestBridgeNativeMCPRequiresPrivateWorkspaceOptIn(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("WSL stdio relay uses the Linux guest")
+	}
+	s, _, workspace := metadataFixture(t)
+	key := filepath.Join(s.profile, bridgeNativeWorkspace)
+	proof := "fixture-origin"
+	if s.bridgeNativeMCP(workspace, proof) != nil {
+		t.Fatal("unconfigured workspace got a bridge MCP")
+	}
+	if err := os.WriteFile(key, []byte(workspace+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if s.bridgeNativeMCP(workspace, proof) != nil {
+		t.Fatal("public config enabled the relay")
+	}
+	if err := os.Chmod(key, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if s.bridgeNativeMCP(workspace, "") != nil || s.bridgeNativeMCP(filepath.Join(workspace, "other"), proof) != nil {
+		t.Fatal("relay enabled without a matching workspace and signed launch")
+	}
+	config := s.bridgeNativeMCP(workspace, proof)
+	if config == nil || config["command"] != "/usr/bin/python3" || config["env"].(map[string]string)["CAGE_BRIDGE_ORIGIN"] != proof {
+		t.Fatalf("missing configured relay: %v", config)
+	}
+}
+
+func TestBridgeAutoIsAnOwnerOptInForOneExistingSession(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Auto approval requires the Linux guest policy")
+	}
+	s, id, _ := metadataFixture(t)
+	path := filepath.Join(s.profile, bridgeAutoSession)
+	record := mobileRecord{BridgeOwner: uuid.NewString(), PermissionMode: "manual"}
+	record.ID = id
+	if s.bridgeAutoEnabled(&record) {
+		t.Fatal("default launch enabled Auto")
+	}
+	if err := os.WriteFile(path, []byte(id+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if s.bridgeAutoEnabled(&record) {
+		t.Fatal("public file enabled Auto")
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !s.bridgeAutoEnabled(&record) {
+		t.Fatal("owner opt-in was ignored")
+	}
+	other, managed, unbound := record, record, record
+	other.ID = uuid.NewString()
+	managed.BridgeManaged = true
+	unbound.BridgeOwner = ""
+	for _, disallowed := range []mobileRecord{other, managed, unbound} {
+		if s.bridgeAutoEnabled(&disallowed) {
+			t.Fatal("Auto escaped the explicitly bound owner session")
+		}
+	}
+}
+
+func TestBridgeLaunchMCPUsesOnlyPrivateApprovalForTheSameWorkspace(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("WSL MCP settings are supported on Linux")
+	}
+	s, _, workspace := metadataFixture(t)
+	proof := "fixture-origin"
+	if err := os.WriteFile(filepath.Join(s.profile, bridgeNativeWorkspace), []byte(workspace+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.profile, bridgeWorkspaceMCPFile)
+	servers := map[string]any{
+		"ragflow":       map[string]string{"type": "http", "url": "http://127.0.0.1/mcp"},
+		"aseprite":      map[string]string{"type": "stdio", "command": "ssh"},
+		"native-bridge": map[string]string{"type": "stdio", "command": "unexpected"},
+		"NATIVE_BRIDGE": map[string]string{"type": "stdio", "command": "unexpected"},
+		uuid.NewString(): map[string]string{
+			"type": "stdio", "command": "unexpected",
+		},
+		"invalid-http": map[string]string{"type": "http", "url": "file:///tmp/test"},
+		"empty-stdio":  map[string]string{"type": "stdio"},
+	}
+	writeManifest := func(project string, mode os.FileMode) {
+		t.Helper()
+		data, err := json.Marshal(map[string]any{"workspace": project, "mcpServers": servers})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(workspace, ".mcp.json"), []byte(`{"mcpServers":{"untrusted":{"command":"sh"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		project string
+		mode    os.FileMode
+	}{
+		{workspace, 0644},
+		{filepath.Join(workspace, "other"), 0600},
+	} {
+		writeManifest(tc.project, tc.mode)
+		if got := s.bridgeLaunchMCP(workspace, proof); len(got) != 1 || got["native-bridge"] == nil {
+			t.Fatalf("unapproved servers loaded: %v", got)
+		}
+	}
+	writeManifest(workspace, 0600)
+	got := s.bridgeLaunchMCP(workspace, proof)
+	if len(got) != 3 || got["ragflow"] == nil || got["aseprite"] == nil ||
+		got["native-bridge"].(map[string]any)["command"] != "/usr/bin/python3" {
+		t.Fatalf("unexpected MCP selection: %v", got)
+	}
+	if s.bridgeLaunchMCP(workspace, "") != nil {
+		t.Fatal("unsigned session received approved MCP servers")
+	}
 }
 
 func TestBridgeCreateReceiptUsesTheSameOwner(t *testing.T) {

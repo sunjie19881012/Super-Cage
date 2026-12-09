@@ -4,13 +4,17 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -22,6 +26,16 @@ import (
 )
 
 const bridgeSocketName = "bridge.sock"
+const bridgeOriginPath = "/api/bridge/origin"
+const bridgeNativeWorkspace = "bridge-native-mcp-workspace"
+const bridgeAutoSession = "bridge-auto-session"
+const bridgeWorkspaceMCPFile = "bridge-workspace-mcp.json"
+const bridgeWorkspaceMCPLimit = 32 << 10
+
+var bridgeMCPName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+
+//go:embed bridge_mcp_relay.py
+var bridgeNativeMCPRelay string
 
 type bridgeCredential struct {
 	ID     string `json:"id"`
@@ -60,6 +74,154 @@ func bridgeOwns(record *mobileRecord, grant bridgeGrant) bool {
 func bridgeDigest(secret string) string {
 	digest := sha256.Sum256([]byte(secret))
 	return hex.EncodeToString(digest[:])
+}
+
+// A receipt proves which authorized terminal launched the MCP. The bridge
+// credential by itself may act on several sessions in the same project.
+func bridgeOrigin(grant bridgeGrant, session, connection string) string {
+	mac := hmac.New(sha256.New, []byte(grant.Digest))
+	_, _ = mac.Write([]byte("cage-bridge-origin/v1\x00" + grant.ID + "\x00" + session + "\x00" + connection))
+	return session + "." + connection + "." + hex.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Server) bridgeLaunchOrigin(record *mobileRecord) string {
+	if record.BridgeOwner == "" || !s.bridgeSupported() {
+		return ""
+	}
+	grants, err := s.bridgeRegistry()
+	grant, ok := grants[record.BridgeOwner]
+	grant.ID = record.BridgeOwner
+	if err != nil || !ok || !bridgeOwns(record, grant) {
+		return ""
+	}
+	return bridgeOrigin(grant, record.ID, record.Connection)
+}
+
+// The owner can opt an existing, explicitly bound session into Auto.
+// Bridge-created sessions keep the permission mode assigned at creation.
+func (s *Server) bridgeAutoEnabled(record *mobileRecord) bool {
+	if runtime.GOOS != "linux" || record.BridgeManaged || record.BridgeOwner == "" || !mobileID(record.ID) {
+		return false
+	}
+	path := filepath.Join(s.profile, bridgeAutoSession)
+	if host.CheckPrivateFile(path) != nil {
+		return false
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, 38))
+	return err == nil && strings.TrimSuffix(string(data), "\n") == record.ID
+}
+
+// The owner can opt one workspace into the WSL stdio relay. The launch path
+// never executes MCP commands sourced from a file in the workspace.
+func (s *Server) bridgeNativeMCP(workspace, origin string) map[string]any {
+	if runtime.GOOS != "linux" || !filepath.IsAbs(workspace) || origin == "" {
+		return nil
+	}
+	file := filepath.Join(s.profile, bridgeNativeWorkspace)
+	if host.CheckPrivateFile(file) != nil {
+		return nil
+	}
+	allowed, err := os.ReadFile(file)
+	if err != nil || strings.TrimSuffix(string(allowed), "\n") != workspace {
+		return nil
+	}
+	return map[string]any{
+		"command": "/usr/bin/python3",
+		"args": []string{"-I", "-u", "-c", bridgeNativeMCPRelay, "/usr/bin/ssh", "-T",
+			"-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+			"-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2",
+			"wsl", `exec "$HOME/.local/bin/agent-native-bridge-mcp-origin"`},
+		"env": map[string]string{"CAGE_BRIDGE_ORIGIN": origin},
+	}
+}
+
+// Only the controller owner can approve extra MCPs for this workspace.
+// The bridge does not load project settings or execute commands from .mcp.json.
+func (s *Server) bridgeLaunchMCP(workspace, origin string) map[string]any {
+	native := s.bridgeNativeMCP(workspace, origin)
+	if native == nil {
+		return nil
+	}
+	servers := map[string]any{"native-bridge": native}
+	path := filepath.Join(s.profile, bridgeWorkspaceMCPFile)
+	if host.CheckPrivateFile(path) != nil {
+		return servers
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return servers
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, bridgeWorkspaceMCPLimit+1))
+	if err != nil || len(data) > bridgeWorkspaceMCPLimit {
+		return servers
+	}
+	var manifest struct {
+		Workspace string                     `json:"workspace"`
+		Servers   map[string]json.RawMessage `json:"mcpServers"`
+	}
+	if json.Unmarshal(data, &manifest) != nil || manifest.Workspace != workspace {
+		return servers
+	}
+	for name, config := range manifest.Servers {
+		if !bridgeMCPName.MatchString(name) || validCLIUUID(name) ||
+			strings.EqualFold(strings.ReplaceAll(name, "_", "-"), "native-bridge") {
+			continue
+		}
+		var entry struct {
+			Type    string `json:"type"`
+			URL     string `json:"url"`
+			Command string `json:"command"`
+		}
+		if json.Unmarshal(config, &entry) != nil {
+			continue
+		}
+		switch entry.Type {
+		case "http":
+			endpoint, err := url.Parse(entry.URL)
+			if err != nil || (endpoint.Scheme != "https" && endpoint.Scheme != "http") || endpoint.Hostname() == "" {
+				continue
+			}
+		case "stdio":
+			if strings.TrimSpace(entry.Command) == "" {
+				continue
+			}
+		default:
+			continue
+		}
+		servers[name] = config
+	}
+	return servers
+}
+
+func (s *Server) verifyBridgeOrigin(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Proof string `json:"proof"`
+	}
+	if !readJSON(w, r, &input, 1024) {
+		return
+	}
+	grant, _ := bridgeScope(r.Context())
+	parts := strings.Split(input.Proof, ".")
+	if len(parts) != 3 || !mobileID(parts[0]) || !mobileID(parts[1]) || !proofSecret.MatchString(parts[2]) ||
+		!hmac.Equal([]byte(input.Proof), []byte(bridgeOrigin(grant, parts[0], parts[1]))) {
+		http.Error(w, "Cage 发起会话凭证无效", http.StatusForbidden)
+		return
+	}
+	s.mobileCLI.mu.Lock()
+	record, err := s.mobileCLI.record(s.profile, parts[0])
+	valid := err == nil && bridgeOwns(record, grant) && record.Connection == parts[1] && record.TerminalRunning && !record.TerminalClosed
+	s.mobileCLI.mu.Unlock()
+	if !valid || r.Context().Err() != nil {
+		http.Error(w, "Cage 发起会话当前无桥接授权", http.StatusForbidden)
+		return
+	}
+	jsonReply(w, map[string]string{"session_id": parts[0], "workspace": grant.Project})
 }
 
 func (s *Server) bridgeRegistry() (map[string]bridgeGrant, error) {
@@ -249,6 +411,7 @@ func (s *Server) bridgeHandler() http.Handler {
 	mux.HandleFunc("GET /api/mobile/cli/sessions", s.bridgeSessions)
 	mux.HandleFunc("GET /api/mobile/cli/sessions/{id}", s.bridgeSession)
 	mux.HandleFunc("GET /api/bridge/quota", s.bridgeQuota)
+	mux.HandleFunc("POST "+bridgeOriginPath, s.verifyBridgeOrigin)
 	mux.HandleFunc("POST /api/mobile/cli/sessions", s.mobileNewSession)
 	mux.HandleFunc("POST /api/mobile/cli/sessions/{id}/messages", s.mobileMessage)
 	mux.HandleFunc("POST /api/mobile/cli/sessions/{id}/stop", s.mobileStop)

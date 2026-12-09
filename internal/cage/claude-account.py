@@ -785,7 +785,8 @@ def main(args, *, mobile_settings_fd=None, verify_mobile=None, quiet=False, befo
         shared_profile_resources(base)
         if not settings_flags(rest) and not has_status_line(base):
             rest = ["--settings", json.dumps({"statusLine": {"type": "command", "command": _runtime["command_text"](__file__, ["statusline", account_id])}}), *rest]
-        if not _runtime["controlled_bridge_arguments"](rest):
+        controlled_bridge = _runtime["controlled_bridge_arguments"]
+        if not (controlled_bridge(rest) or (sys.platform == "linux" and controlled_bridge(rest, auto=True))):
             rest = shared_launch_arguments(base, rest, mobile_settings_fd)
             rest = _runtime["personal_claude_arguments"](rest)
         # Profile/project settings can override inherited authentication. Check

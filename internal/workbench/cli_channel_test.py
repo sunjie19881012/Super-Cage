@@ -341,6 +341,113 @@ class ChannelTests(unittest.TestCase):
         self.assertNotIn("cage", json.dumps(settings).lower())
         self.assertFalse(any(key.upper().startswith("CAGE_") for key in execute.call_args.args[2]))
 
+    def test_origin_is_only_in_the_private_manual_launch_settings(self):
+        proof = f"{uuid.uuid4()}.{uuid.uuid4()}.{'a' * 64}"
+        for mode, supplied, expected in (("manual", proof, proof), ("manual", "", None), ("", proof, None)):
+            with self.subTest(mode=mode, expected=bool(expected)):
+                connection = str(uuid.uuid4())
+                with patch.object(channel, "migrate_cage_policy"), patch.object(channel.os, "execvpe") as execute:
+                    request = {"id": connection, "prefix": ["claude"], "permission_mode": mode}
+                    if supplied:
+                        request["bridge_env"] = {"CAGE_BRIDGE_ORIGIN": supplied}
+                    channel.launch(request)
+                folder = self.root / connection
+                settings = channel.read_json(folder / "settings.json")
+                self.assertEqual(settings.get("env", {}).get("CAGE_BRIDGE_ORIGIN"), expected)
+                self.assertNotIn(proof, str(execute.call_args.args[1]))
+                self.assertNotIn(proof, (folder / "state.json").read_text())
+
+    def test_only_manual_launch_loads_the_controller_approved_mcp_servers(self):
+        proof = f"{uuid.uuid4()}.{uuid.uuid4()}.{'a' * 64}"
+        mcp = {"command": "/bin/sh", "args": ["-c", "fixture"], "env": {"CAGE_BRIDGE_ORIGIN": proof}}
+        approved = {
+            "native-bridge": mcp,
+            "ragflow": {"type": "http", "url": "http://127.0.0.1/mcp"},
+            "aseprite": {"type": "stdio", "command": "ssh", "args": ["100", "run-mcp"]},
+        }
+        for mode, expected in (("manual", True), ("", False)):
+            with self.subTest(mode=mode):
+                connection = str(uuid.uuid4())
+                with patch.object(channel, "migrate_cage_policy"), patch.object(channel.os, "execvpe") as execute:
+                    channel.launch({"id": connection, "prefix": ["claude"], "permission_mode": mode,
+                                    "bridge_mcp": approved, "bridge_read": True})
+                args = execute.call_args.args[1]
+                folder = self.root / connection
+                servers = channel.read_json(folder / "mcp.json")["mcpServers"]
+                self.assertIsNotNone(servers.pop(connection, None))
+                self.assertEqual(servers, approved if expected else {})
+                self.assertEqual("--strict-mcp-config" in args, expected)
+                self.assertEqual(channel.read_json(folder / "state.json")["bridge_read"], expected)
+                self.assertNotIn(proof, str(args))
+
+    def test_bridge_auto_approves_only_reads_in_the_bound_manual_session(self):
+        connection = str(uuid.uuid4())
+        with channel.state_file(connection) as state:
+            state.update(bridge_manual=True, bridge_cli_id=self.session, bridge_read=True)
+        payload = {"session_id": self.session, "hook_event_name": "PreToolUse", "permission_mode": "default"}
+
+        def check(tool, **overrides):
+            event = {**payload, "tool_name": tool, **overrides}
+            with patch.object(channel.sys, "stdin", io.StringIO(json.dumps(event))):
+                return channel.hook(connection).get("hookSpecificOutput", {}).get("permissionDecision")
+
+        read = "mcp__native-bridge__bridge_read"
+        for tool in (read, "mcp__native-bridge__bridge_status", "mcp__native-bridge__bridge_list"):
+            self.assertEqual(check(tool), "allow")
+        for tool in ("mcp__native-bridge__bridge_send", "mcp__native-bridge__bridge_create",
+                     "mcp__native-bridge__bridge_interrupt", "mcp__other__bridge_read",
+                     "mcp__native-bridge__bridge_read_extra", "Write", "Edit", "Bash"):
+            self.assertIsNone(check(tool), tool)
+        self.assertTrue(channel.read_json(self.root / connection / "state.json")["busy"])
+        self.assertEqual(check(read, permission_mode="acceptEdits"), "deny")
+        self.assertEqual(check(read, session_id=str(uuid.uuid4())), "deny")
+        with channel.state_file(connection) as state:
+            state["account_switch"] = True
+        self.assertEqual(check(read), "deny")
+        with channel.state_file(connection) as state:
+            state.update(account_switch=False, bridge_read=False)
+        self.assertIsNone(check(read))
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux Auto bridge policy")
+    def test_opted_in_auto_session_requires_confirmation_for_channel_triggered_tools(self):
+        connection = str(uuid.uuid4())
+        request = {"id": connection, "session_id": self.session, "prefix": ["claude"], "permission_mode": "auto"}
+        with self.assertRaises(ValueError):
+            channel.launch(request)
+        with patch.object(channel.os, "execvpe") as execute:
+            channel.launch({**request, "bridge_read": True})
+        args = execute.call_args.args[1]
+        self.assertEqual(args[args.index("--permission-mode") + 1], "auto")
+        self.assertIn("--strict-mcp-config", args)
+        settings = channel.read_json(self.root / connection / "settings.json")
+        self.assertEqual(settings["permissions"]["disableBypassPermissionsMode"], "disable")
+        self.assertEqual(settings["permissions"]["ask"], ["mcp__native-bridge__bridge_interrupt"])
+        self.assertNotIn("disableAutoMode", settings["permissions"])
+
+        def run(event, tool=None, mode="auto"):
+            payload = {"session_id": self.session, "hook_event_name": event, "permission_mode": mode, "tool_name": tool}
+            with patch.object(channel.sys, "stdin", io.StringIO(json.dumps(payload))):
+                return channel.hook(connection).get("hookSpecificOutput", {}).get("permissionDecision")
+
+        run("SessionStart")
+        self.assertIsNone(run("PreToolUse", "Edit"))
+        with channel.state_file(connection) as state:
+            state.update(bridge_external=True, pending_send="channel")
+        run("UserPromptSubmit")
+        for tool in ("Edit", "Bash", "mcp__native-bridge__bridge_send",
+                     "mcp__native-bridge__bridge_create", "mcp__native-bridge__bridge_interrupt"):
+            with self.subTest(tool=tool):
+                self.assertIsNone(run("PreToolUse", tool))
+        self.assertEqual(run("PreToolUse", "Agent"), "deny")
+        self.assertEqual(run("PreToolUse", "Task"), "deny")
+        self.assertEqual(run("PreToolUse", "mcp__native-bridge__bridge_read"), "allow")
+        with channel.state_file(connection) as state:
+            state.pop("bridge_external_auto")
+        self.assertEqual(run("PreToolUse", "mcp__native-bridge__bridge_send"), "ask")
+        self.assertEqual(run("PreToolUse", "Bash", mode="bypassPermissions"), "deny")
+        run("Stop")
+        self.assertIsNone(run("PreToolUse", "Edit"))
+
     @unittest.skipIf(os.name == "nt", "POSIX guest launcher")
     def test_bound_default_launch_uses_the_claude_login_shell_config(self):
         channel.client_runtime()
@@ -446,6 +553,25 @@ class ChannelTests(unittest.TestCase):
                 cmdline.write_bytes(os.fsencode("\0".join([*args, unsupported]) + "\0"))
                 self.assertFalse(runtime["bridge_process_ready"](state, proc), unsupported)
 
+        old_auto_state = {**state, "bridge_auto": True}
+        auto_state = {**old_auto_state, "bridge_external_auto": True}
+        auto_args = [*("auto" if arg == "manual" else arg for arg in facts), "--resume", self.session]
+        runtime["bridge_launch_settings"](settings, True)
+        channel.save(folder / "settings.json", settings)
+        cmdline.write_bytes(os.fsencode("\0".join(auto_args) + "\0"))
+        self.assertFalse(runtime["bridge_process_ready"](auto_state, proc))
+        cmdline.write_bytes(os.fsencode("\0".join([*auto_args, "--strict-mcp-config"]) + "\0"))
+        self.assertTrue(runtime["bridge_process_ready"](auto_state, proc))
+        self.assertFalse(runtime["bridge_process_ready"](old_auto_state, proc))
+        settings["permissions"].pop("ask")
+        channel.save(folder / "settings.json", settings)
+        self.assertFalse(runtime["bridge_process_ready"](auto_state, proc))
+        settings["permissions"]["ask"] = ["mcp__native-bridge__bridge_create", "mcp__native-bridge__bridge_send",
+                                          "mcp__native-bridge__bridge_interrupt"]
+        channel.save(folder / "settings.json", settings)
+        self.assertTrue(runtime["bridge_process_ready"](old_auto_state, proc))
+        self.assertFalse(runtime["bridge_process_ready"](auto_state, proc))
+
     @unittest.skipUnless(sys.platform == "linux", "Linux Cage policy")
     def test_claude_policy_update_and_explicit_personal_launch(self):
         runtime = channel.client_runtime()
@@ -459,6 +585,9 @@ class ChannelTests(unittest.TestCase):
         runtime["install_claude_policy"](policy)
         self.assertFalse(channel.read_json(policy)["channelsEnabled"])
         launch = runtime["personal_claude_arguments"]
+        old_bridge = runtime["terminal_claude_arguments"](["claude"], ["claude"], True, "")
+        self.assertEqual(old_bridge[old_bridge.index("--permission-mode") + 1], "manual")
+        self.assertIn("--disable-slash-commands", old_bridge)
         with patch.dict(launch.__globals__, {"claude_manual_policy": lambda: True}):
             for args in ([], ["--continue"], ["--resume", self.session]):
                 self.assertEqual(launch(args), ["--permission-mode", "bypassPermissions", *args])

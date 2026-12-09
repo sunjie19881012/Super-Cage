@@ -34,9 +34,13 @@ func TestCLIChannelProtocol(t *testing.T) {
 	if err != nil {
 		t.Skip("python3 unavailable")
 	}
-	cmd := exec.Command(python, "-I", "cli_channel_test.py")
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("channel protocol: %v\n%s", err, output)
+	for _, script := range []string{"cli_channel_test.py", "bridge_mcp_relay_test.py"} {
+		t.Run(script, func(t *testing.T) {
+			cmd := exec.Command(python, "-I", script)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("%v\n%s", err, output)
+			}
+		})
 	}
 }
 

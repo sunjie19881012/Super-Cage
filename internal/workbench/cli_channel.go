@@ -16,8 +16,8 @@ import (
 
 	"al.essio.dev/pkg/shellescape"
 	"github.com/google/uuid"
-	"github.com/klauspost/compress/gzip"
 	"github.com/sylvinus/agent-vm/internal/diagnostics"
+	"github.com/ulikunitz/xz/lzma"
 )
 
 //go:embed cli_channel.py
@@ -45,13 +45,26 @@ var cliChannelVersion = fmt.Sprintf("%x", sha256.Sum256([]byte(cliChannelHelper+
 
 var cliChannelEncoded = func() string {
 	bundle := []byte(strings.Join([]string{cliChannelInstalled, cliResumePrompt, claudeAccountResumePrompt}, "\x00"))
-	// Compact Python indentation before deflate to fit the Windows SSH command
-	// budget. 0xff cannot occur in UTF-8 source or prompt text.
+	// Pack common source tokens before LZMA. The marker bytes are invalid in UTF-8.
 	bundle = bytes.ReplaceAll(bundle, []byte("    "), []byte{0xff})
+	bundle = bytes.ReplaceAll(bundle, []byte("state"), []byte{0xfe})
 	var compressed bytes.Buffer
-	writer, _ := gzip.NewWriterLevel(&compressed, gzip.BestCompression)
-	_, _ = writer.Write(bundle)
-	_ = writer.Close()
+	config := lzma.WriterConfig{
+		Properties: &lzma.Properties{LC: 3},
+		DictCap:    128 << 10,
+		BufSize:    64 << 10,
+		Size:       int64(len(bundle)),
+	}
+	writer, err := config.NewWriter(&compressed)
+	if err != nil {
+		panic(err)
+	}
+	if _, err := writer.Write(bundle); err != nil {
+		panic(err)
+	}
+	if err := writer.Close(); err != nil {
+		panic(err)
+	}
 	return cliTransport85(compressed.Bytes())
 }()
 
@@ -113,20 +126,18 @@ type terminalConversation struct {
 func cliChannelCommand(mode, argument string) string {
 	// Versioned helpers let an open terminal keep its original protocol while a
 	// rebuilt host begins new sessions. No account configuration is overwritten.
-	bootstrap := fmt.Sprintf(`import base64,gzip,os,pathlib,sys,tempfile
+	bootstrap := fmt.Sprintf(`import base64,lzma,os,pathlib,sys,tempfile
 d=pathlib.Path.home()/".local/share/cage/cli-channel-code"
 d.mkdir(parents=True,exist_ok=True,mode=0o700)
 n="%s"
-a=gzip.decompress(base64.b85decode("%s")).replace(b"\xff",b"    ").decode().split("\0")
+a=lzma.decompress(base64.b85decode("%s")).replace(b"\xff",b"    ").replace(b"\xfe",b"state").decode().split("\0")
 for s,v in zip((".py",".resume.md",".account-resume.md"),a):
  p=d/(n+s)
  if not p.exists():
   with tempfile.NamedTemporaryFile(dir=d,delete=False) as f:
    f.write(v.encode())
-   t=f.name
-  os.replace(t,p)
-p=d/(n+".py")
-os.execv(sys.executable,[sys.executable,"-I",str(p),*sys.argv[1:]])
+  os.replace(f.name,p)
+os.execv(exe:=sys.executable,[exe,"-I",str(d/(n+".py")),*sys.argv[1:]])
 `, cliChannelVersion, cliChannelEncoded)
 	return shellescape.QuoteCommand([]string{"python3", "-I", "-c", bootstrap, mode, argument})
 }
@@ -861,6 +872,17 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 	payload := map[string]any{"id": record.Connection, "session_id": record.CLIID, "prefix": prefix, "config": record.GuestConfig}
 	if record.PermissionMode == "manual" {
 		payload["permission_mode"] = record.PermissionMode
+		if proof := s.bridgeLaunchOrigin(record); proof != "" {
+			if servers := s.bridgeLaunchMCP(record.Workspace, proof); servers != nil {
+				payload["bridge_mcp"] = servers
+				payload["bridge_read"] = true
+				if s.bridgeAutoEnabled(record) {
+					payload["permission_mode"] = "auto"
+				}
+			} else {
+				payload["bridge_env"] = map[string]string{"CAGE_BRIDGE_ORIGIN": proof}
+			}
+		}
 		ready := false
 		record.BridgeReady = &ready
 	}

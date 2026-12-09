@@ -123,10 +123,13 @@ def personal_claude_arguments(args):
     return args
 
 
-def terminal_claude_arguments(args, prefix, bridge_manual, handoff_mode):
-    if bridge_manual or handoff_mode == "manual":
-        args += ["--permission-mode", "manual"]
-    if bridge_manual:
+def terminal_claude_arguments(args, prefix, bridge_mode, handoff_mode):
+    if bridge_mode is True:
+        bridge_mode = "manual"
+    bridge = bridge_mode in ("manual", "auto")
+    if bridge or handoff_mode == "manual":
+        args += ["--permission-mode", bridge_mode if bridge else "manual"]
+    if bridge:
         args += ["--disable-slash-commands"]
         if sys.platform == "linux":
             args += ["--setting-sources", ""]
@@ -149,9 +152,10 @@ def claude_channels_blocked():
         return False
 
 
-def controlled_bridge_arguments(args):
+def controlled_bridge_arguments(args, auto=False):
     return ("--disable-slash-commands" in args
-            and cli_option_values(args, "--permission-mode") == ["manual"]
+            and cli_option_values(args, "--permission-mode") == ["auto" if auto else "manual"]
+            and (not auto or "--strict-mcp-config" in args)
             and cli_option_values(args, "--setting-sources") == [""]
             and not {arg.split("=", 1)[0] for arg in args} & {
                 "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--inherit-permission-mode",
@@ -170,7 +174,8 @@ def proc_identity(pid, proc=Path("/proc")):
 
 def bridge_launch_record(connection):
     identity = proc_identity(os.getpid())
-    return dict(bridge_connection=connection, bridge_start=identity[1] if identity else None, bridge_started=False)
+    return dict(bridge_connection=connection, bridge_start=identity[1] if identity else None,
+                bridge_started=False, bridge_external_auto=True)
 
 
 def bridge_process_ready(state, proc=Path("/proc")):
@@ -189,7 +194,8 @@ def bridge_process_ready(state, proc=Path("/proc")):
             return False
         args = [os.fsdecode(arg) for arg in raw[:-1].split(b"\0")]
         binary = args[0] if os.path.isabs(args[0]) else shutil.which(args[0], path=f"{Path.home() / '.local/bin'}:/usr/local/bin:/usr/bin")
-        if not binary or not (process / "exe").samefile(binary) or not controlled_bridge_arguments(args[1:]):
+        auto = state.get("bridge_auto") is True
+        if not binary or not (process / "exe").samefile(binary) or not controlled_bridge_arguments(args[1:], auto):
             return False
         session = state["bridge_cli_id"]
         connection = state["bridge_connection"]
@@ -201,7 +207,8 @@ def bridge_process_ready(state, proc=Path("/proc")):
                 or cli_option_values(args, "--dangerously-load-development-channels") != ["server:" + connection]):
             return False
         guards = json.loads(settings.read_bytes())
-        if (guards.get("permissions") != {"disableBypassPermissionsMode": "disable", "disableAutoMode": "disable"}
+        legacy_auto = auto and state.get("bridge_external_auto") is not True
+        if (guards.get("permissions") != bridge_permissions(auto, legacy=legacy_auto)
                 or guards.get("disableAllHooks") is True or any(
                     guards["hooks"][event][0]["hooks"][0].get("onFailure") != "block" for event in ("UserPromptSubmit", "PreToolUse"))):
             return False
@@ -221,7 +228,8 @@ def bridge_runtime_ready(state, live):
         return False
     if sys.platform != "linux":
         return state.get("permission_mode") == "default"
-    return (state.get("bridge_started") is True and state.get("permission_mode") in ("", "default")
+    modes = ("default", "auto") if state.get("bridge_auto") else ("", "default")
+    return (state.get("bridge_started") is True and state.get("permission_mode") in modes
             and claude_manual_policy() and bridge_process_ready(state))
 
 
@@ -234,9 +242,10 @@ def bridge_permission_decision(state, payload, event):
         mode = "unverified"
     if mode:
         state["permission_mode"] = mode
-    if mode == "default":
+    if mode == "default" or (mode == "auto" and state.get("bridge_auto") is True):
         return None
-    reason = "此桥接会话需要 Claude 手动审批模式。"
+    reason = ("此桥接会话需要 Cage 授权的 Auto 或手动审批模式。" if state.get("bridge_auto")
+              else "此桥接会话需要 Claude 手动审批模式。")
     if event == "UserPromptSubmit":
         state.pop("pending_send", None)
         return {"decision": "block", "reason": reason}
@@ -245,10 +254,46 @@ def bridge_permission_decision(state, payload, event):
     return None
 
 
-def bridge_launch_settings(settings):
-    settings["permissions"] = {"disableBypassPermissionsMode": "disable", "disableAutoMode": "disable"}
+BRIDGE_QUERY_TOOLS = tuple("mcp__native-bridge__bridge_" + name for name in ("list", "status", "read"))
+BRIDGE_INTERRUPT_TOOL = "mcp__native-bridge__bridge_interrupt"
+LEGACY_BRIDGE_AUTO_ASK = ("mcp__native-bridge__bridge_create", "mcp__native-bridge__bridge_send", BRIDGE_INTERRUPT_TOOL)
+
+
+def bridge_permissions(auto, *, legacy=False):
+    permissions = {"disableBypassPermissionsMode": "disable"}
+    if auto:
+        permissions["ask"] = list(LEGACY_BRIDGE_AUTO_ASK) if legacy else [BRIDGE_INTERRUPT_TOOL]
+    else:
+        permissions["disableAutoMode"] = "disable"
+    return permissions
+
+
+def bridge_tool_decision(state, tool):
+    if state.get("bridge_read") and tool in BRIDGE_QUERY_TOOLS:
+        decision = "allow"
+    elif not (state.get("bridge_auto") and state.get("bridge_external")):
+        return {}
+    elif tool in ("Agent", "Task"):
+        decision = "deny"
+    elif state.get("bridge_external_auto") is not True and tool != "ToolSearch":
+        # A guest component update can replace the hook while Claude is still running.
+        # Keep the previous approval policy until that session is reopened.
+        decision = "ask"
+    else:
+        return {}
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision}}
+
+
+def bridge_launch_settings(settings, auto=False):
+    settings["permissions"] = bridge_permissions(auto)
     for event in ("UserPromptSubmit", "PreToolUse"):
         settings["hooks"][event][0]["hooks"][0]["onFailure"] = "block"
+
+
+def bridge_auto_settings(settings, request):
+    if sys.platform != "linux" or request.get("bridge_read") is not True:
+        raise ValueError("该 Cage 会话未获 Auto 授权。")
+    bridge_launch_settings(settings, True)
 
 
 def migrate_cage_policy(path, read_json):
