@@ -1,10 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readTerminalFocus, terminalFocusAction, terminalFocusFor, writeTerminalFocus } from "./terminal-focus.mjs";
+import { dashboardClaudeConversation, readTerminalFocus, terminalFocusAction, terminalFocusFor, writeTerminalFocus } from "./terminal-focus.mjs";
 
 const id = "231e52f40454ccdb";
 const otherID = "492e106a9c9a41ed";
 const conversation = "fe161328-67e8-4e3d-9500-cfe7cfe8a477";
+
+test("the dashboard uses the selected Claude conversation, never a terminal or other provider ID", () => {
+  const claude = { kind: "terminal", sessionId: id, terminalKind: "claude", cli_session_id: conversation.toUpperCase() };
+  assert.equal(dashboardClaudeConversation(claude), conversation);
+  assert.equal(dashboardClaudeConversation({ ...claude, terminalKind: "agent", agent_id: "claude" }), conversation);
+  assert.equal(dashboardClaudeConversation({ ...claude, cli_session_id: otherID }), null);
+  assert.equal(dashboardClaudeConversation({ ...claude, cli_session_provider: "codex" }), null);
+  assert.equal(dashboardClaudeConversation({ ...claude, terminalKind: "codex" }), null);
+  assert.equal(dashboardClaudeConversation({ ...claude, terminalKind: "claude-login" }), null);
+  assert.equal(dashboardClaudeConversation({ ...claude, terminalKind: "agent", agent_id: "other" }), null);
+  assert.equal(dashboardClaudeConversation({ ...claude, pending: true }), null);
+  assert.equal(dashboardClaudeConversation(undefined), null);
+});
 
 test("a saved terminal prefers its existing PTY or the replacement for the same conversation", () => {
   const focus = { terminal: id, conversation };

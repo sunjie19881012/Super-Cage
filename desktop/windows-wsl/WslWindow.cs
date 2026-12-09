@@ -86,6 +86,7 @@ internal sealed class WslWindow : Form
         expand.Click += (_, _) => SetSidebar(true);
         workbench.RetryRequested += () => _ = workbench.Open();
         workbench.PageOpened += ContinueWorkbenchStartup;
+        workbench.ConversationChanged += dashboard.SetDashboardConversation;
         dashboard.RetryRequested += () => _ = OpenDashboard(force: true);
         workbench.AppearanceChanged += colors => { appearanceSamples++; ApplyColors(colors); };
         split.SplitterMoving += (_, _) => { if (!adjusting && sidebarOpen) draggingSidebar = true; };

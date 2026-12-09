@@ -9,6 +9,7 @@ namespace Cage.Wsl;
 
 internal sealed class BrowserPane : UserControl
 {
+    private const string ConversationMessage = "cage-wsl-conversation";
     private readonly Uri address;
     private readonly bool workbench;
     private readonly bool smoke;
@@ -20,6 +21,7 @@ internal sealed class BrowserPane : UserControl
     private CoreWebView2DevToolsProtocolEventReceiver? exceptionReceiver;
     private Task? opening;
     private ulong navigation;
+    private string? dashboardConversation;
     private bool loaded, domReady, replaceBrowser;
 
     internal BrowserPane(Uri address, string profile, bool workbench, bool smoke, bool dark, Action toggleSidebar,
@@ -43,6 +45,7 @@ internal sealed class BrowserPane : UserControl
 
     internal event Action? RetryRequested;
     internal event Action<ChromeStyle>? AppearanceChanged;
+    internal event Action<string?>? ConversationChanged;
     internal event Action? PageOpened;
     internal string Profile { get; }
     internal bool Ready => loaded && domReady && browser.CoreWebView2 is not null;
@@ -90,6 +93,7 @@ internal sealed class BrowserPane : UserControl
     {
         Failure = code ?? details;
         loaded = domReady = false;
+        if (workbench) ConversationChanged?.Invoke(null);
         browser.Visible = false;
         overlay.Update(workbench ? "工作台暂时无法连接" : "Agent指挥中心暂时不可用", details, loading: false);
         overlay.Visible = true;
@@ -97,6 +101,39 @@ internal sealed class BrowserPane : UserControl
     }
 
     internal Task Open() => opening ??= OpenCore();
+
+    internal void SetDashboardConversation(string? sessionId)
+    {
+        if (dashboardConversation == sessionId) return;
+        dashboardConversation = sessionId;
+        PublishDashboardConversation();
+    }
+
+    private void PublishDashboardConversation()
+    {
+        if (workbench || !Ready || browser.CoreWebView2 is not { } core || !WslOptions.InOrigin(address, core.Source)) return;
+        core.PostWebMessageAsJson(JsonSerializer.Serialize(new { kind = ConversationMessage, sessionId = dashboardConversation }));
+    }
+
+    internal static bool TryReadConversation(string json, out string? sessionId)
+    {
+        sessionId = null;
+        if (json.Length > 256) return false;
+        try
+        {
+            using var message = JsonDocument.Parse(json);
+            var data = message.RootElement;
+            if (data.ValueKind != JsonValueKind.Object || !data.TryGetProperty("kind", out var kind)
+                || kind.ValueKind != JsonValueKind.String || kind.GetString() != ConversationMessage
+                || !data.TryGetProperty("sessionId", out var value)) return false;
+            if (value.ValueKind == JsonValueKind.Null) return true;
+            if (value.ValueKind != JsonValueKind.String || value.GetString() is not { Length: 36 } id
+                || !Guid.TryParseExact(id, "D", out var conversation)) return false;
+            sessionId = conversation.ToString("D");
+            return true;
+        }
+        catch (JsonException) { return false; }
+    }
 
     internal async Task<int> WorkbenchSessionStatus()
     {
@@ -146,7 +183,7 @@ internal sealed class BrowserPane : UserControl
                 environment = core.Environment;
                 core.Settings.AreDefaultContextMenusEnabled = true;
                 core.Settings.AreHostObjectsAllowed = false;
-                core.Settings.IsWebMessageEnabled = workbench;
+                core.Settings.IsWebMessageEnabled = true;
                 Wire(core);
                 if (workbench) await core.AddScriptToExecuteOnDocumentCreatedAsync(ChromeStyle.AppearanceScript(address));
                 if (smoke)
@@ -191,7 +228,12 @@ internal sealed class BrowserPane : UserControl
                 args.Cancel = true;
                 return;
             }
-            if (navigation != args.NavigationId) { loaded = domReady = false; navigation = args.NavigationId; }
+            if (navigation != args.NavigationId)
+            {
+                loaded = domReady = false;
+                navigation = args.NavigationId;
+                if (workbench) ConversationChanged?.Invoke(null);
+            }
         };
         core.DOMContentLoaded += (_, args) => { if (args.NavigationId == navigation) domReady = true; };
         core.NavigationCompleted += (_, args) =>
@@ -208,6 +250,7 @@ internal sealed class BrowserPane : UserControl
             loaded = true;
             browser.Visible = true;
             overlay.Visible = false;
+            PublishDashboardConversation();
             PageOpened?.Invoke();
         };
         core.PermissionRequested += (_, args) =>
@@ -239,8 +282,10 @@ internal sealed class BrowserPane : UserControl
         {
             core.WebMessageReceived += (_, args) =>
             {
-                if (WslOptions.InOrigin(address, args.Source) && ChromeStyle.FromWebMessage(args.WebMessageAsJson) is { } style)
-                    AppearanceChanged?.Invoke(style);
+                if (!WslOptions.InOrigin(address, args.Source)) return;
+                string message = args.WebMessageAsJson;
+                if (TryReadConversation(message, out var sessionId)) ConversationChanged?.Invoke(sessionId);
+                else if (ChromeStyle.FromWebMessage(message) is { } style) AppearanceChanged?.Invoke(style);
             };
             if (smoke) core.WebResourceResponseReceived += (_, args) =>
             {

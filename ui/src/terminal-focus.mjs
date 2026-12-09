@@ -24,6 +24,12 @@ export function terminalFocusFor(tab) {
   return { terminal: tab.sessionId, conversation: conversationID.test(tab.cli_session_id) ? tab.cli_session_id : "" };
 }
 
+export function dashboardClaudeConversation(tab) {
+  if (tab?.kind !== "terminal" || tab.pending || (tab.cli_session_provider && tab.cli_session_provider !== "claude")) return null;
+  const claude = tab.terminalKind === "claude" || (tab.terminalKind === "agent" && tab.agent_id === "claude");
+  return claude && conversationID.test(tab.cli_session_id) ? tab.cli_session_id.toLowerCase() : null;
+}
+
 export function terminalFocusAction(focus, terminals) {
   if (!focus?.terminal) return {};
   const exact = terminals.find((item) => item.id === focus.terminal && (!focus.conversation || item.cli_session_id === focus.conversation));

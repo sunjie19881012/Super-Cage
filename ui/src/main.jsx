@@ -18,7 +18,7 @@ import {
   isPendingTerminal, loginTerminalKind, markPendingTab, pendingTerminalTab, renamePendingLayout, settlePendingTab,
 } from "./terminal-pending.mjs";
 import { keepSame, reuseItems, terminalListDue } from "./poll-state.mjs";
-import { readTerminalFocus, terminalFocusAction, terminalFocusFor, writeTerminalFocus } from "./terminal-focus.mjs";
+import { dashboardClaudeConversation, readTerminalFocus, terminalFocusAction, terminalFocusFor, writeTerminalFocus } from "./terminal-focus.mjs";
 import { usePasswordVault } from "./password-vault";
 import { validGuestChoice } from "./guest-system-picker";
 import { AppearanceProvider } from "./appearance";
@@ -255,6 +255,13 @@ function App() {
     terminal = !desktopOpen && current?.kind === "terminal",
     busy = Boolean(status?.job?.running),
     showHome = storageRecovery || !desktopOpen && (home || !status?.vm_running || !current);
+  const dashboardSession = terminal && !showHome && !managementPage ? dashboardClaudeConversation(current) : null;
+  useEffect(() => {
+    window.chrome?.webview?.postMessage({ kind: "cage-wsl-conversation", sessionId: dashboardSession });
+  }, [dashboardSession]);
+  useEffect(() => () => {
+    window.chrome?.webview?.postMessage({ kind: "cage-wsl-conversation", sessionId: null });
+  }, []);
   // An optional client's install, update or removal reports progress too (phase "agent"): it is no environment install.
   const setupProgress = status?.job?.setup_progress && status.job.setup_progress.phase !== "agent" && (busy || status.job.error);
   const sessionList = useCLISessions(Boolean(status && !busy && !storageRecovery && guestCapability(status, "claude-cli")), windowVisible, codexUI.providers);
