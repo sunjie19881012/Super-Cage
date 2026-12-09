@@ -56,7 +56,7 @@ public sealed class BootstrapTests
     }
 
     [TestMethod]
-    public async Task ColdConnectionCancelsOnlyFailedMatchingCandidateAndKeepsLocalEnvironment()
+    public async Task ColdConnectionCancelsOnlyFailedCandidateAndOpensFallbackPort()
     {
         var test = new Fixture(hot: false);
         test.Reply("desktop", "{}").Reply("client.context", Context("old", "failed")).Reply("client.hosts", Hosts)
@@ -71,8 +71,10 @@ public sealed class BootstrapTests
             {
                 Assert.AreEqual("keep", body.Str("local_action"));
                 Assert.AreEqual("new", body.Str("candidate_id"));
-            }).Ticket();
-        Assert.AreEqual("selected", (await test.Open()).Connection);
+            }).Ticket(port: 17778);
+        var entry = await test.Open();
+        Assert.AreEqual("selected", entry.Connection);
+        Assert.AreEqual(17778, entry.Url.Port);
         Assert.AreEqual(1, test.Wakes);
         Assert.AreEqual(1, test.KeepAlive);
         Assert.AreEqual(2, test.SshProbes);
@@ -180,8 +182,8 @@ public sealed class BootstrapTests
             replies.Enqueue(new(operation, new(1, $$"""{"status":"error","error":{"code":"{{code}}"},"data":{{data}} }"""), null));
             return this;
         }
-        internal void Ticket() => replies.Enqueue(new("ticket", new(0,
-            $$"""{"url":"http://localhost:17777/?launch=test#{{new string('a', 64)}}"}"""), null));
+        internal void Ticket(int port = 17777) => replies.Enqueue(new("ticket", new(0,
+            $$"""{"status":"ready","controller":{"protocol":1,"pid":42},"url":"http://localhost:{{port}}/?launch=test#{{new string('a', 64)}}"}"""), null));
         internal Task<WorkbenchEntry> Open() => bootstrap.Open(Address, Stages.Add, _ => { }, CancellationToken.None);
         internal Task Finish(string connection) => bootstrap.Finish(connection, Stages.Add, CancellationToken.None);
         internal void Done() => Assert.AreEqual(0, replies.Count);

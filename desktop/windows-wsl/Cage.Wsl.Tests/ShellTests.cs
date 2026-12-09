@@ -155,6 +155,26 @@ public sealed class ShellTests
         Assert.IsNull(WslEntry.SingleJsonReply("{}\n{}"));
     }
 
+    [TestMethod]
+    public void DefaultLauncherUsesTheReadyGatewaysFallbackPortOnlyOnLocalhost()
+    {
+        var address = WslOptions.ParseLoopback("http://localhost:17777");
+        string ticket = new('a', 64);
+        string Reply(string url, string status = "ready", int protocol = 1, int pid = 42) =>
+            $$"""{"status":"{{status}}","controller":{"protocol":{{protocol}},"pid":{{pid}}},"url":"{{url}}#{{ticket}}"}""";
+
+        Assert.AreEqual(17778, WslEntry.FromGatewayReply(address, Reply("http://localhost:17778/?launch=cage"))!.Port);
+        Assert.AreEqual(49201, WslEntry.FromGatewayReply(address, Reply("http://localhost:49201/?launch=cage"))!.Port);
+        Assert.IsNull(WslEntry.FromGatewayReply(address, Reply("http://localhost:17778/", status: "existing")));
+        Assert.IsNull(WslEntry.FromGatewayReply(address, Reply("http://localhost:17778/", protocol: 0)));
+        Assert.IsNull(WslEntry.FromGatewayReply(address, Reply("http://localhost:17778/", pid: 1)));
+        Assert.IsNull(WslEntry.FromGatewayReply(address, Reply("http://localhost:1023/")));
+        Assert.IsNull(WslEntry.FromGatewayReply(address, Reply("https://localhost:17778/")));
+        Assert.IsNull(WslEntry.FromGatewayReply(address, Reply("http://localhost.example:17778/")));
+        Assert.IsNull(WslEntry.FromGatewayReply(address, Reply("http://localhost:17778/settings")));
+        Assert.IsNull(WslEntry.FromGatewayReply(WslOptions.ParseLoopback("http://localhost:18888"), Reply("http://localhost:17778/")));
+    }
+
     private sealed class ResponseHandler(Func<HttpRequestMessage, HttpResponseMessage> response) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)

@@ -19,6 +19,8 @@ internal sealed class BrowserPane : UserControl
     private readonly PaneStatus overlay;
     private CoreWebView2Environment? environment;
     private CoreWebView2DevToolsProtocolEventReceiver? exceptionReceiver;
+    private Uri navigationOrigin;
+    private string? appearanceScript;
     private Task? opening;
     private ulong navigation;
     private string? dashboardConversation;
@@ -28,6 +30,7 @@ internal sealed class BrowserPane : UserControl
         Func<Task<Uri?>>? browserEntry = null)
     {
         this.address = address;
+        navigationOrigin = address;
         this.workbench = workbench;
         this.smoke = smoke;
         this.toggleSidebar = toggleSidebar;
@@ -50,7 +53,7 @@ internal sealed class BrowserPane : UserControl
     internal string Profile { get; }
     internal bool Ready => loaded && domReady && browser.CoreWebView2 is not null;
     internal string Title => browser.CoreWebView2?.DocumentTitle ?? "";
-    internal bool OriginMatched => browser.CoreWebView2 is { } core && WslOptions.InOrigin(address, core.Source);
+    internal bool OriginMatched => browser.CoreWebView2 is { } core && WslOptions.InOrigin(navigationOrigin, core.Source);
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     internal string? Failure { get; private set; }
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -111,7 +114,7 @@ internal sealed class BrowserPane : UserControl
 
     private void PublishDashboardConversation()
     {
-        if (workbench || !Ready || browser.CoreWebView2 is not { } core || !WslOptions.InOrigin(address, core.Source)) return;
+        if (workbench || !Ready || browser.CoreWebView2 is not { } core || !WslOptions.InOrigin(navigationOrigin, core.Source)) return;
         core.PostWebMessageAsJson(JsonSerializer.Serialize(new { kind = ConversationMessage, sessionId = dashboardConversation }));
     }
 
@@ -172,6 +175,7 @@ internal sealed class BrowserPane : UserControl
                 replaceBrowser = false;
                 browser.Dispose();
                 environment = null;
+                appearanceScript = null;
                 browser = MakeBrowser(BackColor);
                 Controls.Add(browser);
                 overlay.BringToFront();
@@ -185,7 +189,6 @@ internal sealed class BrowserPane : UserControl
                 core.Settings.AreHostObjectsAllowed = false;
                 core.Settings.IsWebMessageEnabled = true;
                 Wire(core);
-                if (workbench) await core.AddScriptToExecuteOnDocumentCreatedAsync(ChromeStyle.AppearanceScript(address));
                 if (smoke)
                 {
                     exceptionReceiver = core.GetDevToolsProtocolEventReceiver("Runtime.exceptionThrown");
@@ -194,12 +197,21 @@ internal sealed class BrowserPane : UserControl
                 }
             }
             Uri target = browserEntry == null ? address : await browserEntry() ?? address;
-            if (!IsDisposed)
+            if (!IsDisposed && browser.CoreWebView2 is { } page)
             {
+                var origin = new Uri(target.GetLeftPart(UriPartial.Authority));
+                if (workbench && (appearanceScript == null || !WslOptions.InOrigin(navigationOrigin, origin.AbsoluteUri)))
+                {
+                    if (appearanceScript != null) page.RemoveScriptToExecuteOnDocumentCreated(appearanceScript);
+                    appearanceScript = null;
+                    appearanceScript = await page.AddScriptToExecuteOnDocumentCreatedAsync(ChromeStyle.AppearanceScript(origin));
+                    if (IsDisposed) return;
+                }
+                navigationOrigin = origin;
                 loaded = domReady = false;
                 TicketProvided = workbench && target.Fragment.Length == 65;
                 SessionExchangeHttp = 0;
-                browser.CoreWebView2?.Navigate(target.AbsoluteUri);
+                page.Navigate(target.AbsoluteUri);
             }
         }
         catch (OperationCanceledException) { }
@@ -223,7 +235,7 @@ internal sealed class BrowserPane : UserControl
     {
         core.NavigationStarting += (_, args) =>
         {
-            if (!WslOptions.InOrigin(address, args.Uri))
+            if (!WslOptions.InOrigin(navigationOrigin, args.Uri))
             {
                 args.Cancel = true;
                 return;
@@ -257,7 +269,7 @@ internal sealed class BrowserPane : UserControl
         {
             args.SavesInProfile = false;
             args.State = workbench && args.PermissionKind == CoreWebView2PermissionKind.ClipboardRead
-                && WslOptions.InOrigin(address, args.Uri) ? CoreWebView2PermissionState.Allow : CoreWebView2PermissionState.Deny;
+                && WslOptions.InOrigin(navigationOrigin, args.Uri) ? CoreWebView2PermissionState.Allow : CoreWebView2PermissionState.Deny;
         };
         core.NewWindowRequested += (_, args) =>
         {
@@ -282,14 +294,14 @@ internal sealed class BrowserPane : UserControl
         {
             core.WebMessageReceived += (_, args) =>
             {
-                if (!WslOptions.InOrigin(address, args.Source)) return;
+                if (!WslOptions.InOrigin(navigationOrigin, args.Source)) return;
                 string message = args.WebMessageAsJson;
                 if (TryReadConversation(message, out var sessionId)) ConversationChanged?.Invoke(sessionId);
                 else if (ChromeStyle.FromWebMessage(message) is { } style) AppearanceChanged?.Invoke(style);
             };
             if (smoke) core.WebResourceResponseReceived += (_, args) =>
             {
-                if (args.Request.Method == "POST" && WslOptions.InOrigin(address, args.Request.Uri)
+                if (args.Request.Method == "POST" && WslOptions.InOrigin(navigationOrigin, args.Request.Uri)
                     && new Uri(args.Request.Uri).AbsolutePath == "/api/session")
                     SessionExchangeHttp = args.Response.StatusCode;
             };
