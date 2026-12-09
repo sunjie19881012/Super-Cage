@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0-windows10.0.19041.0</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <AssemblyName>cage-wsl</AssemblyName>
+    <RootNamespace>Cage.Wsl</RootNamespace>
+    <ApplicationManifest>../windows/app.manifest</ApplicationManifest>
+    <ApplicationIcon>../../packaging/windows/Cage.ico</ApplicationIcon>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4314.35" />
+    <Compile Remove="Cage.Wsl.Tests/**/*.cs" />
+    <Compile Include="../windows/WindowChrome.cs" Link="WindowChrome.cs" />
+    <Compile Include="../windows/WindowLayout.cs" Link="WindowLayout.cs" />
+    <Compile Include="../windows/TrayMenu.cs" Link="TrayMenu.cs" />
+    <InternalsVisibleTo Include="Cage.Wsl.Tests" />
+  </ItemGroup>
+  <Target Name="RemoveUnusedWebView2WpfReference" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup><Reference Remove="@(Reference)" Condition="'%(Reference.Filename)' == 'Microsoft.Web.WebView2.Wpf'" /></ItemGroup>
+  </Target>
+</Project>

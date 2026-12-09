@@ -805,9 +805,12 @@ export function TerminalView({
       const imagePasteEnabled = agentOptsRef.current.agentConfig?.image_paste !== false;
       const claudeImagePaste = isAgentTerm && imagePasteEnabled &&
         event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "v";
-      if (claudeImagePaste && nativeAvailable()) {
-        event.preventDefault();
-        receive(readClipboardContent());
+      if (claudeImagePaste) {
+        // In the browser, preserve the default DOM paste without sending Ctrl+V to the guest.
+        if (nativeAvailable()) {
+          event.preventDefault();
+          receive(readClipboardContent());
+        }
         return false;
       }
       if (!terminalModifier(event)) return true;

@@ -3,6 +3,8 @@
 node_modules
 dist
 /_output
+/desktop/windows-wsl/**/bin/
+/desktop/windows-wsl/**/obj/
 # Local scratch checkouts. third_party/ holds compiled dependency source.
 /lima/
 /lima-pr/
