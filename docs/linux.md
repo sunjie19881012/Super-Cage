@@ -50,7 +50,7 @@ Linux 使用 Ctrl 快捷键：`Ctrl+O` 打开项目，`Ctrl+T` 新建网页，`C
 
 ## Claude 终端状态栏
 
-在 Cage 的 Linux 客机中可选用 ccstatusline 2.2.34 的两行 Powerline 样式。第一行显示模型、思考强度和额度，第二行显示上下文占用、总 Token 和缓存命中率。从仓库根目录生成配置：
+在 Cage 的 Linux 客机中可选用 ccstatusline 2.2.34 的两行 Powerline 样式。第一行显示模型、思考强度和剩余额度，第二行显示上下文占用、总 Token 和缓存命中率。从仓库根目录生成配置：
 
 ```sh
 python3 scripts/guest-os/configure-linux-ccstatusline.py

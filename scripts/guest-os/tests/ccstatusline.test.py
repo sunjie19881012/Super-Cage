@@ -111,8 +111,8 @@ class StatusLineTest(unittest.TestCase):
                     self.assertIn("Total: 18.8M", lines[1])
                     self.assertIn("Cache Hit: 73.1%", lines[1])
                     if "rate_limits" in data:
-                        self.assertIn("5h[18%] -> [3h·09m]", lines[0])
-                        self.assertIn("7d[14%] -> [4d-3h·09m]", lines[0])
+                        self.assertIn("5h[82%] -> [3h·09m]", lines[0])
+                        self.assertIn("7d[86%] -> [4d-3h·09m]", lines[0])
                     else:
                         self.assertRegex(lines[0], r"5h\[.*?\] -> \[\]")
                         self.assertRegex(lines[0], r"7d\[.*?\] -> \[\]")
