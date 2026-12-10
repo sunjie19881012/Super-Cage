@@ -337,6 +337,7 @@ def history_summary(path):
 def discover(request):
     allowed = request["workspaces"]
     sessions = []
+    transition = client_runtime().get("bridge_transition", lambda state: {})
     configs = {str(config_directory(account)) for account in request["accounts"]}
     for state_path in ROOT.glob("*/state.json"):
         state = read_json(state_path, {})
@@ -371,12 +372,12 @@ def discover(request):
             clear_idle_approval(state)
             process = process_state(session_id)
             item = {"cli_id": session_id, "config": config_name, "connection": connection,
-                    "workspace": workspace, "title": title or "Claude Code", "updated_at": path.stat().st_mtime,
+                    "workspace": workspace, "title": title or "Claude Code", "updated_at": path.stat().st_mtime, "has_history": True,
                     "running": process["running"] or bool(live(state.get("pid")) and not state.get("closed")),
                     "claude_desktop": process["claude_desktop"],
                     "active": bool(live(state.get("pid")) and not state.get("closed") and (state.get("busy") or state.get("approvals")))}
             found.add(session_id)
-            sessions.append(item)
+            sessions.append(item | transition(state))
         for state_path in ROOT.glob("*/state.json"):
             state = read_json(state_path, {})
             session_id = state.get("cli_id")
@@ -388,7 +389,7 @@ def discover(request):
             item["running"] = item["running"] or process["running"]
             item["claude_desktop"] = process["claude_desktop"]
             item.pop("turns")
-            sessions.append(item)
+            sessions.append(item | transition(state))
     return sessions
 
 

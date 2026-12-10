@@ -190,6 +190,80 @@ func TestClearKeepsOneEntryThroughRestarts(t *testing.T) {
 	}
 }
 
+func TestBridgeStartNewConversationKeepsTheAuthorizedTerminal(t *testing.T) {
+	f := newClearFixture(t)
+	record := f.record(t)
+	original, fresh := record.CLIID, uuid.NewString()
+	old := f.item(original, f.connection, "原长会话", true)
+	old.HasHistory = true
+	record.BridgeOwner = uuid.NewString()
+	record.GuestConfig, record.GuestWorkspace = old.Config, old.Workspace
+	record.Title, record.BridgeAuto = old.Title, true
+	if err := writePrivate(mobileRecordPath(f.s.profile, f.id), record); err != nil {
+		t.Fatal(err)
+	}
+	f.observe(old)
+	f.list(t)
+
+	// The choice on Claude's resume prompt clears the live connection before
+	// the new transcript appears. The old transcript is still discoverable.
+	old.Running, old.Connection = false, ""
+	newPart := f.item(fresh, f.connection, untitledTitle, true)
+	f.observe(old, newPart)
+	if list := f.list(t); len(list) != 1 || !list[0].Running || f.record(t).Connection != f.connection ||
+		f.s.boundTerminal(f.record(t)) != f.terminal {
+		t.Fatalf("before the channel proved the switch, the original terminal was lost: %+v", list)
+	}
+	newPart.BridgeLaunchID, newPart.BridgeCleared = original, true
+	f.observe(old, newPart)
+	list := f.list(t)
+	got := f.record(t)
+	if len(list) != 1 || list[0].ID != f.id || !list[0].Running ||
+		got.CLIID != fresh || got.Resume || got.Title != old.Title ||
+		got.Connection != f.connection || f.s.boundTerminal(got) != f.terminal ||
+		got.BridgeOwner != record.BridgeOwner || !got.BridgeAuto ||
+		len(got.Cleared) != 1 || got.Cleared[0].CLIID != original {
+		t.Fatalf("the old session remained selected or the bridge changed: list=%+v record=%+v", list, got)
+	}
+
+	newPart.Title, newPart.HasHistory = clearedTitle, true
+	f.observe(newPart, old)
+	if list = f.list(t); len(list) != 1 || f.record(t).CLIID != fresh || !f.record(t).Resume {
+		t.Fatalf("the first transcript did not stay on the original entry: %+v", list)
+	}
+}
+
+func TestBridgeDoesNotFollowAClearFromAnotherLaunchOrWorkspace(t *testing.T) {
+	for _, change := range []string{"launch", "workspace", "config"} {
+		t.Run(change, func(t *testing.T) {
+			f := newClearFixture(t)
+			record := f.record(t)
+			old := f.item(record.CLIID, f.connection, "已授权会话", true)
+			record.BridgeOwner = uuid.NewString()
+			record.GuestConfig, record.GuestWorkspace = old.Config, old.Workspace
+			if err := writePrivate(mobileRecordPath(f.s.profile, f.id), record); err != nil {
+				t.Fatal(err)
+			}
+			child := f.item(uuid.NewString(), f.connection, clearedTitle, true)
+			child.BridgeLaunchID, child.BridgeCleared = record.CLIID, true
+			switch change {
+			case "launch":
+				child.BridgeLaunchID = uuid.NewString()
+			case "workspace":
+				child.Workspace += "/other"
+			case "config":
+				child.Config += "-other"
+			}
+			f.observe(old, child)
+			f.list(t)
+			if got := f.record(t); got.CLIID != record.CLIID || len(got.Cleared) != 0 ||
+				f.s.boundTerminal(got) != f.terminal {
+				t.Fatalf("unrelated conversation inherited Cage bridge authorization: %+v", got)
+			}
+		})
+	}
+}
+
 func TestResumeOfAnEarlierPartInTheSameTerminalMakesItCurrent(t *testing.T) {
 	f := newClearFixture(t)
 	a, b := f.record(t).CLIID, uuid.NewString()

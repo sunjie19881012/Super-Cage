@@ -108,6 +108,8 @@ type terminalConversation struct {
 	CanSend             bool         `json:"can_send"`
 	ChannelReady        bool         `json:"channel_ready"`
 	BridgeReady         bool         `json:"bridge_ready"`
+	BridgeLaunchID      string       `json:"bridge_launch_id"`
+	BridgeCleared       bool         `json:"bridge_cleared"`
 	HasHistory          bool         `json:"has_history"`
 	Running             bool         `json:"running"`
 	ClaudeDesktop       bool         `json:"claude_desktop"`
@@ -293,6 +295,12 @@ func (s *Server) discoverTerminalConversations(ctx context.Context, paths []stri
 		}
 	}
 	deferred := s.followClearedConversations(m, known, found)
+	waitingBridge := make(map[string]bool)
+	for _, owner := range deferred {
+		if owner.BridgeOwner != "" {
+			waitingBridge[owner.ID] = true
+		}
+	}
 	for _, item := range found {
 		var workspace, matched string
 		for guest, path := range workspaces {
@@ -307,13 +315,18 @@ func (s *Server) discoverTerminalConversations(ctx context.Context, paths []stri
 		if record != nil && record.CLIID != item.CLIID {
 			continue
 		}
-		if owner := deferred[item.CLIID]; owner != nil && record == nil {
+		if owner := deferred[item.CLIID]; owner != nil && (record == nil || owner.BridgeOwner != "") {
 			// The terminal's CLI has a new id without a transcript yet: no
 			// entry for it, and the entry it continues stays running.
 			running[owner.ID] = running[owner.ID] || item.Running
 			if item.Running && item.Connection != "" {
 				shared[owner.ID] = true
 			}
+			continue
+		}
+		if record != nil && waitingBridge[record.ID] && !item.Running {
+			// A closed observation of the old transcript must not clear the
+			// authorization and attachment on the still-running terminal.
 			continue
 		}
 		if record != nil && (record.Deleted || record.Archived) {
@@ -342,8 +355,9 @@ func (s *Server) discoverTerminalConversations(ctx context.Context, paths []stri
 		record.Workspace = workspace
 		record.Active = item.Active
 		record.RunningTasks = item.RunningTasks
+		record.Resume = record.Resume || item.HasHistory
 		title := clearedConversationTitle(item.Title)
-		if title == clearedTitle && record.Title != "" {
+		if (title == clearedTitle || item.BridgeCleared && title == untitledTitle) && record.Title != "" {
 			// The guest titles a conversation by its first command until a
 			// name is set; after /clear the entry keeps its previous title.
 			title = record.Title
@@ -437,8 +451,21 @@ func (s *Server) followClearedConversations(m *mobileCLIStore, known map[string]
 		if item.Connection == "" || owner == nil || owner.CLIID == item.CLIID || !validCLIUUID(item.CLIID) {
 			continue
 		}
-		if owner.BridgeOwner != "" {
-			continue
+		bridged := owner.BridgeOwner != ""
+		title := clearedConversationTitle(item.Title)
+		if bridged {
+			terminal := s.boundTerminal(owner)
+			if !item.Running || terminal != nil && terminal != s.terminals.forConversation(item.Connection) {
+				continue
+			}
+			part := known[item.CLIID]
+			clear := part == nil && (item.BridgeCleared || title == clearedTitle)
+			earlier := part == owner && owner.clearedPart(item.CLIID) != nil
+			if known[item.BridgeLaunchID] != owner || item.Config != owner.GuestConfig ||
+				item.Workspace != owner.GuestWorkspace || !clear && !earlier {
+				deferred[item.CLIID] = owner
+				continue
+			}
 		}
 		if sw := owner.Switch; sw != nil && sw.Phase != "completed" {
 			// An account handoff in progress decides this entry's id: a new id
@@ -457,7 +484,12 @@ func (s *Server) followClearedConversations(m *mobileCLIStore, known map[string]
 			}
 			continue
 		}
-		switch clearedConversationTitle(item.Title) {
+		// Claude's "Start a new conversation" runs /clear before there is
+		// necessarily a transcript. The verified launch is still attached.
+		if bridged && item.BridgeCleared {
+			title = clearedTitle
+		}
+		switch title {
 		case untitledTitle:
 			// Held back only while it has no history (the resident helper
 			// says so): an untitled conversation with some gets its own entry.
@@ -473,7 +505,7 @@ func (s *Server) followClearedConversations(m *mobileCLIStore, known map[string]
 				// first prompt: before that, the conversation is the source's.
 				owner.Cleared = append(owner.Cleared, clearedPart{CLIID: sw.Source.CLIID, ClearedAt: time.Now().UTC()})
 			}
-			owner.CLIID, owner.Resume = item.CLIID, true
+			owner.CLIID, owner.Resume = item.CLIID, !bridged || item.HasHistory
 			owner.changed()
 			if err := writePrivate(mobileRecordPath(s.profile, owner.ID), owner); err != nil {
 				// Unsaved, the link is retried by the next discovery.
@@ -591,7 +623,7 @@ func (s *Server) terminalConversationView(ctx context.Context, id string) (mobil
 		// The open terminal's own connection decides. A look can be paced
 		// away, and this view then clears the record's connection, perhaps
 		// after an earlier view saw the old id end: the next view asks again.
-		if record.BridgeOwner == "" && (open && bound != "" || record.Connection != "" && s.terminals.forConversation(record.Connection) != nil || terminal != nil && terminal.ownsConversation()) {
+		if open && bound != "" || record.Connection != "" && s.terminals.forConversation(record.Connection) != nil || terminal != nil && terminal.ownsConversation() {
 			s.followConversationID()
 		}
 	}

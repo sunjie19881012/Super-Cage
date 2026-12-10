@@ -451,6 +451,84 @@ class ChannelTests(unittest.TestCase):
         run("Stop")
         self.assertIsNone(run("PreToolUse", "Edit"))
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux Claude session switches")
+    def test_bridge_follows_local_session_switches_in_the_same_claude_process(self):
+        runtime = channel.client_runtime()
+        bridge = runtime["bridge_follow_session"].__globals__
+        connection = str(uuid.uuid4())
+        pid, launcher_start = 17, 100
+        request = {"id": connection, "session_id": self.session, "prefix": ["claude"], "bridge_read": True}
+
+        def hook(event, session, mode, **extra):
+            payload = {"hook_event_name": event, "session_id": session, "cwd": self.project,
+                       "permission_mode": mode, **extra}
+            with patch.object(channel.sys, "stdin", io.StringIO(json.dumps(payload))):
+                return channel.hook(connection)
+
+        for launch_mode, mode in (("auto", "auto"), ("manual", "default")):
+            with self.subTest(launch_mode=launch_mode), patch.object(channel.os, "execvpe"), patch.dict(bridge, {
+                    "proc_identity": lambda process: {pid: (1, launcher_start), 40: (pid, 110), 41: (40, 111)}.get(process),
+                    "claude_manual_policy": lambda: True, "bridge_process_ready": lambda _: True}):
+                connection = str(uuid.uuid4())
+                other = str(uuid.uuid4())
+                channel.launch({**request, "id": connection, "permission_mode": launch_mode})
+                with channel.state_file(connection) as state:
+                    state.update(pid=pid, bridge_start=launcher_start, channel_pid=19, workspace=self.project)
+                with patch.object(channel.os, "getppid", return_value=41), patch.object(channel, "live", return_value=True):
+                    self.assertEqual(hook("SessionStart", self.session, mode, source="startup"), {})
+                    self.assertTrue(channel.bridge_ready(channel.read_json(self.root / connection / "state.json")))
+                    self.assertEqual(hook("SessionEnd", self.session, None, reason="clear"), {})
+                    self.assertEqual(hook("SessionStart", other, None, source="clear"), {})
+                    with patch.object(channel, "running_sessions", return_value=[]):
+                        observed = [item for item in channel.discover({"workspaces": [self.project], "accounts": ["default"]})
+                                    if item["cli_id"] == other]
+                    self.assertEqual(len(observed), 1)
+                    self.assertEqual(observed[0]["cli_id"], other)
+                    self.assertEqual(observed[0]["bridge_launch_id"], self.session)
+                    self.assertTrue(observed[0]["bridge_cleared"])
+                    self.assertFalse(observed[0]["has_history"])
+                    self.assertEqual(hook("UserPromptSubmit", other, mode, prompt="切换后继续"), {})
+                    self.assertEqual(hook("PreToolUse", other, mode, tool_name="mcp__native-bridge__bridge_read")
+                                     ["hookSpecificOutput"]["permissionDecision"], "allow")
+                    hook("SessionEnd", self.session, None, reason="clear")  # stale callback
+                    state = channel.read_json(self.root / connection / "state.json")
+                    self.assertEqual(state["bridge_launch_cli_id"], self.session)
+                    self.assertEqual(state["bridge_cli_id"], other)
+                    self.assertEqual(state["cli_id"], other)
+                    self.assertTrue(channel.bridge_ready(state))
+                    self.assertEqual(hook("SessionStart", self.session, mode, source="resume"), {})
+                    self.assertEqual(hook("UserPromptSubmit", self.session, mode, prompt="/not-a-test-command"), {})
+                    self.assertTrue(channel.bridge_ready(channel.read_json(self.root / connection / "state.json")))
+                    self.assertEqual(hook("UserPromptSubmit", self.session, "bypassPermissions")["decision"], "block")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux Claude session switches")
+    def test_bridge_rejects_a_session_switch_without_the_original_process_and_workspace(self):
+        connection = str(uuid.uuid4())
+        new_id = str(uuid.uuid4())
+        runtime = channel.client_runtime()
+        bridge = runtime["bridge_follow_session"].__globals__
+        with channel.state_file(connection) as state:
+            state.update(bridge_manual=True, bridge_auto=True, bridge_started=True, cli_id=self.session,
+                         bridge_cli_id=self.session, pid=17, bridge_start=100, workspace=self.project)
+        payload = {"hook_event_name": "SessionStart", "session_id": new_id, "cwd": self.project,
+                   "source": "clear", "permission_mode": "auto"}
+        for attrs, caller, start in (({}, 22, 100), ({}, 40, 99),
+                                     ({"source": "startup"}, 40, 100), ({"cwd": self.home}, 40, 100)):
+            with self.subTest(attrs=attrs, caller=caller, start=start), patch.dict(bridge, {
+                    "proc_identity": lambda process: {17: (1, start), 40: (17, 102)}.get(process)}), \
+                    patch.object(channel.os, "getppid", return_value=caller):
+                event = {**payload, **attrs}
+                if isinstance(event["cwd"], Path):
+                    event["cwd"] = str(event["cwd"])
+                with patch.object(channel.sys, "stdin", io.StringIO(json.dumps(event))):
+                    self.assertEqual(channel.hook(connection), {"continue": True})
+                with patch.object(channel.sys, "stdin", io.StringIO(json.dumps({**event, "hook_event_name": "UserPromptSubmit"}))):
+                    self.assertEqual(channel.hook(connection)["decision"], "block")
+                state = channel.read_json(self.root / connection / "state.json")
+                self.assertNotIn("bridge_launch_cli_id", state)
+                self.assertEqual(state["cli_id"], self.session)
+                self.assertTrue(state["bridge_started"])
+
     @unittest.skipIf(os.name == "nt", "POSIX guest launcher")
     def test_bound_default_launch_uses_the_claude_login_shell_config(self):
         channel.client_runtime()
@@ -550,6 +628,14 @@ class ChannelTests(unittest.TestCase):
             args = [*facts, launcher, self.session]
             cmdline.write_bytes(os.fsencode("\0".join(args) + "\0"))
             self.assertTrue(runtime["bridge_process_ready"](state, proc))
+            new_id = str(uuid.uuid4())
+            rotated = {**state, "bridge_launch_cli_id": self.session, "bridge_cli_id": new_id}
+            self.assertFalse(runtime["bridge_process_ready"](rotated, proc))
+            running = config / "sessions" / f"{pid}.json"
+            channel.save(running, {"pid": pid, "sessionId": new_id, "version": "2.1.337"})
+            self.assertTrue(runtime["bridge_process_ready"](rotated, proc))
+            self.assertFalse(runtime["bridge_process_ready"](state, proc))
+            channel.save(running, {"pid": pid, "sessionId": self.session, "version": "2.1.337"})
             self.assertFalse(runtime["bridge_process_ready"]({**state, "bridge_start": 99}, proc))
             self.assertFalse(runtime["bridge_process_ready"]({**state, "bridge_channel_start": 101}, proc))
             self.assertFalse(runtime["bridge_process_ready"]({**state, "bridge_cli_id": str(uuid.uuid4())}, proc))

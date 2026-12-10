@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 from urllib.parse import urlsplit
+from uuid import UUID
 
 try:
     import tomllib
@@ -197,7 +198,42 @@ def proc_identity(pid, proc=Path("/proc")):
 def bridge_launch_record(connection):
     identity = proc_identity(os.getpid())
     return dict(bridge_connection=connection, bridge_start=identity[1] if identity else None,
-                bridge_started=False, bridge_external_auto=True)
+                bridge_launch_cli_id=None, bridge_cleared=False, bridge_started=False, bridge_external_auto=True)
+
+
+def bridge_follow_session(state, payload, session):
+    # The CLI can switch transcripts without changing its process or MCP
+    # connection. Only that same launch may move the authorized session.
+    workspace = payload.get("cwd")
+    if (sys.platform != "linux" or payload.get("source") not in ("clear", "resume")
+            or state.get("account_switch") or not isinstance(workspace, str)
+            or not workspace or not state.get("workspace")
+            or Path(workspace).resolve() != Path(state["workspace"]).resolve()):
+        return False
+    try:
+        if str(UUID(session)) != session:
+            return False
+    except (ValueError, TypeError, AttributeError):
+        return False
+    launch_pid = state.get("pid")
+    launch = proc_identity(launch_pid)
+    if not launch or launch[1] != state.get("bridge_start"):
+        return False
+    parent = os.getppid()
+    for _ in range(16):
+        if parent == launch_pid:
+            break
+        identity = proc_identity(parent)
+        if not identity:
+            return False
+        parent = identity[0]
+    else:
+        return False
+    state["bridge_launch_cli_id"] = state.get("bridge_launch_cli_id") or state["bridge_cli_id"]
+    state.update(bridge_cli_id=session, bridge_cleared=payload["source"] == "clear", bridge_started=False, busy=False,
+                 approvals=[], pending_send=None, display=None, bridge_external=False)
+    state.pop("denied_at", None)
+    return True
 
 
 def bridge_process_ready(state, proc=Path("/proc")):
@@ -219,11 +255,11 @@ def bridge_process_ready(state, proc=Path("/proc")):
         auto = state.get("bridge_auto") is True
         if not binary or not (process / "exe").samefile(binary) or not controlled_bridge_arguments(args[1:], auto):
             return False
-        session = state["bridge_cli_id"]
+        launch_session = state.get("bridge_launch_cli_id") or state["bridge_cli_id"]
         connection = state["bridge_connection"]
         folder = Path.home() / ".local/share/cage/cli-channels" / connection
         settings = folder / "settings.json"
-        if (cli_option_values(args, "--session-id") + cli_option_values(args, "--resume") != [session]
+        if (cli_option_values(args, "--session-id") + cli_option_values(args, "--resume") != [launch_session]
                 or not cli_option_file(args, "--settings", settings)
                 or not cli_option_file(args, "--mcp-config", folder / "mcp.json")
                 or cli_option_values(args, "--dangerously-load-development-channels") != ["server:" + connection]):
@@ -236,7 +272,7 @@ def bridge_process_ready(state, proc=Path("/proc")):
             return False
         running = json.loads((Path(state["config"]) / "sessions" / f"{pid}.json").read_bytes())
         version = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", running.get("version", ""))
-        return (running.get("pid") == pid and running.get("sessionId") == session
+        return (running.get("pid") == pid and running.get("sessionId") == state["bridge_cli_id"]
                 and version is not None and tuple(map(int, version.groups())) >= (2, 1, 337))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
         return False
@@ -255,25 +291,41 @@ def bridge_runtime_ready(state, live):
             and claude_manual_policy() and bridge_process_ready(state))
 
 
+def bridge_transition(state):
+    # Discovery may follow a cleared session before its first prompt reports a
+    # permission mode. Sending still needs the full runtime readiness check.
+    launch = state.get("bridge_launch_cli_id")
+    if (launch and state.get("bridge_started") is True and state.get("pid") and state.get("channel_pid")
+            and state.get("cli_id") == state.get("bridge_cli_id") and not state.get("closed")
+            and bridge_process_ready(state)):
+        return {"bridge_launch_id": launch, "bridge_cleared": state.get("bridge_cleared") is True}
+    return {}
+
+
 def bridge_permission_decision(state, payload, event):
     mode = payload.get("permission_mode")
-    matches = payload.get("session_id") == state.get("bridge_cli_id")
+    session = payload.get("session_id")
+    matches = session == state.get("bridge_cli_id")
     if event == "SessionStart":
-        state["bridge_started"] = matches
+        matches = matches or bridge_follow_session(state, payload, session)
+        if matches:
+            state["bridge_started"] = True
     if not matches or event in ("UserPromptSubmit", "PreToolUse") and not mode:
         mode = "unverified"
-    if mode:
+    if matches and mode:
         state["permission_mode"] = mode
     if mode == "default" or (mode == "auto" and state.get("bridge_auto") is True):
         return None
     reason = ("此桥接会话需要 Cage 授权的 Auto 或手动审批模式。" if state.get("bridge_auto")
               else "此桥接会话需要 Claude 手动审批模式。")
     if event == "UserPromptSubmit":
-        state.pop("pending_send", None)
+        if matches:
+            state.pop("pending_send", None)
         return {"decision": "block", "reason": reason}
     if event == "PreToolUse":
         return {"hookSpecificOutput": {"hookEventName": event, "permissionDecision": "deny", "permissionDecisionReason": reason}}
-    return None
+    # Stale lifecycle hooks must not move the channel back or close its new session.
+    return None if matches else {"continue": True}
 
 
 BRIDGE_QUERY_TOOLS = tuple("mcp__native-bridge__bridge_" + name for name in ("list", "status", "read"))
