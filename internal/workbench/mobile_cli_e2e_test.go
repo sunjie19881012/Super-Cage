@@ -38,6 +38,21 @@ func mobileTestSSH(t *testing.T, s *Server, home string, env []string) {
 	mobileTestSSHRewrite(t, s, home, env, nil)
 }
 
+func mobileTestCLIAccountSSH(t *testing.T, s *Server, home string, env []string, helper string) {
+	t.Helper()
+	mobileTestSSHRewrite(t, s, home, env, func(command string) string {
+		if !strings.Contains(command, "/cli-channel-code/launch") {
+			return strings.ReplaceAll(command, "/usr/local/bin/cage-claude-account", helper)
+		}
+		const rewrite = `import json,sys
+request=json.load(sys.stdin)
+request["prefix"]=[sys.argv[1] if arg=="/usr/local/bin/cage-claude-account" else arg for arg in request["prefix"]]
+json.dump(request,sys.stdout)
+`
+		return shellescape.QuoteCommand([]string{"python3", "-I", "-c", rewrite, helper}) + " | " + command
+	})
+}
+
 func mobileTestSSHRewrite(t *testing.T, s *Server, home string, env []string, rewrite func(string) string) {
 	t.Helper()
 	public, private, err := ed25519.GenerateKey(rand.Reader)

@@ -17,7 +17,6 @@ import (
 	"al.essio.dev/pkg/shellescape"
 	"github.com/google/uuid"
 	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/ulikunitz/xz/lzma"
 )
 
 //go:embed cli_channel.py
@@ -29,7 +28,7 @@ var cliResumePrompt string
 //go:embed claude_account_resume.md
 var claudeAccountResumePrompt string
 
-// cliChannelInstalled is the helper as the bootstrap installs it in the guest.
+// cliChannelInstalled is the source verified by the resident session helper.
 var cliChannelInstalled = func() string {
 	var helper strings.Builder
 	for _, line := range strings.Split(cliChannelHelper, "\n") {
@@ -43,33 +42,13 @@ var cliChannelInstalled = func() string {
 // cliChannelVersion names the installed helper files.
 var cliChannelVersion = fmt.Sprintf("%x", sha256.Sum256([]byte(cliChannelHelper+cliResumePrompt+claudeAccountResumePrompt)))
 
-var cliChannelEncoded = func() string {
-	bundle := []byte(strings.Join([]string{cliChannelInstalled, cliResumePrompt, claudeAccountResumePrompt}, "\x00"))
-	// Pack common source tokens before LZMA. The marker bytes are invalid in UTF-8.
-	bundle = bytes.ReplaceAll(bundle, []byte("    "), []byte{0xff})
-	bundle = bytes.ReplaceAll(bundle, []byte("state"), []byte{0xfe})
-	var compressed bytes.Buffer
-	config := lzma.WriterConfig{
-		Properties: &lzma.Properties{LC: 3},
-		DictCap:    128 << 10,
-		BufSize:    64 << 10,
-		Size:       int64(len(bundle)),
-	}
-	writer, err := config.NewWriter(&compressed)
-	if err != nil {
-		panic(err)
-	}
-	if _, err := writer.Write(bundle); err != nil {
-		panic(err)
-	}
-	if err := writer.Close(); err != nil {
-		panic(err)
-	}
-	return cliTransport85(compressed.Bytes())
-}()
+var cliChannelSpec = newGuestScriptBundle(".local/share/cage/cli-channel-code", cliChannelVersion, 0600, ".py", []guestScriptFile{
+	{suffix: ".resume.md", content: []byte(cliResumePrompt)},
+	{suffix: ".account-resume.md", content: []byte(claudeAccountResumePrompt)},
+	{suffix: ".py", content: []byte(cliChannelInstalled)},
+})
 
-// Python's RFC 1924 base85 alphabet has no single quote. It fits the compressed
-// helper within Windows' command limit without expanding shell quoting.
+// Python's RFC 1924 base85 alphabet avoids quotes in the packed helper.
 func cliTransport85(data []byte) string {
 	const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~"
 	var out strings.Builder
@@ -126,22 +105,36 @@ type terminalConversation struct {
 }
 
 func cliChannelCommand(mode, argument string) string {
-	// Versioned helpers let an open terminal keep its original protocol while a
-	// rebuilt host begins new sessions. No account configuration is overwritten.
-	bootstrap := fmt.Sprintf(`import base64,lzma,os,pathlib,sys,tempfile
-d=pathlib.Path.home()/".local/share/cage/cli-channel-code"
-d.mkdir(parents=True,exist_ok=True,mode=0o700)
-n="%s"
-a=lzma.decompress(base64.b85decode("%s")).replace(b"\xff",b"    ").replace(b"\xfe",b"state").decode().split("\0")
-for s,v in zip((".py",".resume.md",".account-resume.md"),a):
- p=d/(n+s)
- if not p.exists():
-  with tempfile.NamedTemporaryFile(dir=d,delete=False) as f:
-   f.write(v.encode())
-  os.replace(f.name,p)
-os.execv(exe:=sys.executable,[exe,"-I",str(d/(n+".py")),*sys.argv[1:]])
-`, cliChannelVersion, cliChannelEncoded)
-	return shellescape.QuoteCommand([]string{"python3", "-I", "-c", bootstrap, mode, argument})
+	return cliChannelSpec.shellCommand("python3", mode, argument)
+}
+
+const cliStageLaunch = `import os,pathlib,shutil,sys,tempfile,time
+os.umask(0o077)
+root=pathlib.Path.home()/".local/share/cage/cli-channel-code/launch"
+root.mkdir(exist_ok=True,mode=0o700)
+for p in root.glob("*.json"):
+ try:
+  if p.stat().st_mtime < time.time()-3600:
+   p.unlink()
+ except FileNotFoundError:
+  pass
+with tempfile.NamedTemporaryFile(dir=root,delete=False) as f:
+ shutil.copyfileobj(sys.stdin.buffer,f)
+os.replace(f.name,root/(sys.argv[1]+".json"))
+`
+
+func (s *Server) stageCLIChannel(ctx context.Context, connection string, payload []byte) error {
+	if err := s.ensureGuestScript(ctx, cliChannelSpec, "python3"); err != nil {
+		return err
+	}
+	command := "exec " + shellescape.QuoteCommand([]string{"python3", "-I", "-c", cliStageLaunch, connection})
+	cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
+	cmd.Stdin = bytes.NewReader(payload)
+	cmd.WaitDelay = 2 * time.Second
+	if err := cmd.Run(); err != nil {
+		return errors.New("无法向客机写入 Claude 会话启动配置，请重试")
+	}
+	return nil
 }
 
 func (s *Server) runCLIChannel(ctx context.Context, mode string, input any, output any) error {
@@ -153,17 +146,26 @@ func (s *Server) runCLIChannel(ctx context.Context, mode string, input any, outp
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	stop := context.AfterFunc(epoch, cancel)
 	defer func() { stop(); cancel() }()
+	if holdExpired(ctx) {
+		return context.Cause(ctx)
+	}
 	if s.windowsGuest != nil {
 		return s.windowsCLIRequest(ctx, map[string]any{"action": "channel", "mode": mode, "input": input}, output)
 	}
 	if s.residentCLIChannel(ctx, mode, input, output) {
 		return nil
 	}
-	if err := s.runGuestHelper(ctx, started, "cli-channel", mode, s.cliHelperCommand(mode, "-"), input, output); err != nil {
-		return err
+	if s.macosGuest != nil {
+		return s.runGuestHelper(ctx, started, "cli-channel", mode, s.cliHelperCommand(mode, "-"), input, output)
 	}
-	s.cliDiscovery.helperInstalled(s)
-	return nil
+	loginScript := guestLoginScript(cliChannelSpec.guardedShellBody("python3", mode, "-"))
+	err := s.runWithGuestScript(ctx, cliChannelSpec, "python3", func() (int, error) {
+		return s.runGuestHelperLoginScript(ctx, started, "cli-channel", mode, loginScript, input, output)
+	})
+	if err == nil {
+		s.cliDiscovery.helperInstalled(s)
+	}
+	return err
 }
 
 // guestLoginScript runs body from the guest's login shell with the login
@@ -865,6 +867,7 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 	if _, err := m.create(s.profile, workspace, id); err != nil {
 		return "", nil, err
 	}
+	lifetime := s.lifetimeContext()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	record, err := m.record(s.profile, id)
@@ -1001,15 +1004,19 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 		}
 		return string(data), record, nil
 	}
-	// Only status 1: what every refusal gives (the CLI, the account wrapper, the
-	// helper); a CLI ended by a signal (a hand-over: 143) or left (0) says nothing.
-	body := s.cliHelperCommand("launch", string(data)) + "; [ $? -ne 1 ] || printf '\\n%s\\n' " + shellescape.Quote(terminalLaunchFailed) + "; exec bash -i"
 	root := s.cliWorkspace(workspace)
 	directory := record.GuestWorkspace
 	if directory == "" {
 		directory = root
 	}
 	record.GuestWorkspace = directory
+	if s.macosGuest == nil {
+		ctx, cancel := context.WithTimeout(lifetime, 8*time.Second)
+		defer cancel()
+		if err := s.stageCLIChannel(ctx, record.Connection, data); err != nil {
+			return "", nil, err
+		}
+	}
 	if err := writePrivate(mobileRecordPath(s.profile, id), record); err != nil {
 		return "", nil, err
 	}
@@ -1019,6 +1026,8 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 		}
 		return s.macOSClaudeLaunch(workspace, string(data)), record, nil
 	}
+	// A signal (143) or a normal exit (0) leaves an interactive terminal.
+	body := s.cliHelperCommand("launch-file", record.Connection) + "; [ $? -ne 1 ] || printf '\\n%s\\n' " + shellescape.Quote(terminalLaunchFailed) + "; exec bash -i"
 	script := terminalDirectory(directory, root) + " && exec env TERM=xterm-256color COLORTERM=truecolor CAGE_WORKBENCH=1 bash -lic " + shellescape.Quote(body)
 	return script, record, nil
 }

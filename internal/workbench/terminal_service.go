@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -666,9 +667,9 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 	// Login works even when the last project is disconnected or has moved.
 	// It always runs from the guest home, without loading project settings.
 	workspace := s.workspace()
-	bridgeWorkspace := ""
+	var bridgeWorkspaces []string
 	if input.Kind == "claude" && input.bridgeProjectDefault && command == "claude" {
-		bridgeWorkspace = s.bridgeNativeMCPWorkspace()
+		bridgeWorkspaces = s.bridgeNativeMCPWorkspaces()
 	}
 	var err error
 	var selection claudeSelection
@@ -682,7 +683,7 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 			var connect func() error
 			if workspace, connect, err = s.prepareProject(input.Workspace, false); err == nil {
 				selection, err = connectAndSelect(connect, func() (claudeSelection, error) {
-					if bridgeWorkspace != "" && workspace == bridgeWorkspace || sharedRecord != nil && sharedRecord.BridgeOwner != "" {
+					if slices.Contains(bridgeWorkspaces, workspace) || sharedRecord != nil && sharedRecord.BridgeOwner != "" {
 						return s.selectClaudeAccount(input.ClaudeAccountID, false, workspace)
 					}
 					return s.selectTerminalClaudeAccount(command, input.ClaudeAccountID, false, workspace)
@@ -696,7 +697,7 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 			return nil, err
 		}
 	}
-	projectBridge := bridgeWorkspace != "" && workspace == bridgeWorkspace
+	projectBridge := slices.Contains(bridgeWorkspaces, workspace)
 	herdrTakeover := s.shouldTakeoverWithHerdr()
 	if projectBridge || sharedRecord != nil && sharedRecord.BridgeOwner != "" {
 		herdrTakeover = false

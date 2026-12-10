@@ -272,18 +272,26 @@ func TestBridgeDispatchAutoPersistsPerSession(t *testing.T) {
 	}
 }
 
-func TestBridgeLaunchMCPUsesOnlyPrivateApprovalForTheSameWorkspace(t *testing.T) {
+func TestBridgeLaunchMCPLoadsEachRegisteredProjectManifest(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("WSL MCP settings are supported on Linux")
 	}
 	s, _, workspace := metadataFixture(t)
 	proof := "fixture-origin"
-	if err := os.WriteFile(filepath.Join(s.profile, bridgeNativeWorkspace), []byte(workspace+"\n"), 0600); err != nil {
+	second := t.TempDir()
+	unregistered := t.TempDir()
+	if err := os.WriteFile(filepath.Join(s.profile, bridgeNativeWorkspace),
+		[]byte(workspace+"\r\n"+second+"\n"+workspace+"\nrelative\n"), 0600); err != nil {
 		t.Fatal(err)
+	}
+	if projects := s.bridgeNativeMCPWorkspaces(); len(projects) != 2 {
+		t.Fatalf("registered projects were not normalized: %v", projects)
 	}
 	path := filepath.Join(s.profile, bridgeWorkspaceMCPFile)
 	servers := map[string]any{
 		"ragflow":       map[string]string{"type": "http", "url": "http://127.0.0.1/mcp"},
+		"memos":         map[string]string{"type": "sse", "url": "http://127.0.0.1/events"},
+		"context7":      map[string]string{"command": "node"},
 		"aseprite":      map[string]string{"type": "stdio", "command": "ssh"},
 		"native-bridge": map[string]string{"type": "stdio", "command": "unexpected"},
 		"NATIVE_BRIDGE": map[string]string{"type": "stdio", "command": "unexpected"},
@@ -306,9 +314,6 @@ func TestBridgeLaunchMCPUsesOnlyPrivateApprovalForTheSameWorkspace(t *testing.T)
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(workspace, ".mcp.json"), []byte(`{"mcpServers":{"untrusted":{"command":"sh"}}}`), 0600); err != nil {
-		t.Fatal(err)
-	}
 	for _, tc := range []struct {
 		project string
 		mode    os.FileMode
@@ -323,9 +328,24 @@ func TestBridgeLaunchMCPUsesOnlyPrivateApprovalForTheSameWorkspace(t *testing.T)
 	}
 	writeManifest(workspace, 0600)
 	got := s.bridgeLaunchMCP(workspace, proof)
-	if len(got) != 3 || got["ragflow"] == nil || got["aseprite"] == nil ||
+	if len(got) != 5 || got["ragflow"] == nil || got["aseprite"] == nil || got["memos"] == nil || got["context7"] == nil ||
 		got["native-bridge"].(map[string]any)["command"] != "/usr/bin/python3" {
-		t.Fatalf("unexpected MCP selection: %v", got)
+		t.Fatalf("unexpected legacy MCP selection: %v", got)
+	}
+	for _, project := range []string{workspace, second, unregistered} {
+		if err := writePrivate(filepath.Join(project, ".mcp.json"), map[string]any{
+			"mcpServers": map[string]any{"project-tool": map[string]string{"command": "node"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, project := range []string{workspace, second} {
+		if got := s.bridgeLaunchMCP(project, proof); len(got) != 2 || got["project-tool"] == nil {
+			t.Fatalf("project configuration did not take precedence: %v", got)
+		}
+	}
+	if got := s.bridgeLaunchMCP(unregistered, proof); got != nil {
+		t.Fatal("an unregistered workspace received project MCP servers")
 	}
 	if s.bridgeLaunchMCP(workspace, "") != nil {
 		t.Fatal("unsigned session received approved MCP servers")

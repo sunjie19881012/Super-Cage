@@ -47,9 +47,9 @@ func TestCLIChannelProtocol(t *testing.T) {
 func TestCLIChannelCommandFitsWindows(t *testing.T) {
 	// Leave room in CreateProcessW's 32767 UTF-16 limit for SSH paths and the
 	// login-shell quoting around this command.
-	command := cliChannelCommand("launch", `{"id":"`+uuid.NewString()+`","prefix":["claude"]}`)
-	t.Logf("embedded command: %d UTF-16 units", len(utf16.Encode([]rune(command))))
-	if size := len(utf16.Encode([]rune(command))); size > 16000 {
+	command := guestLoginCommand(cliChannelCommand("launch-file", uuid.NewString()))
+	t.Logf("launch command: %d UTF-16 units", len(utf16.Encode([]rune(command))))
+	if size := len(utf16.Encode([]rune(command))); size > 2000 {
 		t.Fatalf("channel command uses %d UTF-16 units", size)
 	}
 }

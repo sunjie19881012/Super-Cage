@@ -36,6 +36,11 @@ jobs:
           node scripts/check-version.mjs
       - name: Script tests
         run: node --test scripts/release-version.test.mjs scripts/release/release-tool.test.mjs scripts/release/sign-windows.test.mjs scripts/esigner.test.mjs scripts/fetch-build-artifact.test.mjs scripts/windows-native-bridge.test.mjs
+      - name: Linux Claude status line
+        run: |
+          npm install --prefix "$RUNNER_TEMP/cage-statusline" --ignore-scripts --no-save --no-audit --no-fund ccstatusline@2.2.34
+          export CAGE_CCSTATUSLINE_ENTRY="$RUNNER_TEMP/cage-statusline/node_modules/ccstatusline/dist/ccstatusline.js"
+          python3 scripts/guest-os/tests/ccstatusline.test.py
       - name: Guest creation preference contracts
         run: |
           node scripts/guest-os/tests/browser-profile.test.mjs

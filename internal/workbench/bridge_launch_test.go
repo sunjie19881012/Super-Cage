@@ -49,7 +49,15 @@ func TestBridgeLaunchReopenAndRecover(t *testing.T) {
 			const guest = `import json, os, sys, time
 from pathlib import Path
 mode, arg = sys.argv[1:3]
-data = json.loads(arg) if arg != "-" else json.load(sys.stdin)
+if mode == "launch-file":
+    ticket = Path(__file__).parent / "launch" / (arg + ".json")
+    assert ticket.stat().st_mode & 0o777 == 0o600
+    data = json.loads(ticket.read_text())
+    assert data["id"] == arg
+    ticket.unlink()
+    mode = "launch"
+else:
+    data = json.loads(arg) if arg != "-" else json.load(sys.stdin)
 record = Path.home() / "launch.json"
 started = record.is_file()
 case = os.environ["BRIDGE_TEST_CASE"]
@@ -131,13 +139,13 @@ elif mode == "rpc":
 					t.Fatal(err)
 				}
 				servers := map[string]map[string]string{
-					"aseprite": {"type": "stdio", "command": "/usr/bin/fixture"},
-					"ragflow":  {"type": "http", "url": "http://127.0.0.1/ragflow"},
+					"aseprite": {"command": "/usr/bin/fixture"},
+					"ragflow":  {"type": "sse", "url": "http://127.0.0.1/ragflow"},
 					"memos":    {"type": "http", "url": "http://127.0.0.1/memos"},
 					"context7": {"type": "http", "url": "http://127.0.0.1/context7"},
 				}
-				if err := writePrivate(filepath.Join(s.profile, bridgeWorkspaceMCPFile), map[string]any{
-					"workspace": project, "mcpServers": servers,
+				if err := writePrivate(filepath.Join(project, ".mcp.json"), map[string]any{
+					"mcpServers": servers,
 				}); err != nil {
 					t.Fatal(err)
 				}

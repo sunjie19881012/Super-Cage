@@ -1134,8 +1134,10 @@ function App() {
       },
     });
   };
+  const dispatchWorkspaces = status?.bridge_dispatch_workspaces ??
+    (status?.bridge_dispatch_workspace ? [status.bridge_dispatch_workspace] : []);
   const canEnableSessionDispatch = (tab) => Boolean(tab?.cli_session_id && !tab.bridge_dispatch &&
-    tab.workspace === status?.bridge_dispatch_workspace && !isCodexTab(tab) && !isCodexSession(tab.historySession));
+    dispatchWorkspaces.includes(tab.workspace) && !isCodexTab(tab) && !isCodexSession(tab.historySession));
   const archiveSession = async (session, anchor, closing = false) => {
     await confirm({...archiveCopy(session, { closing }), pendingLabel:"正在归档…", anchor,
       submit: async () => {
@@ -1198,7 +1200,7 @@ function App() {
   };
   const terminalMenuAt = (location) => terminalChoice?.anchor?.dataset.terminalLocation === location && (
     <TerminalMenu choice={terminalChoice} busy={busy} codex={codexUI.menu} codexLabel={codexMenuLabel(sessionCapabilities)}
-      dispatch={terminalChoice.path === status?.bridge_dispatch_workspace}
+      dispatch={dispatchWorkspaces.includes(terminalChoice.path)}
       agents={agentCatalog.agents}
       herdr={herdr}
       magpie={magpie}

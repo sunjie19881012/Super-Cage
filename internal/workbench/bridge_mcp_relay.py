@@ -124,9 +124,15 @@ class Relay:
                 message = json.loads(frame)
                 if self.peer is not peer:
                     return
+                lost_initialization = False
                 for response in requests(message):
-                    peer.pending.pop(request_id(response), None)
+                    pending = peer.pending.pop(request_id(response), None)
+                    error = response.get("error") if isinstance(response, dict) else None
+                    if pending is not None and isinstance(error, dict) and error.get("code") == -32002:
+                        lost_initialization = True
                 output(message)
+                if lost_initialization:
+                    return
         except (OSError, ValueError):
             pass
         finally:
@@ -138,20 +144,29 @@ class Relay:
             output({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}})
             return
 
-        if isinstance(message, dict) and message.get("method") == "notifications/initialized":
+        if self.initialize is not None and isinstance(message, dict) and message.get("method") == "notifications/initialized":
             self.initialized = message
         ids = [request_id(request) for request in requests(message)]
         ids = [value for value in ids if value is not None]
+        first_initialize = message if isinstance(message, dict) and message.get("method") == "initialize" else None
+        if first_initialize is None and self.initialized is None:
+            unavailable(message, sent=False)
+            return
         peer = self.peer
         if peer is None:
             if not ids:
                 return
-            first_initialize = message if isinstance(message, dict) and message.get("method") == "initialize" else None
-            try:
-                peer = await self.connect(first_initialize)
-            except OSError as error:
-                print(f"native-bridge SSH could not start ({type(error).__name__})", file=sys.stderr)
-                peer = None
+            if self.initialize is None and first_initialize is None:
+                unavailable(message, sent=False)
+                return
+            # Negotiation can be retried safely. Never retry a forwarded tool call.
+            for _ in range(2 if first_initialize is not None else 1):
+                try:
+                    peer = await self.connect(first_initialize)
+                except OSError as error:
+                    print(f"native-bridge SSH could not start ({type(error).__name__})", file=sys.stderr)
+                if peer is not None:
+                    break
             if peer is None:
                 unavailable(message, sent=False)
                 return

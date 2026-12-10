@@ -17,7 +17,7 @@ from pathlib import Path
 assert sys.stdin.readline().strip() == "CAGE-ORIGIN fixture-origin"
 assert "CAGE_BRIDGE_ORIGIN" not in os.environ
 trace_path = Path(sys.argv[1])
-was_connected = bool(trace_path.stat().st_size)
+handshakes = trace_path.read_text().count("initialize ")
 with trace_path.open("a") as trace:
     initialized = False
     for frame in sys.stdin:
@@ -27,7 +27,7 @@ with trace_path.open("a") as trace:
         trace.write(method + " " + args.get("name", "") + "\\n")
         trace.flush()
         if method == "initialize":
-            if not was_connected and os.environ.get("FIXTURE_DROP_FIRST_HANDSHAKE") == "1":
+            if handshakes < int(os.environ.get("FIXTURE_DROP_HANDSHAKES", "0")):
                 break
             result = {"protocolVersion": "2025-11-25"}
         elif method == "notifications/initialized":
@@ -35,6 +35,9 @@ with trace_path.open("a") as trace:
             continue
         elif args.get("name") == "write":
             break
+        elif args.get("name") == "lost":
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32002}}), flush=True)
+            continue
         else:
             assert initialized
             result = {"ok": True}
@@ -97,14 +100,37 @@ class BridgeMCPRelayTest(unittest.IsolatedAsyncioTestCase):
         ])
 
     async def test_initial_ssh_failure_reports_error_and_can_initialize_again(self):
-        await self.start_relay(FIXTURE_DROP_FIRST_HANDSHAKE="1")
+        await self.start_relay(FIXTURE_DROP_HANDSHAKES="2")
         await self.send("initialize", 1, protocolVersion="2025-11-25")
         self.assertEqual((await self.receive(1))["error"]["code"], -32051)
+        await self.send("tools/call", 8, name="read")
+        self.assertEqual((await self.receive(8))["error"]["code"], -32051)
+        self.assertNotIn("tools/call read", self.trace.read_text())
         await self.send("initialize", 2, protocolVersion="2025-11-25")
         self.assertEqual((await self.receive(2))["result"]["protocolVersion"], "2025-11-25")
         await self.send("notifications/initialized")
         await self.send("tools/call", 3, name="read")
         self.assertEqual((await self.receive(3))["result"], {"ok": True})
+
+    async def test_first_handshake_retries_before_returning_to_client(self):
+        await self.start_relay(FIXTURE_DROP_HANDSHAKES="1")
+        await self.send("initialize", 1, protocolVersion="2025-11-25")
+        self.assertEqual((await self.receive(1))["result"]["protocolVersion"], "2025-11-25")
+        await self.send("notifications/initialized")
+        await self.send("tools/call", 2, name="read")
+        self.assertEqual((await self.receive(2))["result"], {"ok": True})
+        self.assertEqual(self.trace.read_text().splitlines()[:2], ["initialize ", "initialize "])
+
+    async def test_peer_that_loses_initialization_is_replaced_without_replaying(self):
+        await self.start_relay()
+        await self.send("initialize", 1, protocolVersion="2025-11-25")
+        await self.receive(1)
+        await self.send("notifications/initialized")
+        await self.send("tools/call", 2, name="lost")
+        self.assertEqual((await self.receive(2))["error"]["code"], -32002)
+        await self.send("tools/call", 3, name="read")
+        self.assertEqual((await self.receive(3))["result"], {"ok": True})
+        self.assertEqual(self.trace.read_text().count("tools/call lost"), 1)
 
 
 if __name__ == "__main__":

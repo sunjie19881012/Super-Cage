@@ -388,6 +388,48 @@ printf '%s\\n' "$@"
         args = self.run_helper("run", FIRST, "--model", "sonnet").stdout.splitlines()
         self.assertEqual(args[-2:], ["--model", "sonnet"])
         self.assertEqual((config / "settings.json").read_text(), original)
+        self.assertIn("statusline", json.loads(Path(args[1]).read_text())["statusLine"]["command"])
+
+    def test_statusline_forwards_original_bytes_and_still_updates_quota(self):
+        base = self.home / ".local/share/cage/claude-accounts" / FIRST
+        config = base / "config"
+        config.mkdir(parents=True)
+        received = self.home / "statusline-received.json"
+        (config / "settings.json").write_text(json.dumps({"statusLine": {
+            "type": "command", "command": f"cat > {shlex.quote(str(received))}; printf 'delegated\\n'", "padding": 2,
+        }}))
+        payload = {"rate_limits": {"five_hour": {"used_percentage": 41, "resets_at": int(time.time()) + 90}},
+                   "effort": {"level": "high"}}
+        raw = (json.dumps(payload, indent=2) + "\n").encode()
+        result = subprocess.run([sys.executable, str(source), "statusline", FIRST], env=self.env,
+                                cwd=self.home, input=raw, capture_output=True, check=True)
+        self.assertEqual(result.stdout, b"delegated\n")
+        self.assertEqual(received.read_bytes(), raw)
+        self.assertEqual(json.loads((base / "quota.json").read_text())["five_hour"]["used_percentage"], 41)
+
+    def test_statusline_resolves_local_override_and_falls_back_on_failure_or_timeout(self):
+        config = self.home / ".local/share/cage/claude-accounts" / FIRST / "config"
+        config.mkdir(parents=True)
+        (config / "settings.json").write_text(json.dumps({"statusLine": {"type": "command", "command": "printf user"}}))
+        project = self.home / "project"
+        project_settings = project / ".claude"
+        project_settings.mkdir(parents=True)
+        (project_settings / "settings.json").write_text(json.dumps({"statusLine": {
+            "type": "command", "command": "printf project",
+        }}))
+        local = project_settings / "settings.local.json"
+        for command, expected in (("printf local", "local"), ("printf rejected; exit 1", "Claude\n"),
+                                  ("sleep 30", "Claude\n")):
+            with self.subTest(command=command):
+                local.write_text(json.dumps({"statusLine": {"type": "command", "command": command}}))
+                started = time.monotonic()
+                result = self.run_helper("statusline", FIRST, data={"model": {}}, cwd=project)
+                self.assertEqual(result.stdout, expected)
+                self.assertLess(time.monotonic() - started, 10)
+
+    def test_statusline_without_configuration_keeps_default_output(self):
+        result = self.run_helper("statusline", FIRST, data={"model": {}})
+        self.assertEqual(result.stdout, "Claude\n")
 
     def replaced_memory_alias(self):
         project = self.home / "Cage/Projects/example"
@@ -642,6 +684,8 @@ printf '%s\\n' "$@"
             with self.subTest(account=account, mode=mode, strict=strict, legacy=legacy):
                 content = {"hooks": {event: [{"hooks": [{}]}] for event in ("UserPromptSubmit", "PreToolUse")}}
                 helper._runtime["bridge_launch_settings"](content, auto=mode == "auto")
+                if not (strict or legacy):
+                    content.pop("disableAllHooks", None)
                 settings.write_text(json.dumps(content))
                 flags = [*arguments, "--permission-mode", mode]
                 if legacy:
@@ -652,7 +696,7 @@ printf '%s\\n' "$@"
                 effective = Path(result.stdout.splitlines()[1])
                 self.assertEqual(effective.samefile(settings), strict or legacy)
                 self.assertEqual(json.loads(effective.read_bytes()).get("disableAllHooks"),
-                                 None if strict or legacy else True)
+                                 False if strict or legacy else True)
 
     def test_shared_env_flags_reach_accounts_without_provider_settings(self):
         with patch.dict(os.environ,self.env,clear=True),patch.object(helper.Path,"cwd",return_value=self.home):

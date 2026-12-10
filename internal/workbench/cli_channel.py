@@ -750,15 +750,20 @@ def launch(request):
         if "bridge_env" in request:
             settings["env"] = request["bridge_env"]
     prefix = request["prefix"]
+    account_helper = None
     if os.name == "nt":
-        account = runpy.run_path(_controller_context["CAGE_CLI_ACCOUNT_HELPER"])
-        if not account["has_status_line"](account["profile"](account_id)):
-            status_command = _runtime["command_text"](_controller_context["CAGE_CLI_ACCOUNT_HELPER"], ["statusline", account_id])
-            settings["statusLine"] = {"type": "command", "command": status_command}
+        account_helper = _controller_context["CAGE_CLI_ACCOUNT_HELPER"]
     elif len(prefix) == 5 and Path(prefix[2]).name == "cage-claude-account" and prefix[3] == "run":
-        account = runpy.run_path(prefix[2])
-        if not account["has_status_line"](account["profile"](prefix[4])):
-            settings["statusLine"] = {"type": "command", "command": _runtime["command_text"](prefix[2], ["statusline", prefix[4]])}
+        account_helper, account_id = prefix[2], prefix[4]
+    if account_helper:
+        account = runpy.run_path(account_helper)
+        base = account["profile"](account_id)
+        if configure_status_line := account.get("status_line_setting"):
+            if status_line := configure_status_line(base, account_id):
+                settings["statusLine"] = status_line
+        elif not account["has_status_line"](base):
+            settings["statusLine"] = {"type": "command",
+                                      "command": _runtime["command_text"](account_helper, ["statusline", account_id])}
     save(folder / "settings.json", settings)
     argv = _runtime["command"](__file__, ["serve", connection])
     approved_servers = request.get("bridge_mcp", {})
@@ -980,6 +985,14 @@ def main():
         return _platform["launch_ccs_live"](argument, globals())
     if mode == "serve":
         return serve(argument)
+    if mode == "launch-file":
+        ticket = Path(__file__).parent / "launch" / (identifier(argument) + ".json")
+        with ticket.open() as payload:
+            ticket.unlink()
+            request = json.load(payload)
+        if request["id"] != argument:
+            raise ValueError("终端启动配置与当前连接不符")
+        return launch(request)
     if mode == "hook":
         result = hook(argument)
     else:

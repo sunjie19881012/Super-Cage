@@ -143,7 +143,7 @@ def terminal_claude_arguments(args, prefix, bridge_mode, handoff_mode, *, local_
         args += ["--permission-mode", bridge_mode if bridge else "manual"]
     if bridge:
         if sys.platform == "linux":
-            args += ["--setting-sources", ""]
+            args.append("--allow-dangerously-skip-permissions")
             if local_slash and "--strict-mcp-config" not in args:
                 args.append("--strict-mcp-config")
         if sys.platform != "linux" or not local_slash:
@@ -179,9 +179,9 @@ def controlled_bridge_arguments(args, auto=False):
     return (("--disable-slash-commands" in args or (sys.platform == "linux" and strict_mcp))
             and cli_option_values(args, "--permission-mode") == ["auto" if auto else "manual"]
             and (not auto or strict_mcp)
-            and cli_option_values(args, "--setting-sources") == [""]
+            and cli_option_values(args, "--setting-sources") in ([], [""], ["user,project,local"])
             and not {arg.split("=", 1)[0] for arg in args} & {
-                "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--inherit-permission-mode",
+                "--dangerously-skip-permissions", "--inherit-permission-mode",
                 "--agent", "--agents", "--bare", "--safe-mode", "--", "-p", "--print"})
 
 
@@ -265,8 +265,9 @@ def bridge_process_ready(state, proc=Path("/proc")):
                 or cli_option_values(args, "--dangerously-load-development-channels") != ["server:" + connection]):
             return False
         guards = json.loads(settings.read_bytes())
-        legacy_auto = auto and state.get("bridge_external_auto") is not True
-        if (guards.get("permissions") != bridge_permissions(auto, legacy=legacy_auto)
+        permissions = guards.get("permissions")
+        if (permissions not in (bridge_permissions(auto),
+                               legacy_bridge_permissions(auto, state.get("bridge_external_auto") is not True))
                 or guards.get("disableAllHooks") is True or any(
                     guards["hooks"][event][0]["hooks"][0].get("onFailure") != "block" for event in ("UserPromptSubmit", "PreToolUse"))):
             return False
@@ -284,10 +285,11 @@ def bridge_runtime_ready(state, live):
             or not live(state.get("channel_pid")) or any(state.get(key) for key in
                 ("closed", "blocked", "policy_unavailable", "native_ccs_unverified", "resume_task"))):
         return False
+    mode = state.get("permission_mode")
     if sys.platform != "linux":
-        return state.get("permission_mode") == "default"
-    modes = ("default", "auto") if state.get("bridge_auto") else ("", "default")
-    return (state.get("bridge_started") is True and state.get("permission_mode") in modes
+        return bridge_mode_allowed(state, mode)
+    return (state.get("bridge_started") is True
+            and (bridge_mode_allowed(state, mode) or mode == "" and not state.get("bridge_auto"))
             and claude_manual_policy() and bridge_process_ready(state))
 
 
@@ -302,6 +304,11 @@ def bridge_transition(state):
     return {}
 
 
+def bridge_mode_allowed(state, mode):
+    return (mode in ("default", "plan", "acceptEdits", "bypassPermissions")
+            or mode == "auto" and state.get("bridge_auto") is True)
+
+
 def bridge_permission_decision(state, payload, event):
     mode = payload.get("permission_mode")
     session = payload.get("session_id")
@@ -314,10 +321,9 @@ def bridge_permission_decision(state, payload, event):
         mode = "unverified"
     if matches and mode:
         state["permission_mode"] = mode
-    if mode == "default" or (mode == "auto" and state.get("bridge_auto") is True):
+    if bridge_mode_allowed(state, mode):
         return None
-    reason = ("此桥接会话需要 Cage 授权的 Auto 或手动审批模式。" if state.get("bridge_auto")
-              else "此桥接会话需要 Claude 手动审批模式。")
+    reason = "Cage 未能确认此 Claude 会话的权限模式。请检查终端当前的模式。"
     if event == "UserPromptSubmit":
         if matches:
             state.pop("pending_send", None)
@@ -333,22 +339,29 @@ BRIDGE_INTERRUPT_TOOL = "mcp__native-bridge__bridge_interrupt"
 LEGACY_BRIDGE_AUTO_ASK = ("mcp__native-bridge__bridge_create", "mcp__native-bridge__bridge_send", BRIDGE_INTERRUPT_TOOL)
 
 
-def bridge_permissions(auto, *, legacy=False):
+def bridge_permissions(auto):
+    permissions = {"ask": [BRIDGE_INTERRUPT_TOOL]}
+    if not auto:
+        permissions["disableAutoMode"] = "disable"
+    return permissions
+
+
+def legacy_bridge_permissions(auto, first_auto_policy):
     permissions = {"disableBypassPermissionsMode": "disable"}
     if auto:
-        permissions["ask"] = list(LEGACY_BRIDGE_AUTO_ASK) if legacy else [BRIDGE_INTERRUPT_TOOL]
+        permissions["ask"] = list(LEGACY_BRIDGE_AUTO_ASK) if first_auto_policy else [BRIDGE_INTERRUPT_TOOL]
     else:
         permissions["disableAutoMode"] = "disable"
     return permissions
 
 
 def bridge_tool_decision(state, tool):
-    if state.get("bridge_read") and tool in BRIDGE_QUERY_TOOLS:
+    if tool == BRIDGE_INTERRUPT_TOOL:
+        decision = "ask"
+    elif state.get("bridge_read") and tool in BRIDGE_QUERY_TOOLS:
         decision = "allow"
     elif not (state.get("bridge_auto") and state.get("bridge_external")):
         return {}
-    elif tool in ("Agent", "Task"):
-        decision = "deny"
     elif state.get("bridge_external_auto") is not True and tool != "ToolSearch":
         # A guest component update can replace the hook while Claude is still running.
         # Keep the previous approval policy until that session is reopened.
@@ -360,6 +373,7 @@ def bridge_tool_decision(state, tool):
 
 def bridge_launch_settings(settings, auto=False):
     settings["permissions"] = bridge_permissions(auto)
+    settings["disableAllHooks"] = False
     for event in ("UserPromptSubmit", "PreToolUse"):
         settings["hooks"][event][0]["hooks"][0]["onFailure"] = "block"
 

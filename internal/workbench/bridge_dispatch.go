@@ -3,6 +3,7 @@ package workbench
 import (
 	"errors"
 	"net/http"
+	"slices"
 )
 
 const bridgeDispatchPath = "/api/cli/dispatch-session"
@@ -57,7 +58,7 @@ func (s *Server) bridgeDispatchSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	workspace, err := s.projectWorkspace(input.Workspace)
-	if err != nil || workspace == "" || workspace != s.bridgeNativeMCPWorkspace() {
+	if err != nil || !slices.Contains(s.bridgeNativeMCPWorkspaces(), workspace) {
 		http.Error(w, "此项目未启用指挥中心回推", http.StatusForbidden)
 		return
 	}

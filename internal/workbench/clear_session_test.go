@@ -622,12 +622,12 @@ func TestReopenOfATerminalConversationResumesItsHistory(t *testing.T) {
 	if !slices.Contains(modes, "view") || !f.record(t).Resume {
 		t.Fatalf("the open did not learn the history: modes %v, resume %v", modes, f.record(t).Resume)
 	}
-	script, _, err := f.s.prepareTerminalConversation(f.project, claudeSelection{}, f.id, false)
+	script, record, err := f.s.prepareTerminalConversation(f.project, claudeSelection{}, f.id, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(script, `\"resume\": \"`+cli+`\"`) && !strings.Contains(script, `"resume":"`+cli+`"`) {
-		t.Fatalf("the launch does not resume %s: %s", cli, script)
+	if payload := f.launchPayload(t, record); payload["resume"] != cli || strings.Contains(script, cli) {
+		t.Fatalf("the private launch file did not carry the expected resume ID")
 	}
 	// A launch that fails (exit 1: "No conversation found", "already in use",
 	// a refused login) leaves a shell that says so; leaving Claude Code exits 0.
@@ -655,13 +655,28 @@ func TestReopenOfATerminalNeverPromptedStaysNew(t *testing.T) {
 	if _, _, _, modes := f.open(t); !slices.Contains(modes, "view") || f.record(t).Resume {
 		t.Fatalf("modes %v, resume %v", modes, f.record(t).Resume)
 	}
-	script, _, err := f.s.prepareTerminalConversation(f.project, claudeSelection{}, f.id, false)
+	_, next, err := f.s.prepareTerminalConversation(f.project, claudeSelection{}, f.id, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(script, "resume") && strings.Contains(script, record.CLIID+`"`) && strings.Contains(script, `"resume":"`) {
-		t.Fatalf("a conversation without history was resumed: %s", script)
+	if f.launchPayload(t, next)["resume"] != nil {
+		t.Fatal("a conversation without history was resumed")
 	}
+}
+
+func (f *clearFixture) launchPayload(t *testing.T, record *mobileRecord) map[string]any {
+	t.Helper()
+	path := filepath.Join(f.home, ".local/share/cage/cli-channel-code/launch", record.Connection+".json")
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("launch file must be private: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	var payload map[string]any
+	if err != nil || json.Unmarshal(data, &payload) != nil {
+		t.Fatalf("could not read the staged launch configuration: %v", err)
+	}
+	return payload
 }
 
 func TestReopenUnderAnUnusableAccountSaysWhichAndWhy(t *testing.T) {

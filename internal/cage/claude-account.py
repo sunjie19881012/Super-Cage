@@ -389,28 +389,76 @@ def query_usage(binary, env, base, expected):
     return summary
 
 
-def has_status_line(base):
-    # Preserve existing user, project and managed status lines, including an
-    # explicit disable. If a settings file is unreadable, defer to Claude.
+def user_status_line(base):
     if os.name == "nt":
         policy = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "ClaudeCode"
     elif sys.platform == "darwin":
         policy = Path("/Library/Application Support/ClaudeCode")
     else:
         policy = Path("/etc/claude-code")
-    paths = [config_directory(base) / "settings.json", policy / "managed-settings.json"]
+    managed = [policy / "managed-settings.json"]
     if os.name != "nt":
-        paths.extend((policy / "managed-settings.d").glob("*.json"))
-    for folder in (Path.cwd(), *Path.cwd().parents):
-        paths += [folder / ".claude/settings.json", folder / ".claude/settings.local.json"]
-    for path in paths:
-        try:
+        managed.extend((policy / "managed-settings.d").glob("*.json"))
+    try:
+        for path in managed:
             settings = json_file(path)
             if not isinstance(settings, dict) or "statusLine" in settings or settings.get("allowManagedHooksOnly"):
-                return True
-        except (OSError, ValueError):
-            return True
-    return False
+                return None
+        folders = (Path.cwd(), *Path.cwd().parents)
+        personal = [folder / ".claude" / name for name in ("settings.local.json", "settings.json") for folder in folders]
+        user = config_directory(base) / "settings.json"
+        shared = Path.home() / ".claude/settings.json"
+        for path in (*personal, user, *([shared] if user != shared else [])):
+            settings = json_file(path)
+            if not isinstance(settings, dict):
+                return None
+            if "statusLine" in settings:
+                line = settings["statusLine"]
+                return line if isinstance(line, dict) and line.get("type") == "command" and isinstance(line.get("command"), str) else None
+    except (OSError, ValueError):
+        return None
+    return {}
+
+
+def has_status_line(base):
+    # Older controllers use this to decide whether to yield to Claude. Install
+    # the Cage wrapper for a personal command too, so it can chain that command.
+    return user_status_line(base) is None
+
+
+def status_line_setting(base, account_id):
+    line = user_status_line(base)
+    if line is not None:
+        return {**line, "type": "command", "command": _runtime["command_text"](__file__, ["statusline", account_id])}
+    return None
+
+
+def render_user_status_line(base, account_id, raw):
+    line = user_status_line(base) or {}
+    command = line.get("command")
+    if not command or command == _runtime["command_text"](__file__, ["statusline", account_id]):
+        return None
+    try:
+        with subprocess.Popen(command, shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, start_new_session=os.name != "nt") as process:
+            try:
+                stdout, _ = process.communicate(raw, timeout=2)
+            except subprocess.TimeoutExpired:
+                if os.name == "nt":
+                    process.kill()
+                    process.stdout.close()
+                else:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                process.wait()
+                return None
+            if process.returncode == 0 and stdout.strip():
+                return stdout
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def settings_flags(args):
@@ -749,7 +797,17 @@ def main(args, *, mobile_settings_fd=None, verify_mobile=None, quiet=False, befo
     if mode == "statusline":
         raw = sys.stdin.buffer.read((1 << 20) + 1)
         if len(raw) <= 1 << 20:
-            save_usage(base, json.loads(raw), expected, lambda: subject(identity(binary, env, Path.cwd())))
+            try:
+                payload = json.loads(raw)
+                if isinstance(payload, dict):
+                    save_usage(base, payload, expected, lambda: subject(identity(binary, env, Path.cwd())),
+                               deadline=time.monotonic() + 1)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+            output = render_user_status_line(base, account_id, raw)
+            if output:
+                sys.stdout.buffer.write(output)
+                return 0
         print("Claude")
         return 0
     if mode == "snapshot":
@@ -783,8 +841,8 @@ def main(args, *, mobile_settings_fd=None, verify_mobile=None, quiet=False, befo
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if mode == "run":
         shared_profile_resources(base)
-        if not settings_flags(rest) and not has_status_line(base):
-            rest = ["--settings", json.dumps({"statusLine": {"type": "command", "command": _runtime["command_text"](__file__, ["statusline", account_id])}}), *rest]
+        if not settings_flags(rest) and (status_line := status_line_setting(base, account_id)):
+            rest = ["--settings", json.dumps({"statusLine": status_line}), *rest]
         controlled_bridge = _runtime["controlled_bridge_arguments"]
         if not (controlled_bridge(rest) or (sys.platform == "linux" and controlled_bridge(rest, auto=True))):
             rest = shared_launch_arguments(base, rest, mobile_settings_fd)

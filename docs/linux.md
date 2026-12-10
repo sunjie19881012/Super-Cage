@@ -48,6 +48,26 @@ Linux 使用 Ctrl 快捷键：`Ctrl+O` 打开项目，`Ctrl+T` 新建网页，`C
 
 浏览器上传使用本机文件选择窗口，下载可通过 GTK“另存为”选择保存位置。侧栏“下载”提供打开文件、打开所在文件夹和再次另存为；文件按当前桌面关联的应用打开。操作与限制见[浏览器上传与下载](getting-started.md#浏览器上传与下载)。
 
+## Claude 终端状态栏
+
+在 Cage 的 Linux 客机中可选用 ccstatusline 2.2.34 的两行 Powerline 样式。第一行显示模型、思考强度和额度，第二行显示上下文占用、总 Token 和缓存命中率。从仓库根目录生成配置：
+
+```sh
+python3 scripts/guest-os/configure-linux-ccstatusline.py
+npm install --prefix "$HOME/.local/opt/cage-statusline" --save-exact ccstatusline@2.2.34
+```
+
+把 `~/.claude/settings.json` 的 `statusLine` 设为以下命令。Cage 在运行这条命令前继续采集额度。配置生成器会保留已有的同名样式和倒计时脚本。
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "node \"$HOME/.local/opt/cage-statusline/node_modules/ccstatusline/dist/ccstatusline.js\" --config \"$HOME/.config/ccstatusline/cage-2.2.34.json\""
+  }
+}
+```
+
 ## 更新与卸载
 
 Linux 版本通过系统安装包手动更新。应用内更新入口显示更新方式，不自动替换系统文件。先保存文件、停止环境并退出 Super Cage，再安装新版 `.deb`。安装器发现已安装的 Super Cage、控制服务或代理进程仍运行时，会拒绝覆盖并提示退出。

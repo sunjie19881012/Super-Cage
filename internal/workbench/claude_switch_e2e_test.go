@@ -121,10 +121,7 @@ func testClaudeAccountSwitchThroughSharedSession(t *testing.T, automatic bool) {
 		t.Fatal(err)
 	}
 	env := []string{"HOME=" + home, "PATH=" + bin + ":/usr/bin:/bin", "HTTP_PROXY=" + proxy, "HTTPS_PROXY=" + proxy, "NO_PROXY=localhost,127.0.0.1", "NODE_EXTRA_CA_CERTS=" + ca, "SSL_CERT_FILE=" + ca, "DISABLE_AUTOUPDATER=1", "TERM=xterm-256color"}
-	mobileTestSSHRewrite(t, s, home, env, func(command string) string {
-		return strings.ReplaceAll(command, "/usr/local/bin/cage-claude-account", helper)
-	})
-	// Rewrite the helper path in decoded launch payloads at the test boundary.
+	mobileTestCLIAccountSSH(t, s, home, env, helper)
 	s.claudeAccounts.probe = func(ctx context.Context, id string) (claudeGuestSnapshot, error) {
 		return claudeGuestSnapshot{LoggedIn: true, Email: id[:1] + "@example.invalid"}, nil
 	}

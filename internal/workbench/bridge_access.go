@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -120,10 +121,9 @@ func (s *Server) bridgeAutoEnabled(record *mobileRecord) bool {
 	return err == nil && strings.TrimSuffix(string(data), "\n") == record.ID
 }
 
-// The owner can opt one workspace into the WSL stdio relay. The launch path
-// never executes MCP commands sourced from a file in the workspace.
+// The controller owner registers each project that can use the WSL stdio relay.
 func (s *Server) bridgeNativeMCP(workspace, origin string) map[string]any {
-	if workspace == "" || origin == "" || workspace != s.bridgeNativeMCPWorkspace() {
+	if origin == "" || !slices.Contains(s.bridgeNativeMCPWorkspaces(), workspace) {
 		return nil
 	}
 	return map[string]any{
@@ -136,35 +136,44 @@ func (s *Server) bridgeNativeMCP(workspace, origin string) map[string]any {
 	}
 }
 
-func (s *Server) bridgeNativeMCPWorkspace() string {
+func (s *Server) bridgeNativeMCPWorkspaces() []string {
 	if !s.bridgeSupported() {
-		return ""
+		return nil
 	}
 	file := filepath.Join(s.profile, bridgeNativeWorkspace)
 	if host.CheckPrivateFile(file) != nil {
-		return ""
+		return nil
 	}
 	allowed, err := os.ReadFile(file)
-	workspace := strings.TrimSuffix(string(allowed), "\n")
-	if err != nil || !filepath.IsAbs(workspace) {
-		return ""
+	if err != nil {
+		return nil
 	}
-	return workspace
+	var workspaces []string
+	for _, workspace := range strings.Split(string(allowed), "\n") {
+		workspace = strings.TrimSuffix(workspace, "\r")
+		if filepath.IsAbs(workspace) {
+			workspaces = append(workspaces, filepath.Clean(workspace))
+		}
+	}
+	slices.Sort(workspaces)
+	return slices.Compact(workspaces)
 }
 
-// Only the controller owner can approve extra MCPs for this workspace.
-// The bridge does not load project settings or execute commands from .mcp.json.
 func (s *Server) bridgeLaunchMCP(workspace, origin string) map[string]any {
 	native := s.bridgeNativeMCP(workspace, origin)
 	if native == nil {
 		return nil
 	}
 	servers := map[string]any{"native-bridge": native}
-	path := filepath.Join(s.profile, bridgeWorkspaceMCPFile)
-	if host.CheckPrivateFile(path) != nil {
-		return servers
+	file, err := os.Open(filepath.Join(workspace, ".mcp.json"))
+	legacy := errors.Is(err, os.ErrNotExist)
+	if legacy {
+		path := filepath.Join(s.profile, bridgeWorkspaceMCPFile)
+		if host.CheckPrivateFile(path) != nil {
+			return servers
+		}
+		file, err = os.Open(path)
 	}
-	file, err := os.Open(path)
 	if err != nil {
 		return servers
 	}
@@ -177,7 +186,7 @@ func (s *Server) bridgeLaunchMCP(workspace, origin string) map[string]any {
 		Workspace string                     `json:"workspace"`
 		Servers   map[string]json.RawMessage `json:"mcpServers"`
 	}
-	if json.Unmarshal(data, &manifest) != nil || manifest.Workspace != workspace {
+	if json.Unmarshal(data, &manifest) != nil || (legacy && manifest.Workspace != workspace) {
 		return servers
 	}
 	for name, config := range manifest.Servers {
@@ -194,12 +203,12 @@ func (s *Server) bridgeLaunchMCP(workspace, origin string) map[string]any {
 			continue
 		}
 		switch entry.Type {
-		case "http":
+		case "http", "sse":
 			endpoint, err := url.Parse(entry.URL)
 			if err != nil || (endpoint.Scheme != "https" && endpoint.Scheme != "http") || endpoint.Hostname() == "" {
 				continue
 			}
-		case "stdio":
+		case "", "stdio":
 			if strings.TrimSpace(entry.Command) == "" {
 				continue
 			}

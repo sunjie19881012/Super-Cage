@@ -1,0 +1,42 @@
+{
+  "version": 4,
+  "colorLevel": 3,
+  "defaultSeparator": "",
+  "defaultPadding": " ",
+  "defaultPaddingSide": "both",
+  "powerline": {
+    "enabled": true,
+    "separators": ["\uE0B0"],
+    "separatorInvertBackground": [false],
+    "startCaps": [],
+    "endCaps": [],
+    "theme": "custom",
+    "autoAlign": true,
+    "continueThemeAcrossLines": false
+  },
+  "lines": [
+    [
+      {"id": "w2", "type": "model", "backgroundColor": "hex:92BB7D", "color": "hex:2E3440", "rawValue": true, "merge": "no-padding"},
+      {"id": "w3", "type": "custom-text", "backgroundColor": "hex:92BB7D", "color": "hex:2E3440", "customText": "[", "merge": "no-padding"},
+      {"id": "w4", "type": "thinking-effort", "backgroundColor": "hex:92BB7D", "color": "hex:2E3440", "rawValue": true, "merge": "no-padding"},
+      {"id": "w5", "type": "custom-text", "backgroundColor": "hex:92BB7D", "color": "hex:2E3440", "customText": "]"},
+      {"id": "w9", "type": "custom-text", "backgroundColor": "hex:6E9BCF", "color": "hex:2E3440", "customText": "5h[", "merge": "no-padding"},
+      {"id": "w10", "type": "session-usage", "backgroundColor": "hex:6E9BCF", "color": "hex:2E3440", "rawValue": true, "merge": "no-padding", "numberFormat": {"decimals": 0}},
+      {"id": "w11", "type": "custom-text", "backgroundColor": "hex:6E9BCF", "color": "hex:2E3440", "customText": "] -> [", "merge": "no-padding"},
+      {"id": "w12", "type": "custom-command", "backgroundColor": "hex:6E9BCF", "color": "hex:2E3440", "merge": "no-padding", "commandPath": "five_hour", "timeout": 1000},
+      {"id": "w12c", "type": "custom-text", "backgroundColor": "hex:6E9BCF", "color": "hex:2E3440", "customText": "]"},
+      {"id": "w13", "type": "custom-text", "backgroundColor": "hex:E8A463", "color": "hex:2E3440", "customText": "7d[", "merge": "no-padding"},
+      {"id": "w14", "type": "weekly-usage", "backgroundColor": "hex:E8A463", "color": "hex:2E3440", "rawValue": true, "merge": "no-padding", "numberFormat": {"decimals": 0}},
+      {"id": "w15", "type": "custom-text", "backgroundColor": "hex:E8A463", "color": "hex:2E3440", "customText": "] -> [", "merge": "no-padding"},
+      {"id": "w16", "type": "custom-command", "backgroundColor": "hex:E8A463", "color": "hex:2E3440", "merge": "no-padding", "commandPath": "seven_day", "timeout": 1000},
+      {"id": "w16c", "type": "custom-text", "backgroundColor": "hex:E8A463", "color": "hex:2E3440", "customText": "]"}
+    ],
+    [
+      {"id": "w6", "type": "custom-text", "backgroundColor": "hex:A9C995", "color": "hex:2E3440", "customText": "Ctx: [", "merge": "no-padding"},
+      {"id": "w7", "type": "context-percentage", "backgroundColor": "hex:A9C995", "color": "hex:2E3440", "rawValue": true, "merge": "no-padding", "numberFormat": {"decimals": 0}},
+      {"id": "w8", "type": "custom-text", "backgroundColor": "hex:A9C995", "color": "hex:2E3440", "customText": "]"},
+      {"id": "w17", "type": "tokens-total", "backgroundColor": "hex:7FA8D6", "color": "hex:2E3440"},
+      {"id": "w18", "type": "cache-hit-rate", "backgroundColor": "hex:EDB47A", "color": "hex:2E3440"}
+    ]
+  ]
+}
