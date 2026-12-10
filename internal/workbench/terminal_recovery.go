@@ -176,7 +176,7 @@ func (s *Server) restoreWorkbenchTerminal(ctx context.Context, id string) error 
 		return nil
 	}
 	input := terminalRequest{Workspace: record.Workspace, Kind: "claude", sharedID: id,
-		requestContext: ctx, recoverTerminal: record.TerminalID}
+		requestContext: ctx, recoverTerminal: record.TerminalID, bridgeProjectDefault: s.bridge.socket != ""}
 	if record.codex() {
 		input.Kind = "codex"
 	} else {

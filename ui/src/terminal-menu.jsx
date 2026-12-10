@@ -1,5 +1,5 @@
 import React, { useLayoutEffect, useRef } from "react";
-import { ExternalLink, Plus, TerminalSquare } from "lucide-react";
+import { ExternalLink, Plus, TerminalSquare, Workflow } from "lucide-react";
 import { ProviderMark } from "./provider-mark";
 import { AgentIcon } from "./agent-icon";
 
@@ -7,7 +7,7 @@ import { AgentIcon } from "./agent-icon";
 // "Codex 终端" (a plain Codex terminal) otherwise (codexMenuLabel).
 // local, when given, is "在本机终端中打开" ({label, enabled, reason,
 // onSelect}): the desktop app only. Its reason, when disabled, is its tooltip.
-export function TerminalMenu({ choice, busy, codex = false, codexLabel = "Codex 终端", local = null, agents = [], herdr = null, magpie = null, onClose, onSelect, onInstallMore }) {
+export function TerminalMenu({ choice, busy, codex = false, codexLabel = "Codex 终端", dispatch = false, local = null, agents = [], herdr = null, magpie = null, onClose, onSelect, onInstallMore }) {
   const menu = useRef(null);
   const close = useRef(onClose);
   close.current = onClose;
@@ -71,6 +71,9 @@ export function TerminalMenu({ choice, busy, codex = false, codexLabel = "Codex 
       <button role="menuitem" disabled={busy} onClick={() => onSelect("claude")}>
         <ProviderMark provider="claude" decorative />Claude 终端
       </button>
+      {dispatch && <button role="menuitem" disabled={busy} onClick={() => onSelect("claude-dispatch")}>
+        <Workflow size={16} />Claude 终端（指挥中心回推）
+      </button>}
       {codex && <button role="menuitem" disabled={busy} onClick={() => onSelect("codex")}>
         <ProviderMark provider="codex" decorative />{codexLabel}
       </button>}

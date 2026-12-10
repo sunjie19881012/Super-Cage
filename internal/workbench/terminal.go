@@ -81,6 +81,9 @@ func (s *Server) newTerminal(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &input) {
 		return
 	}
+	if s.bridgeDispatchWindow(r) && (input.Kind == "claude" || input.Kind == "agent" && input.AgentID == "claude") {
+		input.bridgeProjectDefault, input.requestContext = true, r.Context()
+	}
 	// A client that lists Codex sessions (?providers=claude,codex) gets a
 	// session from the menu's Codex entry; older clients keep plain terminals.
 	if values := r.URL.Query()["providers"]; values != nil {

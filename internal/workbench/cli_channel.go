@@ -811,7 +811,7 @@ func (s *Server) claudeConversationRPC(ctx context.Context, record *mobileRecord
 	return nil
 }
 
-func (s *Server) prepareTerminalConversation(workspace string, selection claudeSelection, existing string) (string, *mobileRecord, error) {
+func (s *Server) prepareTerminalConversation(workspace string, selection claudeSelection, existing string, projectBridge bool) (string, *mobileRecord, error) {
 	directories, err := s.projectAdditionalDirectories(workspace)
 	if err != nil {
 		return "", nil, err
@@ -842,6 +842,22 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 	if s.windowsGuest == nil && record.Terminal && record.Launcher != "" {
 		launcher = record.Launcher
 	}
+	if projectBridge && launcher == "claude" && record.BridgeOwner == "" && !record.codex() &&
+		!record.Archived && !record.Deleted && !record.Deleting && record.Workspace == workspace &&
+		(record.PermissionMode == "" || record.PermissionMode == "manual") {
+		grants, err := s.bridgeRegistry()
+		if err != nil {
+			return "", nil, err
+		}
+		grant, err := bridgeDispatchGrant(grants, workspace)
+		if err != nil {
+			return "", nil, err
+		}
+		record.BridgeOwner = grant.ID
+		if record.PermissionMode == "" {
+			record.PermissionMode, record.BridgeAuto = "manual", true
+		}
+	}
 	if record.BridgeOwner != "" && (record.PermissionMode != "manual" || launcher != "claude") {
 		return "", nil, errors.New("桥接会话需要 Cage 托管的 Claude 和手动审批模式")
 	}
@@ -870,18 +886,34 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 		record.Connection = record.Switch.ID
 	}
 	payload := map[string]any{"id": record.Connection, "session_id": record.CLIID, "prefix": prefix, "config": record.GuestConfig}
+	var proof string
+	if record.PermissionMode == "manual" {
+		proof = s.bridgeLaunchOrigin(record)
+	}
+	launchConfigured := false
+	// The approved project MCPs also work in a personal terminal, without issuing it an origin credential.
+	if launcher == "claude" && (proof != "" || record.BridgeOwner == "") {
+		mcpOrigin := proof
+		if mcpOrigin == "" {
+			mcpOrigin = "-"
+		}
+		if servers := s.bridgeLaunchMCP(record.Workspace, mcpOrigin); servers != nil {
+			payload["bridge_mcp"] = servers
+			launchConfigured = proof != ""
+		} else if proof != "" {
+			payload["bridge_env"] = map[string]string{"CAGE_BRIDGE_ORIGIN": proof}
+		}
+	}
 	if record.PermissionMode == "manual" {
 		payload["permission_mode"] = record.PermissionMode
-		if proof := s.bridgeLaunchOrigin(record); proof != "" {
-			if servers := s.bridgeLaunchMCP(record.Workspace, proof); servers != nil {
-				payload["bridge_mcp"] = servers
-				payload["bridge_read"] = true
-				if s.bridgeAutoEnabled(record) {
-					payload["permission_mode"] = "auto"
-				}
-			} else {
-				payload["bridge_env"] = map[string]string{"CAGE_BRIDGE_ORIGIN": proof}
+		if launchConfigured {
+			payload["bridge_read"] = true
+			if s.bridgeAutoEnabled(record) {
+				payload["permission_mode"] = "auto"
 			}
+		}
+		if record.BridgeAuto && !launchConfigured {
+			return "", nil, errors.New("指挥中心回推授权或项目配置不可用，请重新授权此会话")
 		}
 		ready := false
 		record.BridgeReady = &ready

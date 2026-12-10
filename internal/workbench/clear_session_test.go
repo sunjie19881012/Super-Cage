@@ -548,7 +548,7 @@ func TestReopenOfATerminalConversationResumesItsHistory(t *testing.T) {
 	if !slices.Contains(modes, "view") || !f.record(t).Resume {
 		t.Fatalf("the open did not learn the history: modes %v, resume %v", modes, f.record(t).Resume)
 	}
-	script, _, err := f.s.prepareTerminalConversation(f.project, claudeSelection{}, f.id)
+	script, _, err := f.s.prepareTerminalConversation(f.project, claudeSelection{}, f.id, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -581,7 +581,7 @@ func TestReopenOfATerminalNeverPromptedStaysNew(t *testing.T) {
 	if _, _, _, modes := f.open(t); !slices.Contains(modes, "view") || f.record(t).Resume {
 		t.Fatalf("modes %v, resume %v", modes, f.record(t).Resume)
 	}
-	script, _, err := f.s.prepareTerminalConversation(f.project, claudeSelection{}, f.id)
+	script, _, err := f.s.prepareTerminalConversation(f.project, claudeSelection{}, f.id, false)
 	if err != nil {
 		t.Fatal(err)
 	}

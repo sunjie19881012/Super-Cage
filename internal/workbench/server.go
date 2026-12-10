@@ -846,6 +846,10 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	}
 	running := s.vmRunning()
 	terminals := s.terminalsRevision()
+	dispatchWorkspace := ""
+	if s.bridgeDispatchWindow(r) {
+		dispatchWorkspace = s.bridgeNativeMCPWorkspace()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.ready && running {
@@ -872,6 +876,9 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		"manual_browser_available": s.manualBrowserAvailable(),
 	}
 	s.clientPresenceViewLocked(view)
+	if dispatchWorkspace != "" {
+		view["bridge_dispatch_workspace"] = dispatchWorkspace
+	}
 	if s.windowsGuest != nil {
 		view["guest_system"] = guestos.Windows11
 		if s.windowsGuest.Remote() {

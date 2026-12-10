@@ -210,6 +210,68 @@ func TestBridgeAutoIsAnOwnerOptInForOneExistingSession(t *testing.T) {
 	}
 }
 
+func TestBridgeDispatchAutoPersistsPerSession(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("WSL/Linux bridge")
+	}
+	s, personal, workspace := metadataFixture(t)
+	grant := bridgeGrant{ID: uuid.NewString(), Project: workspace, Digest: bridgeDigest(randomToken())}
+	grants := map[string]bridgeGrant{grant.ID: grant}
+	if err := writePrivate(filepath.Join(s.profile, "bridge-credentials.json"), grants); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := bridgeDispatchGrant(grants, workspace); err != nil || got.ID != grant.ID {
+		t.Fatal("failed to select the workspace's existing credential", err)
+	}
+	other := uuid.NewString()
+	grants[other] = bridgeGrant{Project: workspace, Digest: bridgeDigest(randomToken())}
+	if _, err := bridgeDispatchGrant(grants, workspace); err == nil {
+		t.Fatal("selected a credential despite an ambiguous workspace")
+	}
+	epoch, _ := s.account.access()
+	req := httptest.NewRequest("POST", s.origin+bridgeDispatchPath, nil)
+	req = req.WithContext(context.WithValue(req.Context(), accountEpochKey{}, epoch))
+	prior, err := s.mobileCLI.record(s.profile, personal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminal := s.boundTerminal(prior)
+	terminal.mu.Lock()
+	terminal.closed = false
+	terminal.mu.Unlock()
+	if err := s.registerBridgeDispatch(req, workspace, personal, ""); err == nil {
+		t.Fatal("upgraded an active personal terminal in place")
+	}
+	if err := s.registerBridgeDispatch(req, workspace, "", personal); err == nil {
+		t.Fatal("an existing personal session was accepted as a new dispatch session")
+	}
+	terminal.mu.Lock()
+	terminal.conversationEnded = true // Claude exited; the shell is still open.
+	terminal.mu.Unlock()
+	if err := s.registerBridgeDispatch(req, workspace, personal, ""); err != nil {
+		t.Fatal("unable to enable returns after Claude exited", err)
+	}
+	resumed, err := s.mobileCLI.record(s.profile, personal)
+	if err != nil || resumed.CLIID != prior.CLIID || !s.bridgeAutoEnabled(resumed) {
+		t.Fatal("authorization replaced the original native conversation", err)
+	}
+	ids := []string{uuid.NewString(), uuid.NewString()}
+	for _, id := range ids {
+		if err := s.registerBridgeDispatch(req, workspace, "", id); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.registerBridgeDispatch(req, workspace, "", id); err != nil {
+			t.Fatal("retry failed", err)
+		}
+	}
+	for _, id := range ids {
+		record, err := s.mobileCLI.record(s.profile, id)
+		if err != nil || !bridgeOwns(record, grant) || !s.bridgeAutoEnabled(record) || record.BridgeManaged {
+			t.Fatalf("session %s did not keep its own Auto authorization: %v", id, err)
+		}
+	}
+}
+
 func TestBridgeLaunchMCPUsesOnlyPrivateApprovalForTheSameWorkspace(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("WSL MCP settings are supported on Linux")

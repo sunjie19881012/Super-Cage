@@ -635,21 +635,24 @@ printf '%s\\n' "$@"
         shared.mkdir()
         (shared / "settings.json").write_text(json.dumps({"disableAllHooks": True}))
         settings = self.home / "bridge-settings.json"
-        arguments = ["--settings", str(settings), "--disable-slash-commands", "--setting-sources", ""]
-        for account, mode, strict in (("default", "manual", False), ("default", "auto", True),
-                                      (FIRST, "auto", True), (FIRST, "auto", False)):
-            with self.subTest(account=account, mode=mode, strict=strict):
+        arguments = ["--settings", str(settings), "--setting-sources", ""]
+        for account, mode, strict, legacy in (("default", "manual", False, True), ("default", "manual", True, False),
+                                              ("default", "auto", True, False), (FIRST, "auto", True, False),
+                                              (FIRST, "auto", False, False)):
+            with self.subTest(account=account, mode=mode, strict=strict, legacy=legacy):
                 content = {"hooks": {event: [{"hooks": [{}]}] for event in ("UserPromptSubmit", "PreToolUse")}}
                 helper._runtime["bridge_launch_settings"](content, auto=mode == "auto")
                 settings.write_text(json.dumps(content))
                 flags = [*arguments, "--permission-mode", mode]
+                if legacy:
+                    flags.append("--disable-slash-commands")
                 if strict:
                     flags.append("--strict-mcp-config")
                 result = self.run_helper("run", account, *flags)
                 effective = Path(result.stdout.splitlines()[1])
-                self.assertEqual(effective.samefile(settings), mode == "manual" or strict)
+                self.assertEqual(effective.samefile(settings), strict or legacy)
                 self.assertEqual(json.loads(effective.read_bytes()).get("disableAllHooks"),
-                                 None if mode == "manual" or strict else True)
+                                 None if strict or legacy else True)
 
     def test_shared_env_flags_reach_accounts_without_provider_settings(self):
         with patch.dict(os.environ,self.env,clear=True),patch.object(helper.Path,"cwd",return_value=self.home):

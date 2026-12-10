@@ -123,19 +123,38 @@ def personal_claude_arguments(args):
     return args
 
 
-def terminal_claude_arguments(args, prefix, bridge_mode, handoff_mode):
+def external_channel_text(text):
+    import unicodedata
+
+    # Only the MCP ingress marks this as literal text. PTY input is untouched.
+    for char in text:
+        if char.isspace() or unicodedata.category(char) in ("Cc", "Cf"):
+            continue
+        return "外部消息正文：\n" + text if char == "/" else text
+    return text
+
+
+def terminal_claude_arguments(args, prefix, bridge_mode, handoff_mode, *, local_slash=False):
     if bridge_mode is True:
         bridge_mode = "manual"
     bridge = bridge_mode in ("manual", "auto")
     if bridge or handoff_mode == "manual":
         args += ["--permission-mode", bridge_mode if bridge else "manual"]
     if bridge:
-        args += ["--disable-slash-commands"]
         if sys.platform == "linux":
             args += ["--setting-sources", ""]
+            if local_slash and "--strict-mcp-config" not in args:
+                args.append("--strict-mcp-config")
+        if sys.platform != "linux" or not local_slash:
+            args += ["--disable-slash-commands"]
     elif prefix == ["claude"]:
         args = prefix + personal_claude_arguments(args[1:])
     return args
+
+
+def channel_terminal_arguments(args, prefix, bridge_mode, handoff_mode):
+    # This entry point is only used by channel helpers that quote external input.
+    return terminal_claude_arguments(args, prefix, bridge_mode, handoff_mode, local_slash=True)
 
 
 def claude_channels_blocked():
@@ -153,9 +172,12 @@ def claude_channels_blocked():
 
 
 def controlled_bridge_arguments(args, auto=False):
-    return ("--disable-slash-commands" in args
+    strict_mcp = "--strict-mcp-config" in args
+    # The Linux channel delivers external commands as text. Keep recognizing
+    # older launches that disabled slash commands until their next reconnect.
+    return (("--disable-slash-commands" in args or (sys.platform == "linux" and strict_mcp))
             and cli_option_values(args, "--permission-mode") == ["auto" if auto else "manual"]
-            and (not auto or "--strict-mcp-config" in args)
+            and (not auto or strict_mcp)
             and cli_option_values(args, "--setting-sources") == [""]
             and not {arg.split("=", 1)[0] for arg in args} & {
                 "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--inherit-permission-mode",

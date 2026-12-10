@@ -357,27 +357,30 @@ class ChannelTests(unittest.TestCase):
                 self.assertNotIn(proof, str(execute.call_args.args[1]))
                 self.assertNotIn(proof, (folder / "state.json").read_text())
 
-    def test_only_manual_launch_loads_the_controller_approved_mcp_servers(self):
+    def test_all_project_launch_modes_load_only_the_controller_approved_mcp_servers(self):
         proof = f"{uuid.uuid4()}.{uuid.uuid4()}.{'a' * 64}"
         mcp = {"command": "/bin/sh", "args": ["-c", "fixture"], "env": {"CAGE_BRIDGE_ORIGIN": proof}}
         approved = {
             "native-bridge": mcp,
             "ragflow": {"type": "http", "url": "http://127.0.0.1/mcp"},
             "aseprite": {"type": "stdio", "command": "ssh", "args": ["100", "run-mcp"]},
+            "context7": {"type": "http", "url": "http://127.0.0.1/context7"},
+            "memos": {"type": "http", "url": "http://127.0.0.1/memos"},
         }
-        for mode, expected in (("manual", True), ("", False)):
-            with self.subTest(mode=mode):
+        for mode, bound in (("manual", True), ("auto", True), ("", False)):
+            with self.subTest(mode=mode), patch.object(channel.sys, "platform", "linux"):
                 connection = str(uuid.uuid4())
                 with patch.object(channel, "migrate_cage_policy"), patch.object(channel.os, "execvpe") as execute:
                     channel.launch({"id": connection, "prefix": ["claude"], "permission_mode": mode,
-                                    "bridge_mcp": approved, "bridge_read": True})
+                                    "bridge_mcp": approved, "bridge_read": bound})
                 args = execute.call_args.args[1]
                 folder = self.root / connection
                 servers = channel.read_json(folder / "mcp.json")["mcpServers"]
                 self.assertIsNotNone(servers.pop(connection, None))
-                self.assertEqual(servers, approved if expected else {})
-                self.assertEqual("--strict-mcp-config" in args, expected)
-                self.assertEqual(channel.read_json(folder / "state.json")["bridge_read"], expected)
+                self.assertEqual(servers, approved)
+                self.assertIn("--strict-mcp-config", args)
+                self.assertNotIn("--disable-slash-commands", args)
+                self.assertEqual(channel.read_json(folder / "state.json")["bridge_read"], bound)
                 self.assertNotIn(proof, str(args))
 
     def test_bridge_auto_approves_only_reads_in_the_bound_manual_session(self):
@@ -489,7 +492,7 @@ class ChannelTests(unittest.TestCase):
                 channel.launch(request)
                 args = execute.call_args.args[1]
                 self.assertEqual(args[args.index("--permission-mode") + 1], "manual")
-                self.assertIn("--disable-slash-commands", args)
+                self.assertEqual("--disable-slash-commands" in args, sys.platform != "linux")
                 state = channel.read_json(self.root / connection / "state.json")
                 self.assertFalse(channel.bridge_ready(state))
                 payload = {"session_id": self.session, "cwd": self.project,
@@ -498,6 +501,7 @@ class ChannelTests(unittest.TestCase):
                     channel.hook(connection)
                 if sys.platform != "linux":
                     continue
+                self.assertIn("--strict-mcp-config", args)
                 self.assertEqual(args[args.index("--setting-sources") + 1], "")
                 with channel.state_file(connection) as state, patch.dict(ready, {
                         "claude_manual_policy": lambda: True, "bridge_process_ready": lambda _: True}):
@@ -540,7 +544,7 @@ class ChannelTests(unittest.TestCase):
                  "bridge_connection": connection, "bridge_cli_id": self.session, "config": str(config)}
         facts = [str(binary), "--settings", str(folder / "settings.json"), "--mcp-config", str(folder / "mcp.json"),
                  "--dangerously-load-development-channels", "server:" + connection,
-                 "--permission-mode", "manual", "--disable-slash-commands", "--setting-sources", ""]
+                 "--permission-mode", "manual", "--strict-mcp-config", "--setting-sources", ""]
         cmdline = proc / str(pid) / "cmdline"
         for launcher in ("--session-id", "--resume"):
             args = [*facts, launcher, self.session]
@@ -549,13 +553,19 @@ class ChannelTests(unittest.TestCase):
             self.assertFalse(runtime["bridge_process_ready"]({**state, "bridge_start": 99}, proc))
             self.assertFalse(runtime["bridge_process_ready"]({**state, "bridge_channel_start": 101}, proc))
             self.assertFalse(runtime["bridge_process_ready"]({**state, "bridge_cli_id": str(uuid.uuid4())}, proc))
+            unscoped = [arg for arg in args if arg != "--strict-mcp-config"]
+            cmdline.write_bytes(os.fsencode("\0".join(unscoped) + "\0"))
+            self.assertFalse(runtime["bridge_process_ready"](state, proc))
+            cmdline.write_bytes(os.fsencode("\0".join([*unscoped, "--disable-slash-commands"]) + "\0"))
+            self.assertTrue(runtime["bridge_process_ready"](state, proc))
             for unsupported in ("--dangerously-skip-permissions", "--permission-mode=bypassPermissions", "--setting-sources=user"):
                 cmdline.write_bytes(os.fsencode("\0".join([*args, unsupported]) + "\0"))
                 self.assertFalse(runtime["bridge_process_ready"](state, proc), unsupported)
 
         old_auto_state = {**state, "bridge_auto": True}
         auto_state = {**old_auto_state, "bridge_external_auto": True}
-        auto_args = [*("auto" if arg == "manual" else arg for arg in facts), "--resume", self.session]
+        auto_args = [*("auto" if arg == "manual" else arg for arg in facts if arg != "--strict-mcp-config"),
+                     "--resume", self.session]
         runtime["bridge_launch_settings"](settings, True)
         channel.save(folder / "settings.json", settings)
         cmdline.write_bytes(os.fsencode("\0".join(auto_args) + "\0"))
@@ -588,6 +598,9 @@ class ChannelTests(unittest.TestCase):
         old_bridge = runtime["terminal_claude_arguments"](["claude"], ["claude"], True, "")
         self.assertEqual(old_bridge[old_bridge.index("--permission-mode") + 1], "manual")
         self.assertIn("--disable-slash-commands", old_bridge)
+        new_bridge = runtime["channel_terminal_arguments"](["claude"], ["claude"], True, "")
+        self.assertNotIn("--disable-slash-commands", new_bridge)
+        self.assertIn("--strict-mcp-config", new_bridge)
         with patch.dict(launch.__globals__, {"claude_manual_policy": lambda: True}):
             for args in ([], ["--continue"], ["--resume", self.session]):
                 self.assertEqual(launch(args), ["--permission-mode", "bypassPermissions", *args])
@@ -899,11 +912,16 @@ module['serve'](sys.argv[2])
             confirmed = {**start, "permission_mode": "default"}
             with patch.object(channel.sys, "stdin", io.StringIO(json.dumps(confirmed))):
                 channel.hook(self.session)
+        external = " \t\ufeff/mcp"
         with concurrent.futures.ThreadPoolExecutor(2) as workers:
-            replies = list(workers.map(lambda _: rpc(action="send", request_id=request, text="once", bridge=True), range(2)))
+            replies = list(workers.map(lambda _: rpc(action="send", request_id=request, text=external, bridge=True), range(2)))
         self.assertEqual(replies, [{"ok": True}, {"ok": True}])
         sent = json.loads(process.stdout.readline())
+        self.assertEqual(sent["method"], "notifications/claude/channel")
+        self.assertEqual(sent["params"]["content"], "外部消息正文：\n" + external)
         self.assertEqual(sent["params"]["meta"]["request_id"], request)
+        self.assertEqual(channel.read_json(path)["sent"][-1]["text"], external)
+        self.assertEqual(channel.client_runtime()["external_channel_text"]("请说明 /mcp"), "请说明 /mcp")
         self.assertFalse(select.select([process.stdout], [], [], 0.1)[0])
         self.assertIn("error", rpc(action="send", request_id=request, text="changed"))
         event({"method": "notifications/claude/channel/permission_request", "params": {

@@ -8,6 +8,7 @@ import {
   Power,
   RefreshCw,
   RotateCcw,
+  Workflow,
   X,
 } from "lucide-react";
 import { api, normalizeURL, native, nativeAvailable } from "./api";
@@ -747,10 +748,11 @@ function App() {
     else if (pending) openTerminalTab(pending);
     let result;
     try {
-      result = await api(kind === "codex" && sessionCapabilities.sessions ? "/terminals?providers=" + SESSION_PROVIDERS : "/terminals", {
-        workspace: path, kind,
-        ...extra,
-      });
+      result = kind === "claude-dispatch"
+        ? await api("/cli/dispatch-session", { workspace: path, request_id: pending.dispatchRequestId })
+        : await api(kind === "codex" && sessionCapabilities.sessions ? "/terminals?providers=" + SESSION_PROVIDERS : "/terminals", {
+          workspace: path, kind, ...extra,
+        });
     } catch (error) {
       if (!pending) throw error;
       pendingClosed.current.delete(pending.id);
@@ -764,7 +766,7 @@ function App() {
     }
     showTerminal(result, pending?.id);
     sessionsChanged();
-    if (kind === "claude" && result.claude_account_id &&
+    if ((kind === "claude" || kind === "claude-dispatch") && result.claude_account_id &&
         !claudeProfiles.accounts?.some((profile) => profile.id === result.claude_account_id)) {
       claudeProfiles.load();
     }
@@ -1061,7 +1063,7 @@ function App() {
     if (session.workspace) setSelectedProject(session.workspace);
   };
   // Resolves the error text when the session could not be opened.
-  const openSessionTerminal = async (session, recovery = null) => {
+  const openSessionTerminal = async (session, recovery = null, dispatch = false) => {
     if (!recovery) rememberTerminalFocus(null);
     const codex = isCodexSession(session);
     if (!recovery && codex) {
@@ -1069,7 +1071,7 @@ function App() {
       const choice = codexSessionAction(session, tabs);
       if (choice.action === "focus") { void select(choice.tabId); return ""; }
       if (choice.action === "readonly") { showSessionPane(session); return ""; }
-    } else if (session.running) return "";
+    } else if (session.running && !dispatch) return "";
     if (sessionOpenRequest.current?.id === session.id) return "";
     sessionOpenRequest.current?.controller.abort();
     const controller = new AbortController();
@@ -1079,7 +1081,9 @@ function App() {
     setSessionOpenError(null);
     const timer = setTimeout(() => controller.abort(new Error("打开会话超时，历史已保留。请重新打开；若仍失败，请在设置中导出诊断包。")), 60000);
     try {
-      const view = await api("/cli/sessions/" + session.id + "/open", recovery ? { recover_terminal_id: recovery.terminal } : {}, undefined, {}, { signal: controller.signal });
+      const view = await (dispatch
+        ? api("/cli/dispatch-session", { workspace: session.workspace, session_id: session.id }, undefined, {}, { signal: controller.signal })
+        : api("/cli/sessions/" + session.id + "/open", recovery ? { recover_terminal_id: recovery.terminal } : {}, undefined, {}, { signal: controller.signal }));
       const terminals = await api("/terminals", undefined, undefined, {}, { signal: controller.signal });
       if (sessionOpenRequest.current !== request || recovery && terminalFocus.current !== recovery) return;
       const terminal = terminals.find(item => item.id === view.desktop_terminal_id && item.cli_session_id === session.id);
@@ -1118,6 +1122,20 @@ function App() {
       }
     }
   };
+  const enableSessionDispatch = (tab) => {
+    const session = tab.historySession || { id: tab.cli_session_id, workspace: tab.workspace, title: tab.title };
+    void confirm({
+      title: "为这条 Claude 会话启用指挥中心回推？",
+      body: "请先在原终端退出 Claude Code。启用后会用 Auto 接续原会话，指挥中心会把这条会话派出的任务结果送回这里。",
+      confirm: "启用并接续", pendingLabel: "正在接续…",
+      submit: async () => {
+        const message = await openSessionTerminal(session, null, true);
+        if (message) throw new Error(message);
+      },
+    });
+  };
+  const canEnableSessionDispatch = (tab) => Boolean(tab?.cli_session_id && !tab.bridge_dispatch &&
+    tab.workspace === status?.bridge_dispatch_workspace && !isCodexTab(tab) && !isCodexSession(tab.historySession));
   const archiveSession = async (session, anchor, closing = false) => {
     await confirm({...archiveCopy(session, { closing }), pendingLabel:"正在归档…", anchor,
       submit: async () => {
@@ -1180,6 +1198,7 @@ function App() {
   };
   const terminalMenuAt = (location) => terminalChoice?.anchor?.dataset.terminalLocation === location && (
     <TerminalMenu choice={terminalChoice} busy={busy} codex={codexUI.menu} codexLabel={codexMenuLabel(sessionCapabilities)}
+      dispatch={terminalChoice.path === status?.bridge_dispatch_workspace}
       agents={agentCatalog.agents}
       herdr={herdr}
       magpie={magpie}
@@ -2099,7 +2118,10 @@ function App() {
         <CodexTerminalActions store={sessionList} tab={tab} pinned={Boolean(metadata[tab.id]?.pinned)} busy={busy}
           onPin={() => pinTab(tab.id)} onRename={() => renameTab(tab)}
           onReopen={() => openSessionTerminal({ id: tab.cli_session_id, provider: "codex", workspace: tab.workspace, title: tab.title })} />
-        {expandButton(tab)}</> : expandButton(tab)}
+        {expandButton(tab)}</> : <>
+        {canEnableSessionDispatch(tab) && <button className="icon-button" type="button" disabled={busy || openingSession === tab.cli_session_id}
+          aria-label="启用指挥中心回推" title="启用指挥中心回推" onClick={() => enableSessionDispatch(tab)}><Workflow size={16} /></button>}
+        {expandButton(tab)}</>}
       location={location} triggerRef={!tab || tab.id === active ? terminalTrigger : undefined}
       menu={terminalMenuAt(location)} onClose={() => closeTab(tab)} />;
   };
@@ -2325,6 +2347,7 @@ function App() {
             onProjectRefresh={projectFilesCached ? refreshProjectFiles : undefined}
             projectRefreshing={projectRefreshing}
             onSessionOpen={openSessionTerminal}
+            sessionDispatch={tab => canEnableSessionDispatch(tab) ? () => enableSessionDispatch(tab) : null}
             openingSession={openingSession}
             sessionOpenError={sessionOpenError}
             onSessionArchive={archiveSession}

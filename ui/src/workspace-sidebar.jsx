@@ -59,6 +59,7 @@ export function WorkspaceSidebar({
   onProjectRefresh,
   projectRefreshing,
   onSessionOpen,
+  sessionDispatch,
   openingSession,
   sessionOpenError,
   onSessionArchive,
@@ -508,6 +509,7 @@ export function WorkspaceSidebar({
                       saved={rowMetadata}
                       agentsById={agentsById}
                       openingSession={openingSession}
+                      sessionDispatch={sessionDispatch}
                       sessionOpenError={sessionOpenError}
                       active={home || desktopOpen ? "" : active}
                       label={`${project} 的终端`}

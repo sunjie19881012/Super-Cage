@@ -24,16 +24,17 @@ var (
 )
 
 type terminalRequest struct {
-	Workspace       string `json:"workspace"`
-	Kind            string `json:"kind"`
-	ClaudeAccountID string `json:"claude_account_id"`
-	CodexAccountID  string `json:"codex_account_id"`
-	AgentID         string `json:"agent_id,omitempty"`
-	AccountID       string `json:"account_id,omitempty"`
-	LoginMode       string `json:"login_mode,omitempty"`
-	sharedID        string
-	recoverTerminal string
-	recoverCLIID    string
+	Workspace            string `json:"workspace"`
+	Kind                 string `json:"kind"`
+	ClaudeAccountID      string `json:"claude_account_id"`
+	CodexAccountID       string `json:"codex_account_id"`
+	AgentID              string `json:"agent_id,omitempty"`
+	AccountID            string `json:"account_id,omitempty"`
+	LoginMode            string `json:"login_mode,omitempty"`
+	sharedID             string
+	recoverTerminal      string
+	recoverCLIID         string
+	bridgeProjectDefault bool
 	// codexSession: the client knows Codex sessions, so a Codex terminal from
 	// the menu becomes one.
 	codexSession bool
@@ -665,6 +666,10 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 	// Login works even when the last project is disconnected or has moved.
 	// It always runs from the guest home, without loading project settings.
 	workspace := s.workspace()
+	bridgeWorkspace := ""
+	if input.Kind == "claude" && input.bridgeProjectDefault && command == "claude" {
+		bridgeWorkspace = s.bridgeNativeMCPWorkspace()
+	}
 	var err error
 	var selection claudeSelection
 	selected := false // selection was made together with the project connection
@@ -677,7 +682,7 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 			var connect func() error
 			if workspace, connect, err = s.prepareProject(input.Workspace, false); err == nil {
 				selection, err = connectAndSelect(connect, func() (claudeSelection, error) {
-					if sharedRecord != nil && sharedRecord.BridgeOwner != "" {
+					if bridgeWorkspace != "" && workspace == bridgeWorkspace || sharedRecord != nil && sharedRecord.BridgeOwner != "" {
 						return s.selectClaudeAccount(input.ClaudeAccountID, false, workspace)
 					}
 					return s.selectTerminalClaudeAccount(command, input.ClaudeAccountID, false, workspace)
@@ -691,8 +696,9 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 			return nil, err
 		}
 	}
+	projectBridge := bridgeWorkspace != "" && workspace == bridgeWorkspace
 	herdrTakeover := s.shouldTakeoverWithHerdr()
-	if sharedRecord != nil && sharedRecord.BridgeOwner != "" {
+	if projectBridge || sharedRecord != nil && sharedRecord.BridgeOwner != "" {
 		herdrTakeover = false
 	}
 	launchCommand := command
@@ -836,7 +842,7 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 	// inside Herdr instead of binding a mobile conversation channel whose host
 	// lifecycle would desync on Herdr detach.
 	if input.Kind == "claude" && sharedCLILauncher(command) && !(input.sharedID == "" && herdrTakeover) {
-		script, conversation, err = s.prepareTerminalConversation(workspace, selection, input.sharedID)
+		script, conversation, err = s.prepareTerminalConversation(workspace, selection, input.sharedID, projectBridge)
 		if err != nil {
 			return nil, err
 		}
@@ -961,9 +967,11 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 		_ = s.noteWorkbenchHerdrUse()
 	}
 	if err == nil && conversation != nil {
+		bridgeDispatch := s.bridgeAutoEnabled(conversation)
 		session.mu.Lock()
 		session.sharedID = conversation.ID
 		session.connectionID = conversation.Connection
+		session.bridgeDispatch = bridgeDispatch
 		session.mu.Unlock()
 		s.mobileCLI.mu.Lock()
 		conversation.TerminalID = session.id

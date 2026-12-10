@@ -760,8 +760,8 @@ def launch(request):
             settings["statusLine"] = {"type": "command", "command": _runtime["command_text"](prefix[2], ["statusline", prefix[4]])}
     save(folder / "settings.json", settings)
     argv = _runtime["command"](__file__, ["serve", connection])
-    config = {"mcpServers": {connection: {"command": argv[0], "args": argv[1:]},
-                             **(request.get("bridge_mcp", {}) if bridge_manual else {})}}
+    approved_servers = request.get("bridge_mcp", {})
+    config = {"mcpServers": {**approved_servers, connection: {"command": argv[0], "args": argv[1:]}}}
     save(folder / "mcp.json", config)
     with state_file(connection) as state:
         if live(state.get("pid")) and not state.get("closed"):
@@ -793,7 +793,7 @@ def launch(request):
         state["policy_unavailable"] = policy_available is False
     args = [*request["prefix"], "--settings", _runtime["path"](folder / "settings.json"), "--mcp-config", _runtime["path"](folder / "mcp.json"),
             "--dangerously-load-development-channels", "server:" + connection]
-    if bridge_read:
+    if approved_servers or bridge_read:
         args.append("--strict-mcp-config")
     for directory in request.get("additional_directories", []):
         if not isinstance(directory, str) or not Path(directory).is_absolute() or not Path(directory).is_dir():
@@ -808,7 +808,7 @@ def launch(request):
         args += ["--resume", str(Path(_runtime["path"](expected.parent)) / expected.name), "--fork-session", "--session-id", session_id]
     else:
         args += ["--resume", session_id] if request.get("resume") else ["--session-id", session_id]
-    if finalize := _runtime.get("terminal_claude_arguments"):
+    if finalize := _runtime.get("channel_terminal_arguments") or _runtime.get("terminal_claude_arguments"):
         args = finalize(args, prefix, bridge_mode, state.get("handoff_permission_mode"))
     elif bridge_manual or state.get("handoff_permission_mode") == "manual":
         args += ["--permission-mode", "manual"]
@@ -876,6 +876,7 @@ def serve(connection):
                         else:
                             if state.get("busy") or state.get("pending_send"):
                                 raise ValueError("这段会话已有消息正在处理，请等待后重试")
+                            content = client_runtime().get("external_channel_text", str)(text)
                             state.pop("stopped", None)
                             state["pending_send"] = request_id
                             state["bridge_external"] = True
@@ -884,7 +885,8 @@ def serve(connection):
                             # Persist admission before writing to the CLI. A lost
                             # acknowledgement must never replay a channel event.
                             save(ROOT / connection / "state.json", state)
-                            emit({"method": "notifications/claude/channel", "params": {"content": text, "meta": {"request_id": request_id}}})
+                            emit({"method": "notifications/claude/channel", "params": {
+                                "content": content, "meta": {"request_id": request_id}}})
                     elif action == "approve":
                         pending = state.get("approvals", [])
                         if not pending or pending[0]["id"] != request["approval_id"] or type(request["allow"]) is not bool:

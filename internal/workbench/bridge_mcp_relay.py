@@ -74,7 +74,7 @@ class Relay:
         self.initialized = None
         self.readers = set()
 
-    async def connect(self):
+    async def connect(self, first_initialize=None):
         process = await asyncio.create_subprocess_exec(
             *self.command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             limit=FRAME_LIMIT,
@@ -82,16 +82,25 @@ class Relay:
         peer = Peer(process)
         try:
             await peer.send(f"CAGE-ORIGIN {self.origin}\n".encode())
-            if self.initialize is not None:
-                await peer.send(encode(self.initialize))
-                reply = json.loads(await asyncio.wait_for(process.stdout.readline(), HANDSHAKE_TIMEOUT))
-                if (not isinstance(reply, dict) or request_id(reply) != request_id(self.initialize)
-                        or not isinstance(reply.get("result"), dict)
-                        or reply["result"].get("protocolVersion") != self.protocol):
+            initialize = self.initialize if self.initialize is not None else first_initialize
+            if initialize is not None:
+                await peer.send(encode(initialize))
+                frame = await asyncio.wait_for(process.stdout.readline(), HANDSHAKE_TIMEOUT)
+                if not frame:
+                    raise EOFError("SSH closed before the initialize reply")
+                reply = json.loads(frame)
+                result = reply.get("result") if isinstance(reply, dict) else None
+                protocol = result.get("protocolVersion") if isinstance(result, dict) else None
+                if (request_id(reply) != request_id(initialize) or not isinstance(protocol, str)
+                        or self.protocol is not None and protocol != self.protocol):
                     raise ValueError("native bridge negotiation failed")
                 if self.initialized is not None:
                     await peer.send(encode(self.initialized))
-        except (OSError, asyncio.TimeoutError, ValueError):
+                if first_initialize is not None:
+                    self.initialize, self.protocol = initialize, protocol
+                    output(reply)
+        except (OSError, asyncio.TimeoutError, EOFError, ValueError) as error:
+            print(f"native-bridge SSH handshake failed ({type(error).__name__})", file=sys.stderr)
             await peer.close()
             return None
         self.peer = peer
@@ -116,12 +125,7 @@ class Relay:
                 if self.peer is not peer:
                     return
                 for response in requests(message):
-                    pending = peer.pending.pop(request_id(response), None)
-                    if (isinstance(pending, dict) and pending.get("method") == "initialize"
-                            and isinstance(response.get("result"), dict)
-                            and isinstance(response["result"].get("protocolVersion"), str)):
-                        self.initialize = pending
-                        self.protocol = response["result"]["protocolVersion"]
+                    peer.pending.pop(request_id(response), None)
                 output(message)
         except (OSError, ValueError):
             pass
@@ -142,12 +146,16 @@ class Relay:
         if peer is None:
             if not ids:
                 return
+            first_initialize = message if isinstance(message, dict) and message.get("method") == "initialize" else None
             try:
-                peer = await self.connect()
-            except OSError:
+                peer = await self.connect(first_initialize)
+            except OSError as error:
+                print(f"native-bridge SSH could not start ({type(error).__name__})", file=sys.stderr)
                 peer = None
             if peer is None:
                 unavailable(message, sent=False)
+                return
+            if first_initialize is not None:
                 return
 
         peer.pending.update(dict.fromkeys(ids, message))

@@ -103,6 +103,10 @@ func (s *Server) bridgeAutoEnabled(record *mobileRecord) bool {
 	if runtime.GOOS != "linux" || record.BridgeManaged || record.BridgeOwner == "" || !mobileID(record.ID) {
 		return false
 	}
+	if record.BridgeAuto {
+		return true
+	}
+	// Keep the original opt-in working for profiles that already use it.
 	path := filepath.Join(s.profile, bridgeAutoSession)
 	if host.CheckPrivateFile(path) != nil {
 		return false
@@ -119,15 +123,7 @@ func (s *Server) bridgeAutoEnabled(record *mobileRecord) bool {
 // The owner can opt one workspace into the WSL stdio relay. The launch path
 // never executes MCP commands sourced from a file in the workspace.
 func (s *Server) bridgeNativeMCP(workspace, origin string) map[string]any {
-	if runtime.GOOS != "linux" || !filepath.IsAbs(workspace) || origin == "" {
-		return nil
-	}
-	file := filepath.Join(s.profile, bridgeNativeWorkspace)
-	if host.CheckPrivateFile(file) != nil {
-		return nil
-	}
-	allowed, err := os.ReadFile(file)
-	if err != nil || strings.TrimSuffix(string(allowed), "\n") != workspace {
+	if workspace == "" || origin == "" || workspace != s.bridgeNativeMCPWorkspace() {
 		return nil
 	}
 	return map[string]any{
@@ -138,6 +134,22 @@ func (s *Server) bridgeNativeMCP(workspace, origin string) map[string]any {
 			"wsl", `exec "$HOME/.local/bin/agent-native-bridge-mcp-origin"`},
 		"env": map[string]string{"CAGE_BRIDGE_ORIGIN": origin},
 	}
+}
+
+func (s *Server) bridgeNativeMCPWorkspace() string {
+	if !s.bridgeSupported() {
+		return ""
+	}
+	file := filepath.Join(s.profile, bridgeNativeWorkspace)
+	if host.CheckPrivateFile(file) != nil {
+		return ""
+	}
+	allowed, err := os.ReadFile(file)
+	workspace := strings.TrimSuffix(string(allowed), "\n")
+	if err != nil || !filepath.IsAbs(workspace) {
+		return ""
+	}
+	return workspace
 }
 
 // Only the controller owner can approve extra MCPs for this workspace.
@@ -337,7 +349,7 @@ func (s *Server) bridgeAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	grant.ID = id
-	if err := s.bindBridgeSession(r.Context(), grant, input.Session, grants); err != nil {
+	if err := s.bindBridgeSession(r.Context(), grant, input.Session, grants, false); err != nil {
 		requestError(w, err)
 		return
 	}
@@ -346,13 +358,20 @@ func (s *Server) bridgeAdmin(w http.ResponseWriter, r *http.Request) {
 
 // Explicit binding must be done by the owner before opening a replacement
 // terminal. A live personal terminal is never switched over in place.
-func (s *Server) bindBridgeSession(ctx context.Context, grant bridgeGrant, id string, grants map[string]bridgeGrant) error {
+func (s *Server) bindBridgeSession(ctx context.Context, grant bridgeGrant, id string, grants map[string]bridgeGrant, auto bool) error {
 	if !s.op.TryLock() {
 		return errTerminalBusy
 	}
 	defer s.op.Unlock()
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if auto {
+		s.account.mu.Lock()
+		defer s.account.mu.Unlock()
+		if !s.mobileAuthorized(ctx) {
+			return errMobileLocked
+		}
 	}
 	m := &s.mobileCLI
 	m.mu.Lock()
@@ -361,17 +380,23 @@ func (s *Server) bindBridgeSession(ctx context.Context, grant bridgeGrant, id st
 	if err != nil {
 		return err
 	}
-	if bridgeOwns(record, grant) {
+	if bridgeOwns(record, grant) && (!auto || record.BridgeAuto && !record.BridgeManaged) {
 		return nil
 	}
 	_, previousGrantActive := grants[record.BridgeOwner]
-	if record.Workspace != grant.Project || previousGrantActive || !record.Terminal || record.codex() ||
-		record.Deleted || record.Archived || record.Deleting || !record.TerminalClosed || record.TerminalRunning ||
+	closed := record.TerminalClosed
+	if auto && !closed {
+		terminal := s.boundTerminal(record)
+		closed = terminal != nil && !terminal.ownsConversation()
+	}
+	if record.Workspace != grant.Project || previousGrantActive && record.BridgeOwner != grant.ID || !record.Terminal || record.codex() || record.BridgeManaged ||
+		record.Deleted || record.Archived || record.Deleting || !closed || record.TerminalRunning ||
 		(record.TerminalApplication != "" && record.TerminalApplication != "cage") || record.Switch != nil ||
 		(record.Launcher != "" && record.Launcher != "claude") {
-		return errors.New("关闭该 Cage Claude 终端后才能显式绑定给桥接凭据")
+		return errors.New("请先退出这条 Cage Claude 会话中的 Claude Code，再接续原会话并启用回推")
 	}
 	record.BridgeOwner, record.PermissionMode = grant.ID, "manual"
+	record.BridgeAuto = record.BridgeAuto || auto
 	record.BridgeReady = nil
 	record.changed()
 	if err := writePrivate(mobileRecordPath(s.profile, id), record); err != nil {

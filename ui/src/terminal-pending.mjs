@@ -4,7 +4,7 @@
 // main.jsx owns the tab list and calls these.
 
 const pendingPrefix = "terminal:pending-";
-const pendingTitles = { claude: "Claude", codex: "Codex", herdr: "Herdr", "magpie-tui": "Magpie TUI" };
+const pendingTitles = { claude: "Claude", "claude-dispatch": "Claude", codex: "Codex", herdr: "Herdr", "magpie-tui": "Magpie TUI" };
 let sequence = 0;
 
 export const isPendingTerminal = (id) => typeof id === "string" && id.startsWith(pendingPrefix);
@@ -16,6 +16,7 @@ export function pendingTerminalTab(workspace, kind) {
   return {
     id: pendingPrefix + ++sequence, kind: "terminal", pending: true, error: "",
     workspace, terminalKind: kind, title: pendingTitles[kind] || "终端",
+    ...(kind === "claude-dispatch" && { dispatchRequestId: crypto.randomUUID() }),
   };
 }
 

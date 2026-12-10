@@ -37,6 +37,7 @@ type agentWindowRoute struct {
 const agentTransportReason = "Use native.submit with the same accountDevice or desktop action. Transport credentials are not exported."
 
 var agentWindowRoutes = []agentWindowRoute{
+	{"POST " + bridgeDispatchPath, "Enabling automatic returns on a Claude conversation is done by the person in the workbench.", "open_desktop"},
 	// The launcher's and the window's own transports.
 	{"/api/session", agentTransportReason, "native.submit"},
 	{"/api/launch", agentTransportReason, "native.submit"},

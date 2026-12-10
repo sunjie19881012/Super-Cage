@@ -21,6 +21,7 @@ func (s *Server) mobileCLIRoutes(mux routeRegistrar) {
 	// Desktop history follows the selected local or SSH host. Mobile routes
 	// remain pinned to the paired computer by the remote gateway.
 	mux.HandleFunc("GET /api/cli/sessions", s.mobileSessions)
+	mux.HandleFunc("POST "+bridgeDispatchPath, s.bridgeDispatchSession)
 	mux.HandleFunc("GET /api/cli/sessions/{id}", s.mobileSessionView)
 	mux.HandleFunc("POST /api/cli/sessions/{id}/open", s.mobileOpenTerminal)
 	mux.HandleFunc("POST /api/cli/sessions/{id}/metadata", s.mobileSessionMetadata)
@@ -53,14 +54,20 @@ func (s *Server) mobileCLIRoutes(mux routeRegistrar) {
 	mux.HandleFunc("POST /api/mobile/cli/sessions/{id}/earlier/{cli}/separate", s.mobileSeparateEarlier)
 }
 
+type mobileOpenRequest struct {
+	Automatic       bool   `json:"automatic"`
+	RecoverTerminal string `json:"recover_terminal_id"`
+}
+
 func (s *Server) mobileOpenTerminal(w http.ResponseWriter, r *http.Request) {
-	var input struct {
-		Automatic       bool   `json:"automatic"`
-		RecoverTerminal string `json:"recover_terminal_id"`
-	}
+	var input mobileOpenRequest
 	if !readJSON(w, r, &input) {
 		return
 	}
+	s.openMobileTerminal(w, r, input)
+}
+
+func (s *Server) openMobileTerminal(w http.ResponseWriter, r *http.Request, input mobileOpenRequest) {
 	_, bridge := bridgeScope(r.Context())
 	if bridge && (input.Automatic || input.RecoverTerminal != "") {
 		http.Error(w, "桥接会话只能打开已登记的 Cage 终端", http.StatusForbidden)
@@ -192,7 +199,8 @@ func (s *Server) mobileOpenTerminal(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	terminal, err := s.createTerminal(terminalRequest{Workspace: view.Workspace, Kind: "claude", sharedID: view.ID, requestContext: r.Context(),
-		recoverTerminal: input.RecoverTerminal, recoverCLIID: view.nativeResumeID})
+		recoverTerminal: input.RecoverTerminal, recoverCLIID: view.nativeResumeID,
+		bridgeProjectDefault: !bridge && !strings.HasPrefix(r.URL.Path, "/api/mobile/") && s.bridgeDispatchWindow(r)})
 	if err != nil {
 		http.Error(w, err.Error(), 409)
 		return

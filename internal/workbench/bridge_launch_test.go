@@ -3,6 +3,7 @@ package workbench
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -22,10 +23,16 @@ func TestBridgeLaunchReopenAndRecover(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 unavailable")
 	}
-	for _, action := range []string{"create", "reopen", "recover"} {
+	for _, action := range []string{"create", "reopen", "recover", "dispatch-new", "dispatch-resume",
+		"project-new", "project-reopen", "project-manual", "project-recover", "project-personal"} {
 		t.Run(action, func(t *testing.T) {
 			s := testServer(t)
 			s.ready = true
+			dispatch := strings.HasPrefix(action, "dispatch-")
+			projectDefault := strings.HasPrefix(action, "project-")
+			personal := action == "project-personal"
+			fresh := action == "create" || action == "dispatch-new" || action == "project-new"
+			recovery := action == "recover" || action == "project-recover"
 			project, home := t.TempDir(), t.TempDir()
 			s.preferences.Workspace = project
 			if err := writePrivate(filepath.Join(s.profile, "environment.json"), map[string]string{"directory": project}); err != nil {
@@ -45,8 +52,14 @@ mode, arg = sys.argv[1:3]
 data = json.loads(arg) if arg != "-" else json.load(sys.stdin)
 record = Path.home() / "launch.json"
 started = record.is_file()
+case = os.environ["BRIDGE_TEST_CASE"]
 if mode == "launch":
-    assert data["permission_mode"] == "manual"
+    expected = None if case == "project-personal" else (
+        "auto" if case.startswith("dispatch-") or case in ("project-new", "project-reopen", "project-recover") else "manual")
+    assert data.get("permission_mode") == expected
+    if case.startswith(("dispatch-", "project-")):
+        assert data.get("bridge_read", False) == (case != "project-personal")
+        assert set(data["bridge_mcp"]) == {"native-bridge", "aseprite", "ragflow", "memos", "context7"}
     record.write_text(json.dumps(data))
     print("fixture bridge terminal ready", flush=True)
     sys.stdin.read()
@@ -83,17 +96,49 @@ elif mode == "rpc":
 				s.bridgeHandler().ServeHTTP(w, req)
 				return w
 			}
-			if action != "create" {
+			if !fresh {
+				var initialGrant *bridgeGrant
+				if !dispatch && !projectDefault {
+					initialGrant = &grant
+				}
 				if _, err := s.mobileCLI.createWithGrant(s.profile, project, id, "", func(record *mobileRecord) {
 					record.Terminal, record.Resume = true, true
-					record.TerminalClosed = action == "reopen"
-					record.TerminalRunning = action == "recover"
-					if action == "recover" {
+					record.TerminalClosed = !recovery
+					record.TerminalRunning = recovery
+					if action == "project-manual" {
+						record.PermissionMode = "manual"
+					}
+					if recovery {
 						record.TerminalID = "1234567890abcdef"
 					}
 					record.Connection = uuid.NewString()
 					record.GuestWorkspace = project
-				}, &grant); err != nil {
+				}, initialGrant); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var originalCLIID string
+			if !fresh && (dispatch || projectDefault) {
+				record, err := s.mobileCLI.record(s.profile, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				originalCLIID = record.CLIID
+			}
+			if dispatch || projectDefault {
+				s.bridge.socket = "fixture-bridge.sock"
+				if err := os.WriteFile(filepath.Join(s.profile, bridgeNativeWorkspace), []byte(project+"\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				servers := map[string]map[string]string{
+					"aseprite": {"type": "stdio", "command": "/usr/bin/fixture"},
+					"ragflow":  {"type": "http", "url": "http://127.0.0.1/ragflow"},
+					"memos":    {"type": "http", "url": "http://127.0.0.1/memos"},
+					"context7": {"type": "http", "url": "http://127.0.0.1/context7"},
+				}
+				if err := writePrivate(filepath.Join(s.profile, bridgeWorkspaceMCPFile), map[string]any{
+					"workspace": project, "mcpServers": servers,
+				}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -106,10 +151,78 @@ elif mode == "rpc":
 				if w := bridgeRequest("POST", entry+"/"+id+"/open", map[string]bool{}); w.Code != 200 {
 					t.Fatalf("reopen: %d %s", w.Code, w.Body.String())
 				}
-			case "recover":
+			case "recover", "project-recover":
 				epoch, _ := s.account.access()
 				if err := s.restoreWorkbenchTerminal(context.WithValue(context.Background(), accountEpochKey{}, epoch), id); err != nil {
 					t.Fatal("recover", err)
+				}
+			case "dispatch-new", "dispatch-resume":
+				field := "request_id"
+				if action == "dispatch-resume" {
+					field = "session_id"
+				}
+				body, _ := json.Marshal(map[string]string{"workspace": project, field: id})
+				window := func(browser, agent bool) *httptest.ResponseRecorder {
+					req := httptest.NewRequest("POST", s.origin+bridgeDispatchPath, strings.NewReader(string(body)))
+					req.Header.Set("Origin", s.origin)
+					req.Header.Set("Content-Type", "application/json")
+					req.AddCookie(&http.Cookie{Name: s.cookieName(), Value: s.session})
+					if browser {
+						req.Header.Set("Sec-Fetch-Site", "same-origin")
+					}
+					if agent {
+						req.Header.Set(agentRequestHeader, "1")
+					}
+					w := httptest.NewRecorder()
+					s.handler().ServeHTTP(w, req)
+					return w
+				}
+				if w := window(true, true); w.Code != http.StatusForbidden {
+					t.Fatalf("agent enabled returns: %d", w.Code)
+				}
+				if w := window(false, false); w.Code != http.StatusForbidden {
+					t.Fatalf("non-window enabled returns: %d", w.Code)
+				}
+				if w := window(true, false); w.Code != http.StatusOK {
+					t.Fatalf("%s: %d %s", action, w.Code, w.Body.String())
+				}
+				record, err := s.mobileCLI.record(s.profile, id)
+				if err != nil || !record.BridgeAuto || record.BridgeManaged || originalCLIID != "" && record.CLIID != originalCLIID {
+					t.Fatalf("window authorization did not preserve original conversation: %v", err)
+				}
+			case "project-new", "project-reopen", "project-manual", "project-personal":
+				endpoint := "/api/cli/sessions/" + id + "/open"
+				body := "{}"
+				if fresh {
+					endpoint = "/api/terminals"
+					raw, _ := json.Marshal(map[string]string{"workspace": project, "kind": "claude"})
+					body = string(raw)
+				}
+				req := httptest.NewRequest("POST", s.origin+endpoint, strings.NewReader(body))
+				req.Header.Set("Origin", s.origin)
+				req.Header.Set("Content-Type", "application/json")
+				if !personal {
+					req.Header.Set("Sec-Fetch-Site", "same-origin")
+				}
+				req.AddCookie(&http.Cookie{Name: s.cookieName(), Value: s.session})
+				w := httptest.NewRecorder()
+				s.handler().ServeHTTP(w, req)
+				if w.Code != http.StatusOK {
+					t.Fatalf("%s: %d %s", action, w.Code, w.Body.String())
+				}
+				if fresh {
+					var terminal struct {
+						SessionID string `json:"cli_session_id"`
+					}
+					if json.Unmarshal(w.Body.Bytes(), &terminal) != nil || !mobileID(terminal.SessionID) {
+						t.Fatalf("new terminal did not expose its conversation id: %s", w.Body.String())
+					}
+					id = terminal.SessionID
+				}
+				record, err := s.mobileCLI.record(s.profile, id)
+				if err != nil || bridgeOwns(record, grant) == personal || record.BridgeManaged ||
+					record.BridgeAuto != (!personal && action != "project-manual") || originalCLIID != "" && record.CLIID != originalCLIID {
+					t.Fatalf("project authorization did not preserve original conversation and mode: %v", err)
 				}
 			}
 			var launch map[string]any
@@ -119,8 +232,34 @@ elif mode == "rpc":
 					break
 				}
 			}
-			if launch["permission_mode"] != "manual" || (action != "create" && launch["resume"] == nil) {
-				t.Fatalf("%s lost its manual mode or resume binding: %#v", action, launch)
+			var mode any = "manual"
+			if personal {
+				mode = nil
+			} else if dispatch || projectDefault && action != "project-manual" {
+				mode = "auto"
+			}
+			if launch["permission_mode"] != mode || (!fresh && launch["resume"] == nil) {
+				t.Fatalf("%s lost its approval mode or resume binding: %#v", action, launch)
+			}
+			if dispatch || projectDefault {
+				var payload struct {
+					BridgeMCP map[string]struct{ Env map[string]string } `json:"bridge_mcp"`
+				}
+				data, _ := json.Marshal(launch)
+				_ = json.Unmarshal(data, &payload)
+				if len(payload.BridgeMCP) != 5 {
+					t.Fatalf("%s got %d MCP servers instead of five", action, len(payload.BridgeMCP))
+				}
+				proof := payload.BridgeMCP["native-bridge"].Env["CAGE_BRIDGE_ORIGIN"]
+				if personal {
+					if proof != "-" {
+						t.Fatal("a personal launch received a bridge-origin credential")
+					}
+					return
+				}
+				if w := bridgeRequest("POST", bridgeOriginPath, map[string]string{"proof": proof}); w.Code != 200 || !strings.Contains(w.Body.String(), id) {
+					t.Fatalf("dispatch did not enroll this source: %d %s", w.Code, w.Body.String())
+				}
 			}
 			rid := uuid.NewString()
 			w := bridgeRequest("POST", entry+"/"+id+"/messages", map[string]string{"request_id": rid, "text": "fixture"})

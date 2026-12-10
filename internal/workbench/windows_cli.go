@@ -284,7 +284,7 @@ func (s *Server) createWindowsCLITerminal(input terminalRequest) (*terminalSessi
 			if isCCS {
 				request["ccs_profile"] = launcher[1]
 			}
-			payload, found, err := s.prepareTerminalConversation(workspace, selection, input.sharedID)
+			payload, found, err := s.prepareTerminalConversation(workspace, selection, input.sharedID, false)
 			if err != nil {
 				return nil, err
 			}

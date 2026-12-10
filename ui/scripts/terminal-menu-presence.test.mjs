@@ -22,14 +22,15 @@ test("the 新建 menu offers Codex when it is present or unknown, and not when i
     const { TerminalMenu } = await vite.ssrLoadModule("/src/terminal-menu.jsx");
     const direct = { mode: "local", connection_id: "local" };
     const remote = (capabilities) => ({ mode: "remote", connection: { state: "connected", manifest: { capabilities } } });
-    const menu = (status, system = "debian-13", context = direct) => items(renderToStaticMarkup(React.createElement(TerminalMenu, {
+    const menu = (status, system = "debian-13", context = direct, dispatch = false) => items(renderToStaticMarkup(React.createElement(TerminalMenu, {
       choice: { anchor: null }, busy: false, codex: codexSurfaces(status, system, context).menu,
-      codexLabel: codexMenuLabel({ sessions: true }), onClose() {}, onSelect() {},
+      codexLabel: codexMenuLabel({ sessions: true }), dispatch, onClose() {}, onSelect() {},
     })));
     const today = ["普通终端", "Claude 终端", "Codex 会话"];
     assert.deepEqual(menu({ clients_unknown: true }), today, "unknown: as today");
     assert.deepEqual(menu({ clients: ["codex"] }), today, "present");
     assert.deepEqual(menu({}), ["普通终端", "Claude 终端"], "absent");
+    assert.deepEqual(menu({}, "debian-13", direct, true), ["普通终端", "Claude 终端", "Claude 终端（指挥中心回推）"]);
     assert.deepEqual(menu({ clients: ["antigravity-cli"] }), ["普通终端", "Claude 终端"], "another client only");
     assert.deepEqual(menu({ clients_unknown: true }, "macos"), ["普通终端", "Claude 终端"], "a macOS guest, as today");
     // An older remote host never reports presence, Codex installed or not: as today.

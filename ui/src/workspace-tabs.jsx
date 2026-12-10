@@ -14,6 +14,7 @@ import {
   Pin,
   PinOff,
   TerminalSquare,
+  Workflow,
   History,
   X,
 } from "lucide-react";
@@ -80,6 +81,7 @@ export function WorkspaceTabs({
   onReorder,
   splitDrag,
   openingSession,
+  sessionDispatch,
   sessionOpenError,
 }) {
   const [menu, setMenu] = useState(null);
@@ -322,6 +324,12 @@ export function WorkspaceTabs({
                 <Pin size={14} />
                 {saved[menu.tab.id]?.pinned ? "取消置顶" : "置顶标签"}
               </button>
+              {sessionDispatch?.(menu.tab) && (
+                <button role="menuitem" disabled={busy || openingSession === menu.tab.cli_session_id}
+                  onClick={() => { const enable = sessionDispatch(menu.tab); setMenu(null); enable?.(); }}>
+                  <Workflow size={14} />启用指挥中心回推
+                </button>
+              )}
               {menu.tab.earlierSession && (
                 <button
                   role="menuitem"
