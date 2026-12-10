@@ -1026,11 +1026,18 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 		}
 		return s.macOSClaudeLaunch(workspace, string(data)), record, nil
 	}
-	// A signal (143) or a normal exit (0) leaves an interactive terminal.
-	body := s.cliHelperCommand("launch-file", record.Connection) + "; [ $? -ne 1 ] || printf '\\n%s\\n' " + shellescape.Quote(terminalLaunchFailed) + "; exec bash -i"
+	launch := s.cliHelperCommand("launch-file", record.Connection)
+	body := launch + "; [ $? -ne 1 ] || printf '\\n%s\\n' " + shellescape.Quote(terminalLaunchFailed) + "; exec bash -i"
+	if launchConfigured {
+		// A plain shell could resume this history without the channel or its
+		// origin credential. Reopen via the workbench so it issues a new one.
+		body = launch + `; status=$?; printf '\n%s\n' ` + shellescape.Quote(bridgeTerminalEnded) + `; exit "$status"`
+	}
 	script := terminalDirectory(directory, root) + " && exec env TERM=xterm-256color COLORTERM=truecolor CAGE_WORKBENCH=1 bash -lic " + shellescape.Quote(body)
 	return script, record, nil
 }
+
+const bridgeTerminalEnded = "Super Cage：Claude Code 已结束。请从项目列表接续这条原会话，指挥中心会重新登记回推。"
 
 // terminalLaunchFailed follows a launch that ended with status 1 (the CLI exits
 // 0 when the person leaves it): its own message is just above.

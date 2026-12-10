@@ -61,6 +61,7 @@ else:
 record = Path.home() / "launch.json"
 started = record.is_file()
 case = os.environ["BRIDGE_TEST_CASE"]
+exited = Path.home() / "first-exit"
 if mode == "launch":
     expected = None if case == "project-personal" else (
         "auto" if case.startswith("dispatch-") or case in ("project-new", "project-reopen", "project-recover") else "manual")
@@ -70,10 +71,15 @@ if mode == "launch":
         assert set(data["bridge_mcp"]) == {"native-bridge", "aseprite", "ragflow", "memos", "context7"}
     record.write_text(json.dumps(data))
     print("fixture bridge terminal ready", flush=True)
-    sys.stdin.read()
+    if case == "project-reopen" and not exited.exists():
+        sys.stdin.readline()
+        exited.write_text(data["id"])
+    else:
+        sys.stdin.read()
 elif mode == "view":
+    running = started and (not exited.exists() or exited.read_text() != data["connection"])
     print(json.dumps({"cli_id":data["cli_id"],"config":str(Path.home()/".claude"),"workspace":data["project"],
-                      "connection":data["connection"],"running":started,"can_send":started,"bridge_ready":started,
+                      "connection":data["connection"],"running":running,"can_send":running,"bridge_ready":running,
                       "has_history":os.environ["BRIDGE_TEST_CASE"]!="create","native_history":os.environ["BRIDGE_TEST_CASE"]!="create",
                       "updated_at": time.time()}))
 elif mode == "active" or mode == "handoff":
@@ -274,6 +280,40 @@ elif mode == "rpc":
 			var reply mobileSession
 			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &reply) != nil || reply.AcknowledgedRequestID != rid {
 				t.Fatalf("%s did not forward a controlled send: %d %s", action, w.Code, w.Body.String())
+			}
+			if action == "project-reopen" {
+				first, err := s.mobileCLI.record(s.profile, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				terminal := s.boundTerminal(first)
+				if terminal == nil {
+					t.Fatal("reopened conversation has no terminal")
+				}
+				if err := terminal.enqueueInput(context.Background(), terminalInputLine("exit")); err != nil {
+					t.Fatal(err)
+				}
+				for deadline := time.Now().Add(5 * time.Second); !terminal.finished() && time.Now().Before(deadline); {
+					time.Sleep(25 * time.Millisecond)
+				}
+				if !terminal.finished() {
+					t.Fatal("exiting Claude left a shell which can bypass the managed reopen path")
+				}
+				oldProof := bridgeOrigin(bridgeGrant{ID: grant.ID, Digest: bridgeDigest(secret)}, id, first.Connection)
+				if w := bridgeRequest("POST", entry+"/"+id+"/open", map[string]bool{}); w.Code != http.StatusOK {
+					t.Fatalf("managed reopen after exit: %d %s", w.Code, w.Body.String())
+				}
+				second, err := s.mobileCLI.record(s.profile, id)
+				if err != nil || second.CLIID != first.CLIID || second.Connection == first.Connection || !second.BridgeAuto {
+					t.Fatalf("managed reopen did not preserve history and mode with a new connection: %v", err)
+				}
+				newProof := s.bridgeLaunchOrigin(second)
+				if w := bridgeRequest("POST", bridgeOriginPath, map[string]string{"proof": newProof}); w.Code != http.StatusOK {
+					t.Fatalf("replacement credential rejected: %d", w.Code)
+				}
+				if w := bridgeRequest("POST", bridgeOriginPath, map[string]string{"proof": oldProof}); w.Code != http.StatusForbidden {
+					t.Fatalf("old credential still accepted: %d", w.Code)
+				}
 			}
 		})
 	}
