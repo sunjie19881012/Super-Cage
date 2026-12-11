@@ -667,6 +667,22 @@ class ChannelTests(unittest.TestCase):
         cmdline.write_bytes(os.fsencode("\0".join([*auto_args, "--strict-mcp-config"]) + "\0"))
         self.assertTrue(runtime["bridge_process_ready"](auto_state, proc))
         self.assertTrue(runtime["bridge_process_ready"](old_auto_state, proc))
+        check = runtime["bridge_runtime_ready"]
+        fresh = {**auto_state, "bridge_manual": True, "cli_id": self.session, "bridge_started": True,
+                 "permission_mode": ""}
+        with patch.dict(check.__globals__, {
+                "claude_manual_policy": lambda: True,
+                "bridge_process_ready": lambda candidate: runtime["bridge_process_ready"](candidate, proc)}):
+            live = lambda process: process in (pid, channel_pid)
+            self.assertTrue(check(fresh, live), "Auto can receive the first message before a hook reports the mode")
+            self.assertFalse(check({**fresh, "permission_mode": "unverified"}, live))
+            self.assertFalse(check({**fresh, "bridge_started": False}, live))
+            self.assertFalse(check({**fresh, "channel_pid": None}, live))
+            self.assertFalse(check({**fresh, "bridge_channel_start": 101}, live))
+            self.assertFalse(check({**fresh, "bridge_launch_cli_id": self.session}, live))
+            cmdline.write_bytes(os.fsencode("\0".join([*auto_args, "--strict-mcp-config", "--permission-mode=manual"]) + "\0"))
+            self.assertFalse(check(fresh, live))
+            cmdline.write_bytes(os.fsencode("\0".join([*auto_args, "--strict-mcp-config"]) + "\0"))
         settings["permissions"].pop("ask")
         channel.save(folder / "settings.json", settings)
         self.assertFalse(runtime["bridge_process_ready"](auto_state, proc))

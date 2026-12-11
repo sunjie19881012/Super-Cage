@@ -288,8 +288,11 @@ def bridge_runtime_ready(state, live):
     mode = state.get("permission_mode")
     if sys.platform != "linux":
         return bridge_mode_allowed(state, mode)
+    # SessionStart may omit the mode. For a fresh Auto launch, the process
+    # proof below verifies --permission-mode auto until a hook reports a mode.
+    mode_pending = mode == "" and (not state.get("bridge_auto") or not state.get("bridge_launch_cli_id"))
     return (state.get("bridge_started") is True
-            and (bridge_mode_allowed(state, mode) or mode == "" and not state.get("bridge_auto"))
+            and (bridge_mode_allowed(state, mode) or mode_pending)
             and claude_manual_policy() and bridge_process_ready(state))
 
 
