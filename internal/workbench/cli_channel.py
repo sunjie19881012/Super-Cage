@@ -799,6 +799,10 @@ def launch(request):
         state["policy_unavailable"] = policy_available is False
     args = [*request["prefix"], "--settings", _runtime["path"](folder / "settings.json"), "--mcp-config", _runtime["path"](folder / "mcp.json"),
             "--dangerously-load-development-channels", "server:" + connection]
+    if prefix == ["claude"]:
+        for flag, key in (("--model", "discussion_model"), ("--effort", "discussion_effort")):
+            if request.get(key):
+                args += [flag, request[key]]
     if approved_servers or bridge_read:
         args.append("--strict-mcp-config")
     for directory in request.get("additional_directories", []):

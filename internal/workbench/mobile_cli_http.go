@@ -670,12 +670,30 @@ func (s *Server) sessionListAnswer(granted map[string]bool, archived bool, list 
 	answer.Revision = hex.EncodeToString(sum[:16])
 	return answer, nil
 }
+func validDiscussionClaudeSettings(model, effort string) bool {
+	if len(model) > 128 || strings.HasPrefix(model, "-") {
+		return false
+	}
+	for _, ch := range model {
+		if (ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z') && (ch < '0' || ch > '9') && !strings.ContainsRune("._:@/-", ch) {
+			return false
+		}
+	}
+	switch effort {
+	case "", "low", "medium", "high", "xhigh", "max":
+		return true
+	}
+	return false
+}
+
 func (s *Server) mobileNewSession(w http.ResponseWriter, r *http.Request) {
 	var input struct {
 		ID        string `json:"id"`
 		Workspace string `json:"workspace"`
 		Shared    bool   `json:"shared"` // Accepted for old clients; the host always creates a common session.
 		Provider  string `json:"provider"`
+		Model     string `json:"model"`
+		Effort    string `json:"effort"`
 	}
 	if !readJSON(w, r, &input) {
 		return
@@ -696,6 +714,10 @@ func (s *Server) mobileNewSession(w http.ResponseWriter, r *http.Request) {
 	grant, bridge := bridgeScope(r.Context())
 	if bridge && (workspace != grant.Project || input.Provider == codexProvider) {
 		http.Error(w, "桥接只能在授权项目中创建 Claude 会话", http.StatusForbidden)
+		return
+	}
+	if !validDiscussionClaudeSettings(input.Model, input.Effort) || input.Provider == codexProvider && (input.Model != "" || input.Effort != "") {
+		http.Error(w, "Claude 模型或思考强度无效", http.StatusBadRequest)
 		return
 	}
 	if input.Provider == codexProvider {
@@ -730,7 +752,11 @@ func (s *Server) mobileNewSession(w http.ResponseWriter, r *http.Request) {
 	}
 	var view mobileSession
 	if bridge {
-		view, err = s.mobileCLI.createWithGrant(s.profile, workspace, input.ID, "", nil, &grant)
+		view, err = s.mobileCLI.createWithGrant(s.profile, workspace, input.ID, "", func(record *mobileRecord) {
+			record.DiscussionModel, record.DiscussionEffort = input.Model, input.Effort
+		}, &grant)
+	} else if input.Model != "" || input.Effort != "" {
+		err = errBridgeSession
 	} else {
 		view, err = s.mobileCLI.create(s.profile, workspace, input.ID)
 	}

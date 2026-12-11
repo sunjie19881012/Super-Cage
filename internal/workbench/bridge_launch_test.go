@@ -16,6 +16,25 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestBridgeDiscussionClaudeSettings(t *testing.T) {
+	for _, item := range []struct {
+		model  string
+		effort string
+		ok     bool
+	}{
+		{"", "", true},
+		{"sonnet", "high", true},
+		{"provider/model:fixture", "xhigh", true},
+		{"--dangerously-skip-permissions", "high", false},
+		{"model\n--settings", "high", false},
+		{"sonnet", "invented", false},
+	} {
+		if got := validDiscussionClaudeSettings(item.model, item.effort); got != item.ok {
+			t.Errorf("model %q effort %q: got %v, want %v", item.model, item.effort, got, item.ok)
+		}
+	}
+}
+
 func TestBridgeLaunchReopenAndRecover(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("Linux workload and local SSH fixture")
@@ -66,6 +85,9 @@ if mode == "launch":
     expected = None if case == "project-personal" else (
         "auto" if case.startswith("dispatch-") or case in ("project-new", "project-reopen", "project-recover") else "manual")
     assert data.get("permission_mode") == expected
+    if case == "create":
+        assert data.get("discussion_model") == "sonnet"
+        assert data.get("discussion_effort") == "high"
     if case.startswith(("dispatch-", "project-")):
         assert data.get("bridge_read", False) == (case != "project-personal")
         assert set(data["bridge_mcp"]) == {"native-bridge", "aseprite", "ragflow", "memos", "context7"}
@@ -158,7 +180,7 @@ elif mode == "rpc":
 			}
 			switch action {
 			case "create":
-				if w := bridgeRequest("POST", entry, map[string]string{"id": id, "workspace": project, "provider": "claude"}); w.Code != 200 {
+				if w := bridgeRequest("POST", entry, map[string]string{"id": id, "workspace": project, "provider": "claude", "model": "sonnet", "effort": "high"}); w.Code != 200 || !strings.Contains(w.Body.String(), `"launch_effort":"high"`) {
 					t.Fatalf("create: %d %s", w.Code, w.Body.String())
 				}
 			case "reopen":

@@ -921,6 +921,12 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 		record.Connection = record.Switch.ID
 	}
 	payload := map[string]any{"id": record.Connection, "session_id": record.CLIID, "prefix": prefix, "config": record.GuestConfig}
+	if launcher == "claude" && record.DiscussionModel != "" {
+		payload["discussion_model"] = record.DiscussionModel
+	}
+	if launcher == "claude" && record.DiscussionEffort != "" {
+		payload["discussion_effort"] = record.DiscussionEffort
+	}
 	var proof string
 	if record.PermissionMode == "manual" {
 		proof = s.bridgeLaunchOrigin(record)
