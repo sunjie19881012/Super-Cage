@@ -1,5 +1,5 @@
 import { shortcut, primaryModifier } from "./platform.mjs";
-import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import {
   Clock3,
   LoaderCircle,
@@ -118,9 +118,14 @@ const sessionPanePrefix = "session:";
 function App() {
   const { account } = useAccount();
   const ssh = useSSHNavigation();
-  const [defaultWorkspace, setDefaultWorkspace] = useState(() => readLocal(clientStorageKey("cage-default-workspace"), ""));
+  const defaultWorkspaceKey = clientStorageKey("cage-default-workspace");
+  const [defaultChoice, setDefaultChoice] = useState(null);
+  const storedDefault = useMemo(() => readLocal(defaultWorkspaceKey, ""), [defaultWorkspaceKey]);
+  const defaultWorkspace = defaultChoice?.key === defaultWorkspaceKey ? defaultChoice.path : storedDefault;
   const lastWorkspaceKey = clientStorageKey("cage-recent-workspace");
-  const [lastWorkspace, setLastWorkspace] = useState(() => readLocal(lastWorkspaceKey, ""));
+  const [lastChoice, setLastChoice] = useState(null);
+  const storedLast = useMemo(() => readLocal(lastWorkspaceKey, ""), [lastWorkspaceKey]);
+  const lastWorkspace = lastChoice?.key === lastWorkspaceKey ? lastChoice.path : storedLast;
   const focusKey = clientStorageKey("cage-terminal-focus");
   const [savedTerminalFocus] = useState(() => readTerminalFocus(focusKey));
   const terminalFocus = useRef(savedTerminalFocus);
@@ -501,7 +506,7 @@ function App() {
   const workspace = groups.find(group => group.folders.includes(selectedWorkspace))?.workspace || selectedWorkspace;
   useEffect(() => {
     if (!selectedProject || !workspace || !projects.includes(workspace)) return;
-    setLastWorkspace(workspace);
+    setLastChoice({ key: lastWorkspaceKey, path: workspace });
     try { localStorage.setItem(lastWorkspaceKey, JSON.stringify(workspace)); }
     catch { /* The current project is still available in this window. */ }
   }, [selectedProject, workspace, lastWorkspaceKey, projects.join("\n")]);
@@ -2047,7 +2052,8 @@ function App() {
       notify("未能保存界面偏好，请检查本地存储空间。");
     }
   };
-  const chooseDefaultWorkspace = path => persist("cage-default-workspace", path, setDefaultWorkspace);
+  const chooseDefaultWorkspace = path => persist("cage-default-workspace", path,
+    value => setDefaultChoice({ key: defaultWorkspaceKey, path: value }));
   const changeTabMetadata = (next) => {
     const currentPrivateIDs = new Set(tabs.filter(tab => tab.incognito).map(tab => tab.id));
     const privateIDs = new Set([...currentPrivateIDs, ...Object.keys(privateTabMetadata[tabLayoutKey] || {}).filter(id => id !== "order" && id !== "sessionOrder")]);
