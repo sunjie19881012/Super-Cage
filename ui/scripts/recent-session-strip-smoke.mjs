@@ -80,7 +80,9 @@ try {
   assert.ok(enlarged.width > base.width * 1.4 && enlarged.height > base.height * 1.09, JSON.stringify({base, enlarged}));
   assert.equal(await hovered.locator(".recent-session-title").evaluate(n => n.scrollWidth <= n.clientWidth), true);
   assert.equal(await hovered.locator(".recent-session-detail").evaluate(n => getComputedStyle(n).opacity), "0.75");
-  assert.equal(await hovered.evaluate(n => getComputedStyle(n).animationName), "recent-session-jelly");
+  assert.equal(await hovered.evaluate(n => getComputedStyle(n).animationName), "none");
+  assert.ok(await hovered.evaluate(n => getComputedStyle(n).transitionTimingFunction
+    .split(", ").every(timing => timing === "ease")));
   const order = () => strip.locator(".recent-session-title").allTextContents();
   const before = await order();
   replies.get(replyID).push({ id: "next-reply", text: "新的回复", status: "completed" });
@@ -88,7 +90,7 @@ try {
   await page.evaluate(() => window.dispatchEvent(new Event("cage-cli-sessions-changed")));
   await tab("Claude Code").getByText("1", { exact: true }).waitFor();
   assert.deepEqual(await order(), before);
-  await page.locator(".client-toolbar").screenshot({ path: join(output, "recent-session-jelly.png") });
+  await page.locator(".client-toolbar").screenshot({ path: join(output, "recent-session-hover.png") });
   await page.mouse.move(700, 180);
   assert.equal((await order())[0], "Claude Code");
   await tab("Claude Code").click();

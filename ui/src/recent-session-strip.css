@@ -77,8 +77,7 @@
 .recent-session-detail { color: inherit; opacity: .7; font-size: 11px; }
 .recent-session-grid .recent-session-detail { flex: none; max-width: 0; overflow: hidden; opacity: 0; }
 .recent-session-grid .recent-session {
-  transition: flex-grow .45s cubic-bezier(.34,1.56,.64,1), flex-basis .45s cubic-bezier(.34,1.56,.64,1),
-    transform .45s cubic-bezier(.34,1.56,.64,1), box-shadow .2s;
+  transition: flex-grow .45s ease, flex-basis .45s ease, transform .45s ease, box-shadow .2s;
 }
 .recent-session-grid .recent-session-detail { transition: max-width .35s, opacity .25s; }
 .recent-session-row:has(.recent-session:is(:hover, :focus-visible)) > * { flex-grow: .82; }
@@ -89,21 +88,12 @@
   z-index: 3;
   border-color: #e3794f;
   box-shadow: var(--shadow-float);
-  animation: recent-session-jelly .55s ease-out;
 }
 .recent-session-row .recent-session:is(:hover, :focus-visible) .recent-session-detail { max-width: min(135px, 40%); opacity: .75; }
 .recent-session:has(+ .recent-session:hover),
 .recent-session:hover + .recent-session { transform: scale(1.02, 1.05); z-index: 2; }
-@keyframes recent-session-jelly {
-  0% { transform: scale(1); }
-  35% { transform: scale(1.07, 1.02); }
-  60% { transform: scale(1, 1.18); }
-  80% { transform: scale(1.04, 1.09); }
-  100% { transform: scale(1.02, 1.12); }
-}
 @media (prefers-reduced-motion: reduce) {
   .recent-session-strip .recent-session, .recent-session-strip .recent-session-detail { transition: none; }
-  .recent-session-strip .recent-session:is(:hover, :focus-visible) { animation: none; }
 }
 .recent-session-actions { position: relative; flex: none; display: grid; gap: 5px; }
 .recent-session-actions .terminal-create-menu {
