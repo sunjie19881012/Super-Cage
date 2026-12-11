@@ -501,7 +501,7 @@ type GuestManifest struct {
 }
 
 var guestRevision = sync.OnceValue(func() string {
-	payload := strings.Join([]string{"cage-guest-protocol-1", "discussion-claude-launch-options", guestDependencies, guestEnv, componentStartScript(), ToolInstallPrelude()}, "\x00")
+	payload := strings.Join([]string{"cage-guest-protocol-1", guestDependencies, guestEnv, componentStartScript(), ToolInstallPrelude()}, "\x00")
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(payload)))
 })
 
