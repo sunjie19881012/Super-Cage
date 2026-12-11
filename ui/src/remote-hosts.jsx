@@ -133,6 +133,7 @@ export function ClientRoot({ children }) {
 }
 
 function Environment({ context, refresh, children }) {
+  const [recentSessionToolbar, setRecentSessionToolbar] = useState(null);
   const gateway = Boolean(context.desktop_gateway);
   const local = context.mode === "local" && !context.client_only;
   const remote = context.mode === "remote";
@@ -489,7 +490,7 @@ function Environment({ context, refresh, children }) {
       返回本机解锁
     </button>
   );
-  const access = { expanded: showHosts, open: openSidebar };
+  const access = { expanded: showHosts, open: openSidebar, recentSessionToolbar };
   const showBackground =
     gateway &&
     !local &&
@@ -513,6 +514,7 @@ function Environment({ context, refresh, children }) {
             {remote ? (activeTenant ? "多租户 · 云端运行" : "SSH · 云端运行") : "当前工作环境"}
           </span>
         )}
+        {ready && <div className="recent-session-slot" ref={setRecentSessionToolbar} />}
         {ready && !showHosts && (
           <button className="ssh-fallback" onClick={openSidebar}>
             <Server size={15} />

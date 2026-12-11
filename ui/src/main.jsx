@@ -24,6 +24,9 @@ import { usePasswordVault } from "./password-vault";
 import { validGuestChoice } from "./guest-system-picker";
 import { AppearanceProvider } from "./appearance";
 import { WorkspaceSidebar } from "./workspace-sidebar";
+import { useSSHNavigation } from "./remote-hosts";
+import { RecentSessionStrip } from "./recent-session-strip";
+import { recentWorkspace } from "./recent-sessions.mjs";
 import { sidebarDrawer, useSidebarDrawer } from "./sidebar-drawer.mjs";
 import { useCLISessions, sessionsChanged, SessionListView, useSessionSnapshot } from "./cli-sessions";
 import { archiveCopy, codexMenuLabel, codexSessionAccountLabel, codexSessionAction, isCodexSession, isCodexTab, READONLY_REASONS, SESSION_PROVIDERS, sidebarProjectSessions } from "./session-provider.mjs";
@@ -114,6 +117,10 @@ const sessionPanePrefix = "session:";
 
 function App() {
   const { account } = useAccount();
+  const ssh = useSSHNavigation();
+  const [defaultWorkspace, setDefaultWorkspace] = useState(() => readLocal(clientStorageKey("cage-default-workspace"), ""));
+  const lastWorkspaceKey = clientStorageKey("cage-recent-workspace");
+  const [lastWorkspace, setLastWorkspace] = useState(() => readLocal(lastWorkspaceKey, ""));
   const focusKey = clientStorageKey("cage-terminal-focus");
   const [savedTerminalFocus] = useState(() => readTerminalFocus(focusKey));
   const terminalFocus = useRef(savedTerminalFocus);
@@ -492,6 +499,12 @@ function App() {
   const projects = groups.map(group => group.workspace);
   const selectedWorkspace = selectedProject || status?.workspace;
   const workspace = groups.find(group => group.folders.includes(selectedWorkspace))?.workspace || selectedWorkspace;
+  useEffect(() => {
+    if (!selectedProject || !workspace || !projects.includes(workspace)) return;
+    setLastWorkspace(workspace);
+    try { localStorage.setItem(lastWorkspaceKey, JSON.stringify(workspace)); }
+    catch { /* The current project is still available in this window. */ }
+  }, [selectedProject, workspace, lastWorkspaceKey, projects.join("\n")]);
   const contentWorkspace =
     terminal && !showHome ? current.workspace : workspace;
   const setupProxy = !nativeGuestLabel && needsProxySetup(settings, status, proxy);
@@ -2034,6 +2047,7 @@ function App() {
       notify("未能保存界面偏好，请检查本地存储空间。");
     }
   };
+  const chooseDefaultWorkspace = path => persist("cage-default-workspace", path, setDefaultWorkspace);
   const changeTabMetadata = (next) => {
     const currentPrivateIDs = new Set(tabs.filter(tab => tab.incognito).map(tab => tab.id));
     const privateIDs = new Set([...currentPrivateIDs, ...Object.keys(privateTabMetadata[tabLayoutKey] || {}).filter(id => id !== "order" && id !== "sessionOrder")]);
@@ -2311,6 +2325,25 @@ function App() {
     <SafetyChecklistContext.Provider value={() => setSafetyOpen(true)}>
     <EnvironmentRestartContext.Provider value={running && !busy && !startRequest ? restartEnvironment : null}>
     <div className={`app ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
+      <SessionListView store={sessionList}>{({ sessions }) => {
+        const group = recentWorkspace(groups, defaultWorkspace, lastWorkspace, sessions);
+        if (!group) return null;
+        const shown = sidebarCollapsed && !settingsOpen && !ssh?.expanded;
+        const visibleSession = !settingsOpen && !ssh?.expanded
+          ? sessionPane || (!managementPage && !showHome && terminal ? current.cli_session_id : "") : "";
+        const repliesKey = clientStorageKey("cage-recent-session-read");
+        return <RecentSessionStrip key={repliesKey}
+          group={group} name={projectName(group.workspace, groups)} isDefault={group.workspace === defaultWorkspace}
+          tabs={displayTabs} sessions={sessions} saved={metadata}
+          active={!managementPage && !showHome && !desktopOpen ? active : ""} currentSession={visibleSession}
+          shown={shown} visible={windowVisible && status.ready && !storageRecovery}
+          ready={status.ready} busy={busy || storageRecovery}
+          storageKey={repliesKey} toolbar={ssh?.recentSessionToolbar}
+          canCreate={running && !busy && !storageRecovery}
+          onOpen={row => row.historySession ? void openSessionTerminal(row.historySession) : void select(row.id)}
+          onCreate={newTerminal} createMenu={shown && terminalMenuAt("recent-sessions")}
+        />;
+      }}</SessionListView>
       <div
         className="workbench-shell"
         inert={settingsOpen || undefined}
@@ -2340,6 +2373,8 @@ function App() {
             guestSystem={account?.guest_system || status.guest_system || guestSystem?.guest_system || "debian-13"}
             projects={projects}
             projectGroups={groups}
+            defaultWorkspace={defaultWorkspace}
+            onSetDefaultWorkspace={chooseDefaultWorkspace}
             tabs={displayTabs}
             sessions={numberSessions(list.sessions)}
             sessionBaseline={sessionBaseline.current}

@@ -1,5 +1,6 @@
 import { shortcut } from "./platform.mjs";
 import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   CircleAlert,
   ExternalLink,
@@ -19,6 +20,7 @@ import {
   Settings,
   Server,
   SquareTerminal,
+  Star,
   UsersRound,
   Zap,
 } from "lucide-react";
@@ -50,6 +52,8 @@ export function WorkspaceSidebar({
   guestSystem,
   projects,
   projectGroups = [],
+  defaultWorkspace,
+  onSetDefaultWorkspace,
   tabs,
   sessions = [],
   sessionBaseline,
@@ -126,6 +130,36 @@ export function WorkspaceSidebar({
   const [showVirtualMachines, setShowVirtualMachines] = useState(false);
   const [collapsed, setCollapsed] = useState({});
   const [allSessionsShown, setAllSessionsShown] = useState({});
+  const [projectMenu, setProjectMenu] = useState(null);
+  const projectMenuItem = useRef(null);
+  useEffect(() => {
+    if (!projectMenu) return;
+    projectMenuItem.current?.focus();
+    const close = event => {
+      if (event.key !== "Escape" && event.type === "keydown") return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        projectMenu.anchor.focus();
+      }
+      setProjectMenu(null);
+    };
+    document.addEventListener("keydown", close);
+    document.addEventListener("cage-close-modal", close);
+    window.addEventListener("resize", close);
+    return () => {
+      document.removeEventListener("keydown", close);
+      document.removeEventListener("cage-close-modal", close);
+      window.removeEventListener("resize", close);
+    };
+  }, [projectMenu]);
+  const showProjectMenu = (event, path, anchor) => {
+    event.preventDefault();
+    const box = anchor.getBoundingClientRect();
+    setProjectMenu({ path, anchor,
+      left: Math.max(8, Math.min(event.clientX || box.left, window.innerWidth - 230)),
+      top: Math.max(8, Math.min(event.clientY || box.bottom, window.innerHeight - 62)),
+    });
+  };
   const activeFolder = tabs.find((tab) => tab.id === active)?.workspace;
   const activeWorkspace = projectGroups.find(group => group.folders.includes(activeFolder))?.workspace || activeFolder;
   useEffect(() => {
@@ -450,11 +484,17 @@ export function WorkspaceSidebar({
             >
               <div
                 className={`project-heading ${folders.includes(workspace) ? "current-project" : ""}`}
+                onContextMenu={event => showProjectMenu(event, path, event.currentTarget.firstElementChild)}
               >
                 <button
                   className="project-disclosure"
                   title={folders.join("\n")}
                   aria-expanded={expanded}
+                  onKeyDown={event => {
+                    if (event.key === "ContextMenu" || event.shiftKey && event.key === "F10") {
+                      showProjectMenu(event, path, event.currentTarget);
+                    }
+                  }}
                   onClick={() => {
                     setCollapsed((previous) => ({
                       ...previous,
@@ -466,6 +506,12 @@ export function WorkspaceSidebar({
                 >
                   {expanded ? <FolderOpen size={16} /> : <Folder size={16} />}
                   <span>{project}</span>
+                </button>
+                <button type="button" className="icon-button project-default-star" aria-pressed={defaultWorkspace === path}
+                  aria-label={defaultWorkspace === path ? `${project} · 默认工作空间` : `将 ${project} 设为默认工作空间`}
+                  title={defaultWorkspace === path ? "默认工作空间" : "设为默认工作空间"}
+                  onClick={() => onSetDefaultWorkspace(path)}>
+                  <Star size={15} fill={defaultWorkspace === path ? "currentColor" : "none"} />
                 </button>
                 <button
                   className="icon-button"
@@ -574,6 +620,17 @@ export function WorkspaceSidebar({
         </div>
       </div>
       {showVirtualMachines && <VirtualMachines onClose={() => setShowVirtualMachines(false)} />}
+      {projectMenu && createPortal(<>
+        <div className="menu-dismiss" onClick={() => setProjectMenu(null)} />
+        <div className="menu project-default-menu" role="menu" aria-label="项目操作"
+          style={{ left: projectMenu.left, top: projectMenu.top }}>
+          <button ref={projectMenuItem} role="menuitem" onClick={() => {
+            onSetDefaultWorkspace(projectMenu.path);
+            projectMenu.anchor.focus();
+            setProjectMenu(null);
+          }}><Star size={15} />设为默认工作空间</button>
+        </div>
+      </>, document.body)}
     </aside>
   );
 }
