@@ -648,6 +648,12 @@ func (s *Server) startEnvironment(syncTimezone bool) error {
 			_ = s.closeProxyGate(failure.Message)
 			return failure
 		}
+		if err := startMissingContainerNetwork(state, func() error {
+			s.setMessage("正在恢复容器网络与文件连接…")
+			return environment.Start(s.operationContext(), s.configPath, s.jobs.execution())
+		}); err != nil {
+			return err
+		}
 	}
 	cfg, err := loadConfig(s.configPath)
 	if err != nil {
@@ -770,6 +776,16 @@ func (s *Server) startEnvironment(syncTimezone bool) error {
 		return errors.New("环境已启动，但浏览器连接尚未就绪。请重试连接或查看操作详情。")
 	}
 	return s.checkNetworkIfWanted()
+}
+
+// Cage may keep its container running across a control-server restart even
+// though systemd terminated the network worker in the old service group.
+// Recover the closed gate before proxy activation tries to revoke it.
+func startMissingContainerNetwork(state containerenv.State, start func() error) error {
+	if !state.Running || state.Ready || !state.MountsReady || !state.ResourcesVerified {
+		return nil
+	}
+	return start()
 }
 
 // attachRetryBudget is the total wait between attach attempts after cage up,
