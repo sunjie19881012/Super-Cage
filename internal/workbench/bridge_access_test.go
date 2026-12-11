@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -404,5 +405,34 @@ func TestBridgeQuotaIsCacheOnly(t *testing.T) {
 	if r.Code != 200 || !strings.Contains(r.Body.String(), `"used_percentage":7`) ||
 		strings.Contains(r.Body.String(), "private") || strings.Contains(r.Body.String(), unrelated) {
 		t.Fatal("expected cached quota without account identity", r.Code)
+	}
+}
+
+func TestBridgeClaudeQuotaReadsOnlyScopedGuestCache(t *testing.T) {
+	now := time.Now()
+	id, unrelated := strings.Repeat("a", 24), strings.Repeat("b", 24)
+	old := &claudeQuota{ObservedAt: now.Unix() - 3600, FiveHour: &claudeWindow{UsedPercentage: 7}}
+	list := claudeAccountList{Accounts: []claudeAccount{
+		{ID: id, Enabled: true, Status: "ready", Source: "managed", Email: "account@example.invalid", Quota: old},
+		{ID: unrelated, Enabled: true, Status: "ready", Source: "managed", Quota: old},
+	}}
+	read := func(identity string) func(context.Context, []string) (map[string]claudeGuestQuota, error) {
+		return func(_ context.Context, ids []string) (map[string]claudeGuestQuota, error) {
+			if len(ids) != 1 || ids[0] != id {
+				t.Fatalf("unscoped guest quota read: %v", ids)
+			}
+			return map[string]claudeGuestQuota{id: {Identity: identity, claudeQuota: claudeQuota{
+				ObservedAt: now.Unix(), FiveHour: &claudeWindow{UsedPercentage: 24, ResetsAt: now.Unix() + 3600},
+			}}}, nil
+		}
+	}
+	scope := map[string]bool{id: true}
+	got := bridgeClaudeQuotas(t.Context(), list, scope, now, read(claudeIdentityHash(list.Accounts[0].Email, "")))
+	if len(got) != 1 || got[0].Quota.FiveHour.UsedPercentage != 24 || list.Accounts[0].Quota != old {
+		t.Fatalf("live response did not merge the cache read or mutated the account list: %#v", got)
+	}
+	got = bridgeClaudeQuotas(t.Context(), list, scope, now, read("other-account"))
+	if len(got) != 1 || got[0].Quota != old {
+		t.Fatalf("wrong subject displaced the cached quota: %#v", got)
 	}
 }

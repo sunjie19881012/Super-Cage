@@ -546,17 +546,41 @@ func (s *Server) bridgeQuota(w http.ResponseWriter, r *http.Request) {
 		requestError(w, err)
 		return
 	}
-	type quotaView struct {
-		ID    string       `json:"account_id"`
-		Quota *claudeQuota `json:"quota"`
-	}
-	cached := []quotaView{}
+	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+	defer cancel()
+	jsonReply(w, map[string]any{"accounts": bridgeClaudeQuotas(ctx, list, accounts, time.Now(), s.readClaudeGuestQuotas)})
+}
+
+type bridgeClaudeQuotaView struct {
+	ID    string       `json:"account_id"`
+	Quota *claudeQuota `json:"quota"`
+}
+
+func bridgeClaudeQuotas(ctx context.Context, list claudeAccountList, accounts map[string]bool, now time.Time,
+	read func(context.Context, []string) (map[string]claudeGuestQuota, error),
+) []bridgeClaudeQuotaView {
+	var ids []string
 	for _, account := range list.Accounts {
-		if accounts[account.ID] && account.Enabled && account.Status == "ready" && account.Quota != nil {
-			cached = append(cached, quotaView{account.ID, account.Quota})
+		if accounts[account.ID] && account.Enabled && account.Status == "ready" {
+			ids = append(ids, account.guestID())
 		}
 	}
-	jsonReply(w, map[string]any{"accounts": cached})
+	readings, _ := read(ctx, ids)
+	result := []bridgeClaudeQuotaView{}
+	for _, account := range list.Accounts {
+		if !accounts[account.ID] || !account.Enabled || account.Status != "ready" {
+			continue
+		}
+		// Status-line readings stay in the guest until another feature refreshes the account list.
+		// Merge only the matching account's cached reading into this response.
+		if reading, ok := readings[account.guestID()]; ok && reading.Identity == claudeIdentityHash(account.Email, account.Organization) {
+			account.mergeQuota(&reading.claudeQuota, now)
+		}
+		if account.Quota != nil {
+			result = append(result, bridgeClaudeQuotaView{account.ID, account.Quota})
+		}
+	}
+	return result
 }
 
 func mobileSessionReply(w http.ResponseWriter, r *http.Request, view mobileSession) {
