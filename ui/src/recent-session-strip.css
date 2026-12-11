@@ -14,7 +14,9 @@
   background: var(--chrome);
   border-bottom: 1px solid var(--line);
 }
-.client-toolbar:has(.recent-session-strip) > :is(strong, .client-toolbar-hint) { flex-shrink: 0; }
+.client-toolbar:has(.recent-session-strip) > :is(svg, strong, .client-toolbar-hint),
+.client-toolbar:has(.recent-session-strip) > .ssh-fallback > span { display: none; }
+.client-toolbar:has(.recent-session-strip) > .ssh-fallback { flex: none; padding-inline: 8px; }
 .recent-session-workspace {
   flex: 0 1 auto;
   min-width: 0;
@@ -123,11 +125,9 @@
 .project-heading > .project-default-star[aria-pressed="true"] { color: var(--accent); }
 .project-default-menu { position: fixed; right: auto; }
 @media (max-width: 850px) {
-  .client-toolbar:has(.recent-session-strip) .client-toolbar-hint { display: none; }
   .recent-session-workspace { max-width: 90px; }
 }
 @media (max-width: 560px) {
-  .client-toolbar:has(.recent-session-strip) > strong { display: none; }
   .recent-session-strip { gap: 4px; }
   .recent-session-workspace { max-width: 60px; padding-right: 4px; }
   .recent-session-row { gap: 3px; }

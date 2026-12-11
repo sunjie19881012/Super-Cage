@@ -516,9 +516,9 @@ function Environment({ context, refresh, children }) {
         )}
         {ready && <div className="recent-session-slot" ref={setRecentSessionToolbar} />}
         {ready && !showHosts && (
-          <button className="ssh-fallback" onClick={openSidebar}>
+          <button className="ssh-fallback" onClick={openSidebar} aria-label="SSH 主机" title="SSH 主机">
             <Server size={15} />
-            SSH 主机
+            <span>SSH 主机</span>
           </button>
         )}
       </header>}

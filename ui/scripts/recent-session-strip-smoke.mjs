@@ -51,6 +51,9 @@ try {
   await collapse();
   await strip.waitFor();
   assert.equal(await page.locator(".client-toolbar .recent-session-strip").count(), 1);
+  assert.equal(await page.locator(".client-toolbar > strong").isVisible(), false);
+  assert.equal(await page.locator(".client-toolbar-hint").isVisible(), false);
+  assert.ok(await page.getByRole("button", { name: "SSH 主机", exact: true }).isVisible());
   assert.deepEqual(await strip.locator(".recent-session-row").evaluateAll(rows => rows.map(row => row.querySelectorAll("button").length)), [5, 5]);
   assert.ok(await tab("部署日本 VPS 网络网关").isVisible());
   await page.reload();
