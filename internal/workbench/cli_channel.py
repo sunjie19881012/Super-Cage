@@ -20,12 +20,13 @@ import uuid
 
 _controller_context = {**os.environ, **globals().get("_controller_context", {})}
 PRIVATE_MODE = 0o777 if os.name == "nt" and _controller_context.get("CAGE_REMOTE_APP_CONTAINER") == "1" else 0o700
-_runtime = None
+_runtime_cache = None
 
 
 def client_runtime():
-    global _runtime
-    if _runtime is None:
+    global _runtime_cache
+    cached = _runtime_cache
+    if cached is None or not cached[0].is_file():
         helper = Path(shutil.which("cage-claude-account") or "/usr/local/bin/cage-claude-account").resolve()
         paths = (Path(__file__).with_name("client_runtime.py"),
                  helper.with_name("client_runtime.py"), helper.parent.parent / "client_runtime.py",
@@ -34,8 +35,16 @@ def client_runtime():
         source = next((path for path in paths if path.is_file()), None)
         if source is None:
             raise ValueError("Client runtime component unavailable")
-        _runtime = runpy.run_path(source, init_globals={"_controller_context": _controller_context})
-    return _runtime
+    else:
+        source = cached[0]
+    info = source.stat()
+    signature = (info.st_ino, info.st_mtime_ns, info.st_size)
+    if cached is None or (source, signature) != cached[:2]:
+        # Both the resident view and the channel's send handler must see an
+        # atomically replaced helper before making their next decision.
+        runtime = runpy.run_path(source, init_globals={"_controller_context": _controller_context})
+        cached = _runtime_cache = (source, signature, runtime)
+    return cached[2]
 
 
 if os.name == "nt":

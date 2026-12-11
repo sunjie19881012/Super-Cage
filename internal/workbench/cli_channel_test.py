@@ -53,6 +53,19 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual(channel.channel_message('<channel source="session" request_id="' + request + '">\n' + body + '\n</channel>'), (request, body))
         self.assertEqual(channel.clip_text("你好abc", 4), "你")
 
+    def test_resident_channel_reloads_an_atomically_replaced_runtime(self):
+        helper = self.home / "cage-claude-account"
+        source = helper.with_name("client_runtime.py")
+        source.write_text("generation = 1\n")
+        with patch.object(channel, "_runtime_cache", None), patch.object(channel.shutil, "which", return_value=str(helper)):
+            first = channel.client_runtime()
+            self.assertIs(channel.client_runtime(), first)
+            self.assertEqual(first["generation"], 1)
+            replacement = source.with_suffix(".next")
+            replacement.write_text("generation = 2\n")
+            replacement.replace(source)
+            self.assertEqual(channel.client_runtime()["generation"], 2)
+
     def test_slash_command_titles_hide_transcript_markup(self):
         command = "<command-message>model</command-message>\n<command-name>/model</command-name>\n<command-args>opus</command-args>"
         path = self.history(self.session, self.project, [
