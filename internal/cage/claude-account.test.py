@@ -361,6 +361,34 @@ printf '%s\\n' "$@"
         self.assertNotIn("opaque-private-fixture", result.stdout + result.stderr)
         self.assertNotIn("must-not-appear", result.stdout + result.stderr)
 
+    def test_quota_reset_rounding_does_not_hide_new_usage(self):
+        now = int(time.time())
+        with patch.dict(os.environ, self.env), patch.object(time, "time", return_value=now):
+            base = helper.profile(FIRST)
+            base.mkdir(parents=True)
+            for key in ("five_hour", "seven_day"):
+                with self.subTest(window=key):
+                    reset = now + 3600
+                    def save(used, offset, started=None):
+                        reading = {"used_percentage": used, "resets_at": reset + offset}
+                        helper.save_usage(base, {"rate_limits": {key: reading}}, self.subject,
+                                          lambda: self.subject, query_started=started)
+                        return helper.read_quota(base)[key]
+
+                    old = {"used_percentage": 33, "resets_at": reset, "observed_at": now - 3600}
+                    (base / "quota.json").write_text(json.dumps({
+                        "identity": self.subject, "observed_at": now - 3600, key: old,
+                    }))
+                    self.assertEqual(save(33, -1), old)
+                    self.assertEqual(save(28, 1), old)
+                    self.assertEqual(save(40, -2, now), old)
+                    current = save(36, -1, now)
+                    self.assertEqual(current, {**old, "used_percentage": 36, "observed_at": now})
+                    self.assertEqual(save(33, 1), current)
+                    self.assertEqual(save(40, -1, now - 1), current)
+                    self.assertEqual(save(37, -1)["used_percentage"], 37)
+                    self.assertEqual(save(1, 18000)["used_percentage"], 1)
+
     def test_missing_window_keeps_its_observation_time(self):
         now = int(time.time())
         with patch.dict(os.environ, self.env):

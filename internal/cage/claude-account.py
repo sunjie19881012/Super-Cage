@@ -248,6 +248,10 @@ def save_usage(base, data, expected, confirm_subject, query_started=None, deadli
         for key in ("five_hour", "seven_day"):
             old = previous.get(key)
             new = valid_window(rate.get(key), now)
+            # /usage and the status line can round the same reset one second apart.
+            # Keep the existing boundary so redraws cannot drift it or reset usage.
+            if old and new and old["resets_at"] and new["resets_at"] and abs(new["resets_at"] - old["resets_at"]) == 1:
+                new["resets_at"] = old["resets_at"]
             # A redraw of an older terminal must not roll back the more recent
             # account window observed in another conversation.
             redraw = query_started is None and old and new and all(old[field] == new[field] for field in ("resets_at", "used_percentage"))
