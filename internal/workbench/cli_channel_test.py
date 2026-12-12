@@ -428,6 +428,33 @@ class ChannelTests(unittest.TestCase):
         self.assertIsNone(check(read))
 
     @unittest.skipUnless(sys.platform == "linux", "Linux Auto bridge policy")
+    def test_discussion_can_switch_to_auto_without_changing_manual_startup(self):
+        for registered, allowed in ((True, True), (True, False), (False, True)):
+            with self.subTest(registered=registered, allowed=allowed):
+                connection = str(uuid.uuid4())
+                with patch.object(channel.os, "execvpe") as execute:
+                    channel.launch({"id": connection, "session_id": self.session, "prefix": ["claude"],
+                                    "permission_mode": "manual", "bridge_read": registered, "bridge_allow_auto": allowed})
+                args = execute.call_args.args[1]
+                self.assertEqual(args[args.index("--permission-mode") + 1], "manual")
+                permissions = channel.read_json(self.root / connection / "settings.json")["permissions"]
+                self.assertEqual("disableAutoMode" not in permissions, registered and allowed)
+
+                def hook(mode, event="UserPromptSubmit"):
+                    payload = {"session_id": self.session, "hook_event_name": event, "permission_mode": mode,
+                               "tool_name": "mcp__native-bridge__bridge_interrupt"}
+                    with patch.object(channel.sys, "stdin", io.StringIO(json.dumps(payload))):
+                        return channel.hook(connection)
+
+                self.assertEqual(hook("default", "SessionStart"), {})
+                if registered and allowed:
+                    self.assertEqual(hook("auto"), {})
+                    self.assertEqual(hook("auto", "PreToolUse")["hookSpecificOutput"]["permissionDecision"], "ask")
+                else:
+                    self.assertEqual(hook("auto")["decision"], "block")
+                self.assertEqual(hook("default"), {})
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux Auto bridge policy")
     def test_opted_in_auto_session_leaves_channel_triggered_tools_to_claude(self):
         connection = str(uuid.uuid4())
         request = {"id": connection, "session_id": self.session, "prefix": ["claude"], "permission_mode": "auto"}
@@ -675,6 +702,12 @@ class ChannelTests(unittest.TestCase):
                      "--resume", self.session]
         runtime["bridge_launch_settings"](settings, True)
         channel.save(folder / "settings.json", settings)
+        switchable = {**state, "bridge_manual": True, "bridge_read": True, "bridge_allow_auto": True}
+        for launcher in ("--session-id", "--resume"):
+            cmdline.write_bytes(os.fsencode("\0".join([*facts, launcher, self.session]) + "\0"))
+            self.assertTrue(runtime["bridge_process_ready"](switchable, proc))
+            self.assertFalse(runtime["bridge_process_ready"](state, proc))
+            self.assertFalse(runtime["bridge_process_ready"]({**switchable, "bridge_read": False}, proc))
         cmdline.write_bytes(os.fsencode("\0".join(auto_args) + "\0"))
         self.assertFalse(runtime["bridge_process_ready"](auto_state, proc))
         cmdline.write_bytes(os.fsencode("\0".join([*auto_args, "--strict-mcp-config"]) + "\0"))

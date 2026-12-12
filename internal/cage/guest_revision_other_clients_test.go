@@ -21,14 +21,14 @@ import (
 // favicons, launch-scoped Magpie routing, and Claude bridge session permission
 // checks including Claude settings sources, owner-selected permission modes and
 // chaining the user's Claude status line after subscription quota capture,
-// verified Auto launches before the first prompt, and one-second quota
-// reset rounding in the Claude account helper;
+// verified Auto launches before the first prompt, one-second quota reset
+// rounding and interactive Auto switching for registered bridge sessions;
 // shipped via 更新环境组件).
 // If this fails you changed a hashed input: either undo it, or, if the change
 // is a product decision that is meant to ship with 更新环境组件, set the new
 // value here in the same commit and say so in the message. Work on 其他客户端
 // never does.
-const guestRevisionAtOtherClientsBase = "899c8cb9317dedddd5977f540c7bba11ddd0f509fff1dc01e532968a2b048b3a"
+const guestRevisionAtOtherClientsBase = "ed3c76a2b8441343481d2dcab1b57df1a4a119487b1eadb007fd5bbb5deaadec"
 
 func TestGuestRevisionIsPinnedForOtherClients(t *testing.T) {
 	if got := guestRevision(); got != guestRevisionAtOtherClientsBase {

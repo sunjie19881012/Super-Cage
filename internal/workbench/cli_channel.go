@@ -951,6 +951,10 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 			payload["bridge_read"] = true
 			if s.bridgeAutoEnabled(record) {
 				payload["permission_mode"] = "auto"
+			} else if record.BridgeManaged {
+				// Discussion sessions (including existing ones) are bridge-created.
+				// Keep manual startup, but let the owner switch modes in Claude.
+				payload["bridge_allow_auto"] = true
 			}
 		}
 		if record.BridgeAuto && !launchConfigured {

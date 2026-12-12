@@ -718,6 +718,7 @@ def launch(request):
     bridge_auto = bridge_mode == "auto"
     bridge_manual = bridge_mode in ("manual", "auto")
     bridge_read = bridge_manual and request.get("bridge_read") is True
+    allow_auto = bridge_mode == "manual" and bridge_read and request.get("bridge_allow_auto") is True
     policy_available = None if bridge_manual else migrate_cage_policy()
     connection = identifier(request["id"])
     folder = ROOT / connection
@@ -752,7 +753,7 @@ def launch(request):
         handler = {"type": "command", "command": argv[0], "args": argv[1:], "timeout": 5}
     settings = {"hooks": {event: [{"hooks": [handler.copy()]}] for event in events}}
     if bridge_manual:
-        if bridge_auto:
+        if bridge_auto or allow_auto:
             _runtime["bridge_auto_settings"](settings, request)
         else:
             _runtime["bridge_launch_settings"](settings)
@@ -786,7 +787,7 @@ def launch(request):
                      channel_pid=None, pending_send=None, display=None, stopped=False,
                      requests=previous.get("requests", {}), sent=previous.get("sent", []))
         state.update(bridge_manual=bridge_manual, bridge_cli_id=session_id if bridge_manual else "", permission_mode="")
-        state.update(bridge_read=bridge_read, bridge_auto=bridge_auto, bridge_external=False)
+        state.update(bridge_read=bridge_read, bridge_auto=bridge_auto, bridge_allow_auto=allow_auto, bridge_external=False)
         if bridge_manual and "bridge_launch_record" in _runtime:
             state.update(_runtime["bridge_launch_record"](connection))
         receipt = handoff_receipt(config_directory("default"), session_id)

@@ -42,15 +42,16 @@ func TestBridgeLaunchReopenAndRecover(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 unavailable")
 	}
-	for _, action := range []string{"create", "reopen", "recover", "dispatch-new", "dispatch-resume",
+	for _, action := range []string{"create", "reopen", "recover", "discussion-new", "discussion-reopen", "dispatch-new", "dispatch-resume",
 		"project-new", "project-reopen", "project-manual", "project-recover", "project-personal"} {
 		t.Run(action, func(t *testing.T) {
 			s := testServer(t)
 			s.ready = true
 			dispatch := strings.HasPrefix(action, "dispatch-")
+			discussion := strings.HasPrefix(action, "discussion-")
 			projectDefault := strings.HasPrefix(action, "project-")
 			personal := action == "project-personal"
-			fresh := action == "create" || action == "dispatch-new" || action == "project-new"
+			fresh := action == "create" || action == "discussion-new" || action == "dispatch-new" || action == "project-new"
 			recovery := action == "recover" || action == "project-recover"
 			project, home := t.TempDir(), t.TempDir()
 			s.preferences.Workspace = project
@@ -85,10 +86,11 @@ if mode == "launch":
     expected = None if case == "project-personal" else (
         "auto" if case.startswith("dispatch-") or case in ("project-new", "project-reopen", "project-recover") else "manual")
     assert data.get("permission_mode") == expected
+    assert data.get("bridge_allow_auto", False) == case.startswith("discussion-")
     if case == "create":
         assert data.get("discussion_model") == "sonnet"
         assert data.get("discussion_effort") == "high"
-    if case.startswith(("dispatch-", "project-")):
+    if case.startswith(("dispatch-", "project-", "discussion-")):
         assert data.get("bridge_read", False) == (case != "project-personal")
         assert set(data["bridge_mcp"]) == {"native-bridge", "aseprite", "ragflow", "memos", "context7"}
     record.write_text(json.dumps(data))
@@ -161,7 +163,7 @@ elif mode == "rpc":
 				}
 				originalCLIID = record.CLIID
 			}
-			if dispatch || projectDefault {
+			if dispatch || projectDefault || discussion {
 				s.bridge.socket = "fixture-bridge.sock"
 				if err := os.WriteFile(filepath.Join(s.profile, bridgeNativeWorkspace), []byte(project+"\n"), 0600); err != nil {
 					t.Fatal(err)
@@ -179,11 +181,11 @@ elif mode == "rpc":
 				}
 			}
 			switch action {
-			case "create":
+			case "create", "discussion-new":
 				if w := bridgeRequest("POST", entry, map[string]string{"id": id, "workspace": project, "provider": "claude", "model": "sonnet", "effort": "high"}); w.Code != 200 || !strings.Contains(w.Body.String(), `"launch_effort":"high"`) {
 					t.Fatalf("create: %d %s", w.Code, w.Body.String())
 				}
-			case "reopen":
+			case "reopen", "discussion-reopen":
 				if w := bridgeRequest("POST", entry+"/"+id+"/open", map[string]bool{}); w.Code != 200 {
 					t.Fatalf("reopen: %d %s", w.Code, w.Body.String())
 				}
@@ -277,7 +279,7 @@ elif mode == "rpc":
 			if launch["permission_mode"] != mode || (!fresh && launch["resume"] == nil) {
 				t.Fatalf("%s lost its approval mode or resume binding: %#v", action, launch)
 			}
-			if dispatch || projectDefault {
+			if dispatch || projectDefault || discussion {
 				var payload struct {
 					BridgeMCP map[string]struct{ Env map[string]string } `json:"bridge_mcp"`
 				}

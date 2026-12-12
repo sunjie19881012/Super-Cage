@@ -266,8 +266,10 @@ def bridge_process_ready(state, proc=Path("/proc")):
             return False
         guards = json.loads(settings.read_bytes())
         permissions = guards.get("permissions")
-        if (permissions not in (bridge_permissions(auto),
-                               legacy_bridge_permissions(auto, state.get("bridge_external_auto") is not True))
+        expected = bridge_permissions(bridge_auto_allowed(state))
+        legacy = not state.get("bridge_allow_auto") and permissions == legacy_bridge_permissions(
+            auto, state.get("bridge_external_auto") is not True)
+        if ((permissions != expected and not legacy)
                 or guards.get("disableAllHooks") is True or any(
                     guards["hooks"][event][0]["hooks"][0].get("onFailure") != "block" for event in ("UserPromptSubmit", "PreToolUse"))):
             return False
@@ -307,9 +309,17 @@ def bridge_transition(state):
     return {}
 
 
+def bridge_auto_allowed(state):
+    # The original --permission-mode still identifies the launcher, even
+    # after the user switches to Auto from a manual launch.
+    return state.get("bridge_auto") is True or (
+        sys.platform == "linux" and state.get("bridge_manual") is True
+        and state.get("bridge_read") is True and state.get("bridge_allow_auto") is True)
+
+
 def bridge_mode_allowed(state, mode):
     return (mode in ("default", "plan", "acceptEdits", "bypassPermissions")
-            or mode == "auto" and state.get("bridge_auto") is True)
+            or mode == "auto" and bridge_auto_allowed(state))
 
 
 def bridge_permission_decision(state, payload, event):
