@@ -444,6 +444,7 @@ func (s *Server) bridgeHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/mobile/cli/sessions", s.bridgeSessions)
 	mux.HandleFunc("GET /api/mobile/cli/sessions/{id}", s.bridgeSession)
+	mux.HandleFunc("GET /api/bridge/models", s.bridgeModels)
 	mux.HandleFunc("GET /api/bridge/quota", s.bridgeQuota)
 	mux.HandleFunc("POST "+bridgeOriginPath, s.verifyBridgeOrigin)
 	mux.HandleFunc("POST /api/mobile/cli/sessions", s.mobileNewSession)
@@ -526,6 +527,46 @@ func (s *Server) bridgeSession(w http.ResponseWriter, r *http.Request) {
 	if view, ok := s.authorizedMobileSession(w, r); ok {
 		mobileSessionReply(w, r, view)
 	}
+}
+
+// A catalog is only a list of choices. Do not reserve an account or change scheduling.
+func (s *Server) bridgeModels(w http.ResponseWriter, r *http.Request) {
+	grant, _ := bridgeScope(r.Context())
+	sessions, err := s.bridgeSessionSummaries(grant)
+	if err != nil {
+		requestError(w, err)
+		return
+	}
+	s.claudeAccounts.mu.Lock()
+	list, err := s.loadClaudeAccounts()
+	s.claudeAccounts.mu.Unlock()
+	if err != nil {
+		requestError(w, err)
+		return
+	}
+	for _, session := range sessions {
+		account := list.find(session.AccountID)
+		if account == nil || !account.Enabled || account.Status != "ready" || !validClaudeGuestID(account.guestID()) || s.windowsGuest != nil {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		hash := claudeIdentityHash(account.Email, account.Organization)
+		data, err := s.guest(ctx, "exec /usr/local/bin/cage-claude-account models "+account.guestID()+" "+hash)
+		var catalog struct {
+			Models []struct {
+				ID      string   `json:"id"`
+				Label   string   `json:"label"`
+				Efforts []string `json:"efforts"`
+			} `json:"models"`
+		}
+		if err == nil && len(data) <= 64<<10 && json.Unmarshal(data, &catalog) == nil {
+			jsonReply(w, catalog)
+			return
+		}
+		break
+	}
+	jsonReply(w, map[string]any{"models": []string{}})
 }
 
 func (s *Server) bridgeQuota(w http.ResponseWriter, r *http.Request) {

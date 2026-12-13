@@ -905,5 +905,29 @@ else:
         assert_pinned()
 
 
+class CatalogTests(unittest.TestCase):
+    def test_models_only_project_launchable_choices(self):
+        entries = [{"value": "opus", "displayName": "Opus", "supportedEffortLevels": ["high", "max", "ultra"]},
+                   {"value": "sonnet", "supportsEffort": False, "supportedEffortLevels": ["high"]},
+                   {"value": "--flag"}, {"value": "opus"}, {"value": "default", "private": "secret"}]
+        packet = {"type": "control_response", "response": {"request_id": "catalog", "subtype": "success",
+                  "response": {"models": entries, "identity": "secret"}}}
+        self.assertEqual(helper.model_catalog(json.dumps(packet).encode()), {"models": [
+            {"id": "opus", "label": "Opus", "efforts": ["high", "max"]},
+            {"id": "sonnet", "label": "sonnet", "efforts": []},
+            {"id": "default", "label": "default", "efforts": []}]})
+        with self.assertRaises(ValueError):
+            helper.model_catalog(b'{"type":"assistant"}')
+
+    def test_no_prompt_and_identity_guard(self):
+        expected = "a" * 64
+        with patch.object(helper, "identity"), patch.object(helper, "subject", side_effect=[expected, "changed"]), \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"{}")) as run:
+            self.assertEqual(helper.query_models("claude", {}, expected), {"models": []})
+            request = json.loads(run.call_args.kwargs["input"])
+            self.assertEqual(request["request"], {"subtype": "initialize"})
+            self.assertIn("--no-session-persistence", run.call_args.args[0])
+
+
 if __name__ == "__main__":
     unittest.main()

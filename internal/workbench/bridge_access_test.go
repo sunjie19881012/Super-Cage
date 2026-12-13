@@ -375,6 +375,17 @@ func TestBridgeCreateReceiptUsesTheSameOwner(t *testing.T) {
 	}
 }
 
+func TestBridgeModelsRequiresScopedSession(t *testing.T) {
+	s, _, project := metadataFixture(t)
+	grant := bridgeGrant{ID: uuid.NewString(), Project: project}
+	r := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/api/bridge/models", nil)
+	s.bridgeModels(r, request.WithContext(context.WithValue(request.Context(), bridgeContextKey{}, grant)))
+	if r.Code != 200 || !strings.Contains(r.Body.String(), `"models":[]`) {
+		t.Fatal("no guest account may be queried for a grant without sessions", r.Code, r.Body.String())
+	}
+}
+
 func TestBridgeQuotaIsCacheOnly(t *testing.T) {
 	s, _, project := metadataFixture(t)
 	id := randomToken()[:24]

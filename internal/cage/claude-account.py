@@ -340,6 +340,48 @@ def changed_identity():
     return {"logged_in": False, "usage_status": "identity_changed", "usage_checked_at": int(time.time())}
 
 
+def model_catalog(raw):
+    models = []
+    seen = set()
+    for line in raw.splitlines():
+        message = json.loads(line)
+        if message.get("type") in ("user", "assistant", "result"):
+            raise ValueError("unexpected conversation during catalog query")
+        if message.get("type") != "control_response":
+            continue
+        reply = message.get("response") or {}
+        if reply.get("request_id") != "catalog" or reply.get("subtype") != "success":
+            continue
+        for entry in (reply.get("response") or {}).get("models", []):
+            key = entry.get("value")
+            if not isinstance(key, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:@/-]{0,127}", key) or key in seen:
+                continue
+            seen.add(key)
+            label = entry.get("displayName")
+            levels = entry.get("supportedEffortLevels") or []
+            efforts = [v for v in ("low", "medium", "high", "xhigh", "max")
+                       if entry.get("supportsEffort") is not False and isinstance(levels, list) and v in levels]
+            models.append({"id": key, "label": label[:128] if isinstance(label, str) else key, "efforts": efforts})
+    return {"models": models[:64]}
+
+
+def query_models(binary, env, expected):
+    if not re.fullmatch("[a-f0-9]{64}", expected):
+        raise ValueError("missing expected account")
+    options = ["--setting-sources", "user", "--settings", '{"disableAllHooks":true}']
+    command = [_runtime["path"](binary), *options, "-p", "--input-format", "stream-json", "--verbose",
+               "--output-format", "stream-json", "--no-session-persistence", "--strict-mcp-config", "--tools", ""]
+    request = {"type": "control_request", "request_id": "catalog", "request": {"subtype": "initialize"}}
+    with tempfile.TemporaryDirectory(prefix="cage-claude-models-") as cwd:
+        if subject(identity(binary, env, cwd, options, timeout=3)) != expected:
+            return {"models": []}
+        result = subprocess.run(command, cwd=cwd, env=env, timeout=7, input=(json.dumps(request) + "\n").encode(),
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if result.returncode or len(result.stdout) > 2 << 20 or subject(identity(binary, env, cwd, options, timeout=3)) != expected:
+            return {"models": []}
+        return model_catalog(result.stdout)
+
+
 def invoke_usage(binary, env, cwd, options, timeout):
     command = [_runtime["path"](binary), *options, "-p", "--input-format", "stream-json", "--verbose", "--output-format", "stream-json",
                "--no-session-persistence", "--strict-mcp-config", "--tools", ""]
@@ -787,6 +829,11 @@ def main(args, *, mobile_settings_fd=None, verify_mobile=None, quiet=False, befo
     binary = os.environ.get("CAGE_CLI_BINARY") if os.name == "nt" else shutil.which("claude", path=env["PATH"])
     if not binary:
         raise ValueError("Claude is not installed")
+    if mode == "models":
+        if len(rest) != 1:
+            raise ValueError("models requires an expected account")
+        print(json.dumps(query_models(binary, env, rest[0])))
+        return 0
     if mode == "recover-login":
         if len(rest) != 2:
             raise ValueError("recovery requires source and expected identity")
