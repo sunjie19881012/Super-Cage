@@ -2026,6 +2026,7 @@ function App() {
       : dualBrowser ? browserTabs.filter(tab => current.id === rightId ? tab.id === rightId : tab.id !== rightId) : browserTabs;
   const renameTab = (tab) => !tab.pending &&
     setRename({ id: tab.id, title: tabName({ ...tab, incognito: false }, metadata, project) });
+  const renameSession = session => setRename({ id: session.id, title: session.title, session: true });
   const updateSharedMetadata = async (tab, changes) => {
     const updated = await api("/terminals/" + tab.sessionId + "/metadata", changes);
     setTabs(list => list.map(item => item.id === tab.id ? {
@@ -2347,6 +2348,7 @@ function App() {
           storageKey={repliesKey} toolbar={ssh?.recentSessionToolbar}
           canCreate={running && !busy && !storageRecovery}
           onOpen={row => row.historySession ? void openSessionTerminal(row.historySession) : void select(row.id)}
+          onRename={row => row.historySession ? renameSession(row.historySession) : renameTab(row)}
           onCreate={newTerminal} createMenu={shown && terminalMenuAt("recent-sessions")}
         />;
       }}</SessionListView>
@@ -2395,7 +2397,7 @@ function App() {
             sessionOpenError={sessionOpenError}
             onSessionArchive={archiveSession}
             onSessionPin={pinSession}
-            onSessionRename={session => setRename({id:session.id, title:session.title, session:true})}
+            onSessionRename={renameSession}
             saved={metadata}
             active={sessionPane ? sessionPanePrefix + sessionPane : managementPage ? "" : active}
             home={!managementPage && showHome}

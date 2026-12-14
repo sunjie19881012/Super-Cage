@@ -37,9 +37,25 @@
 .recent-session-workspace strong > span { color: var(--accent); }
 .recent-session-grid { flex: 1; min-width: 0; position: relative; display: grid; gap: 5px; }
 .recent-session-row { display: flex; gap: 5px; min-width: 0; height: 28px; }
-.recent-session,
+.recent-session-item,
 .recent-session-empty { flex: 1 1 0; min-width: 0; }
+.recent-session-item { position: relative; border-radius: 7px; }
+.recent-session-item .recent-session-rename {
+  position: absolute;
+  top: 50%;
+  right: 3px;
+  transform: translateY(-50%);
+  width: 22px;
+  height: 22px;
+  color: var(--muted);
+}
+.recent-session[aria-current="true"] + .recent-session-rename { color: var(--surface); }
+.recent-session-item .recent-session-rename:hover { background: color-mix(in srgb, currentColor 15%, transparent); }
+.recent-session-row .recent-session-rename { visibility: hidden; }
+.recent-session-item:is(:hover, :has(:focus-visible)) .recent-session-rename { visibility: visible; }
 .recent-session {
+  width: 100%;
+  min-height: 0;
   position: relative;
   display: flex;
   align-items: center;
@@ -76,24 +92,26 @@
 }
 .recent-session-detail { color: inherit; opacity: .7; font-size: 11px; }
 .recent-session-grid .recent-session-detail { flex: none; max-width: 0; overflow: hidden; opacity: 0; }
-.recent-session-grid .recent-session {
+.recent-session-grid .recent-session-item {
   transition: flex-grow .45s ease, flex-basis .45s ease, transform .45s ease, box-shadow .2s;
 }
 .recent-session-grid .recent-session-detail { transition: max-width .35s, opacity .25s; }
-.recent-session-row:has(.recent-session:is(:hover, :focus-visible)) > * { flex-grow: .82; }
-.recent-session-row .recent-session:is(:hover, :focus-visible) {
+.recent-session-row:has(.recent-session-item:hover, :focus-visible) > * { flex-grow: .82; }
+.recent-session-row .recent-session-item:is(:hover, :has(:focus-visible)) {
   flex-grow: 2.8;
   flex-basis: min(var(--expanded-title), 28%);
   transform: scale(1.02, 1.12);
   z-index: 3;
-  border-color: #e3794f;
   box-shadow: var(--shadow-float);
 }
-.recent-session-row .recent-session:is(:hover, :focus-visible) .recent-session-detail { max-width: min(135px, 40%); opacity: .75; }
-.recent-session:has(+ .recent-session:hover),
-.recent-session:hover + .recent-session { transform: scale(1.02, 1.05); z-index: 2; }
+.recent-session-row .recent-session-item:is(:hover, :has(:focus-visible)) .recent-session { border-color: #e3794f; }
+.recent-session-item:is(:hover, :has(:focus-visible)) .recent-session,
+.recent-session-all .recent-session { padding-right: 29px; }
+.recent-session-row .recent-session-item:is(:hover, :has(:focus-visible)) .recent-session-detail { max-width: min(135px, 40%); opacity: .75; }
+.recent-session-item:has(+ .recent-session-item:hover),
+.recent-session-item:hover + .recent-session-item { transform: scale(1.02, 1.05); z-index: 2; }
 @media (prefers-reduced-motion: reduce) {
-  .recent-session-strip .recent-session, .recent-session-strip .recent-session-detail { transition: none; }
+  .recent-session-strip .recent-session-item, .recent-session-strip .recent-session-detail { transition: none; }
 }
 .recent-session-actions { position: relative; flex: none; display: grid; gap: 5px; }
 .recent-session-actions .terminal-create-menu {

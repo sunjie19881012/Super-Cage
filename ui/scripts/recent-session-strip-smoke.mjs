@@ -19,8 +19,13 @@ const { browser, page, state, errors } = await createWorkbench({
   viewport: { width: 1380, height: 810 },
   clientContext: { mode: "remote", desktop_gateway: true, host_id: "fixture", client_platform: "windows",
     connection_id: "recent-fixture", name: "本机 WSL Cage", connection: { state: "connected" } },
-  cliRequest(route, path) {
+  cliRequest(route, path, body) {
     if (path === "/cli/sessions") return route.fulfill({ json: { sessions } });
+    if (path.endsWith("/metadata")) {
+      const session = sessions.find(item => item.id === path.split("/").at(-2));
+      session.title = body.title;
+      return route.fulfill({ json: session });
+    }
     const id = path.split("/").at(-1);
     viewReads.add(id);
     return route.fulfill({ json: { id, turns: replies.get(id) || [] } });
@@ -54,7 +59,7 @@ try {
   assert.equal(await page.locator(".client-toolbar > strong").isVisible(), false);
   assert.equal(await page.locator(".client-toolbar-hint").isVisible(), false);
   assert.ok(await page.getByRole("button", { name: "SSH 主机", exact: true }).isVisible());
-  assert.deepEqual(await strip.locator(".recent-session-row").evaluateAll(rows => rows.map(row => row.querySelectorAll("button").length)), [5, 5]);
+  assert.deepEqual(await strip.locator(".recent-session-row").evaluateAll(rows => rows.map(row => row.querySelectorAll(".recent-session").length)), [5, 5]);
   assert.ok(await tab("部署日本 VPS 网络网关").isVisible());
   await page.reload();
   await strip.getByText("默认工作空间", { exact: true }).waitFor();
@@ -72,16 +77,17 @@ try {
     JSON.parse(localStorage.getItem(key))["chat-1"]));
   const hovered = tab(title);
   await page.mouse.move(700, 170);
-  await hovered.evaluate(node => Promise.all(node.getAnimations().map(a => a.finished.catch(() => {}))));
+  const item = hovered.locator("..");
+  await item.evaluate(node => Promise.all(node.getAnimations().map(a => a.finished.catch(() => {}))));
   const base = await hovered.boundingBox();
   await hovered.hover();
-  await hovered.evaluate(node => Promise.all(node.getAnimations({ subtree: true }).map(a => a.finished.catch(() => {}))));
+  await item.evaluate(node => Promise.all(node.getAnimations({ subtree: true }).map(a => a.finished.catch(() => {}))));
   const enlarged = await hovered.boundingBox();
   assert.ok(enlarged.width > base.width * 1.4 && enlarged.height > base.height * 1.09, JSON.stringify({base, enlarged}));
   assert.equal(await hovered.locator(".recent-session-title").evaluate(n => n.scrollWidth <= n.clientWidth), true);
   assert.equal(await hovered.locator(".recent-session-detail").evaluate(n => getComputedStyle(n).opacity), "0.75");
-  assert.equal(await hovered.evaluate(n => getComputedStyle(n).animationName), "none");
-  assert.ok(await hovered.evaluate(n => getComputedStyle(n).transitionTimingFunction
+  assert.equal(await item.evaluate(n => getComputedStyle(n).animationName), "none");
+  assert.ok(await item.evaluate(n => getComputedStyle(n).transitionTimingFunction
     .split(", ").every(timing => timing === "ease")));
   const order = () => strip.locator(".recent-session-title").allTextContents();
   const before = await order();
@@ -103,20 +109,66 @@ try {
   assert.equal(await hovered.evaluate(n => getComputedStyle(n).animationName), "none");
   assert.ok((await hovered.boundingBox()).height > base.height * 1.09);
 
+  const writes = [];
+  await page.route("**/api/terminals/*/metadata", async route => {
+    const id = new URL(route.request().url()).pathname.split("/").at(-2);
+    const terminal = state.terminals.find(entry => entry.id === id);
+    const { title } = route.request().postDataJSON();
+    writes.push({ id, title });
+    Object.assign(terminal, { title, custom_title: title, metadata_set: true });
+    sessions.find(session => session.id === terminal.cli_session_id).title = title;
+    return route.fulfill({ json: terminal });
+  });
+  const rename = page.getByRole("dialog", { name: "重命名标签" });
+  const input = rename.getByRole("textbox");
+  const save = rename.getByRole("button", { name: "保存名称" });
+  await item.getByRole("button", { name: "重命名 " + title }).click();
+  assert.equal(await input.inputValue(), title);
+  await input.fill("  ");
+  assert.ok(await save.isDisabled());
+  await page.keyboard.press("Escape");
+  assert.equal(writes.length, 0);
+  await hovered.click({ button: "right" });
+  await input.fill("  回推验收记录  ");
+  await save.click();
+  await tab("回推验收记录").waitFor();
+  assert.deepEqual(writes, [{ id: "term-chat-2", title: "回推验收记录" }]);
+  await active("Claude Code");
+  await tab("回推验收记录").press("F2");
+  assert.equal(await input.inputValue(), "回推验收记录");
+  await page.keyboard.press("Escape");
   await strip.getByRole("button", { name: "全部会话" }).click();
   const all = page.getByRole("dialog", { name: "myWork · 全部会话" });
-  await all.getByRole("button", { name: titles.at(-1) }).waitFor();
+  await all.getByRole("button", { name: titles.at(-1), exact: true }).waitFor();
   assert.equal(await all.locator(".recent-session").count(), 11);
+  await all.getByRole("button", { name: "重命名 " + titles.at(-1) }).click();
+  await input.fill("历史会话改名");
+  await save.click();
+  await all.getByRole("button", { name: "历史会话改名", exact: true }).waitFor();
+  assert.equal(sessions[10].title, "历史会话改名");
+  assert.equal(writes.length, 1);
+  await active("Claude Code");
   await page.keyboard.press("Escape");
+  await page.reload();
+  await tab("回推验收记录").waitFor();
+  await page.getByRole("button", { name: "展开侧栏" }).first().click();
+  const sidebar = page.getByRole("complementary", { name: "项目与终端" });
+  await sidebar.getByRole("button", { name: "展开显示", exact: true }).click();
+  await sidebar.getByRole("tab", { name: "回推验收记录", exact: true }).waitFor();
+  await sidebar.getByRole("button", { name: "历史会话改名", exact: true }).waitFor();
+  await collapse();
   await strip.getByRole("button", { name: "新建会话" }).click();
   await page.getByRole("menuitem", { name: "Claude 终端", exact: true }).click();
   assert.ok(state.requests.some(request => request.path === "/terminals" && request.body?.workspace === work));
   await page.setViewportSize({ width: 840, height: 780 });
   assert.equal(await strip.locator(".recent-session-row").count(), 2);
+  await tab("回推验收记录").hover();
+  await strip.getByRole("button", { name: "重命名 回推验收记录" }).waitFor();
+  await page.locator(".client-toolbar").screenshot({ path: join(output, "recent-session-rename-narrow.png") });
   assert.ok((await strip.getByRole("button", { name: "全部会话" }).boundingBox()).x < 840);
   assert.ok(viewReads.has(replyID));
   assert.deepEqual(errors, []);
-  console.log("Passed: workspace, reload, toolbar, shortcuts, hover, reduced motion, unread, all sessions, and new session.");
+  console.log("Passed: workspace, reload, toolbar, shortcuts, hover, reduced motion, unread, rename, all sessions, and new session.");
 } finally {
   await browser.close();
 }

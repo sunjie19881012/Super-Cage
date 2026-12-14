@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { MoreHorizontal, Plus } from "lucide-react";
+import { MoreHorizontal, Pencil, Plus } from "lucide-react";
 import { api } from "./api";
 import { Modal } from "./modal";
 import { readLocal, tabName } from "./workspace-state.mjs";
@@ -66,7 +66,7 @@ function useUnreadReplies(sessions, watched, current, visible, storageKey) {
 
 export function RecentSessionStrip({
   group, name, isDefault, tabs, sessions, saved, active, currentSession, shown, visible, busy, ready,
-  canCreate, storageKey, toolbar, onOpen, onCreate, createMenu,
+  canCreate, storageKey, toolbar, onOpen, onRename, onCreate, createMenu,
 }) {
   const [held, hold] = useState(null);
   const [all, setAll] = useState(false);
@@ -106,17 +106,31 @@ export function RecentSessionStrip({
   const renderRow = (row, index, list = false) => {
     const title = tabName(row, saved);
     const count = unread(row.cli_session_id);
-    return <button key={row.id} type="button" className="recent-session"
-      aria-label={title + (count ? `，${count} 条未读回复` : "")}
-      aria-current={activeRow(row) || undefined} disabled={disabled(row)}
-      aria-keyshortcuts={list ? undefined : "Control+" + ((index + 1) % RECENT_LIMIT)}
+    const rename = event => {
+      if (disabled(row)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      onRename(row);
+    };
+    return <div key={row.id} className="recent-session-item"
       style={list ? undefined : {"--expanded-title": Math.min(title.length, 38) + "ch"}}
-      onClick={() => { if (list) setAll(false); onOpen(row); }}>
-      <i className={row.sessionActive ? "recent-session-dot running" : "recent-session-dot"} aria-hidden="true" />
-      <span className="recent-session-title">{title}</span>
-      <span className="recent-session-detail">{description(row)}</span>
-      {!!count && <span className="recent-session-unread" aria-hidden="true">{count}</span>}
-    </button>;
+      onContextMenu={rename}>
+      <button type="button" className="recent-session"
+        aria-label={title + (count ? `，${count} 条未读回复` : "")}
+        aria-current={activeRow(row) || undefined} disabled={disabled(row)}
+        aria-keyshortcuts={list ? undefined : "Control+" + ((index + 1) % RECENT_LIMIT)}
+        onKeyDown={event => { if (event.key === "F2" && !event.repeat) rename(event); }}
+        onClick={() => { if (list) setAll(false); onOpen(row); }}>
+        <i className={row.sessionActive ? "recent-session-dot running" : "recent-session-dot"} aria-hidden="true" />
+        <span className="recent-session-title">{title}</span>
+        <span className="recent-session-detail">{description(row)}</span>
+        {!!count && <span className="recent-session-unread" aria-hidden="true">{count}</span>}
+      </button>
+      <button type="button" className="icon-button recent-session-rename" disabled={disabled(row)}
+        aria-label={"重命名 " + title} title="重命名会话 (F2)" aria-keyshortcuts="F2" onClick={rename}>
+        <Pencil size={13} />
+      </button>
+    </div>;
   };
 
   const strip = <div className={"recent-session-strip" + (toolbar ? "" : " recent-session-standalone")}
