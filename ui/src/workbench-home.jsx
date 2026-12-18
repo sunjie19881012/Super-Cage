@@ -9,6 +9,7 @@ import {
   TerminalSquare,
 } from "lucide-react";
 import { useAccount } from "./account";
+import { hiddenDiscussion } from "./session-provider.mjs";
 import { Drawing, EmptyState } from "./drawings";
 import { EnvironmentShield } from "./environment-shield";
 import { GuestSystemPicker } from "./guest-system-picker";
@@ -58,7 +59,7 @@ export function WorkbenchHome({
   const ready = running && status.ready;
   const stopped = !busy && !running && !storageRecovery && !setupProgress;
   const recent = useMemo(() => [...sessions]
-    .filter((session) => session.title)
+    .filter((session) => session.title && !hiddenDiscussion(session))
     .sort((a, b) => Number(Boolean(b.active)) - Number(Boolean(a.active)) || String(b.updated_at || "").localeCompare(String(a.updated_at || "")))
     .slice(0, RECENT_LIMIT), [sessions]);
   const projectRows = useMemo(() => projects.map((path) => {

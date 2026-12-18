@@ -947,17 +947,17 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 	}
 	if record.PermissionMode == "manual" {
 		payload["permission_mode"] = record.PermissionMode
+		discussionAuto := record.BridgeManaged && record.Discussion
 		if launchConfigured {
 			payload["bridge_read"] = true
-			if s.bridgeAutoEnabled(record) {
+			if s.bridgeAutoEnabled(record) || discussionAuto {
 				payload["permission_mode"] = "auto"
 			} else if record.BridgeManaged {
-				// Discussion sessions (including existing ones) are bridge-created.
-				// Keep manual startup, but let the owner switch modes in Claude.
+				// Preserve manual startup for unmarked and legacy bridge sessions.
 				payload["bridge_allow_auto"] = true
 			}
 		}
-		if record.BridgeAuto && !launchConfigured {
+		if (record.BridgeAuto || discussionAuto) && !launchConfigured {
 			return "", nil, errors.New("指挥中心回推授权或项目配置不可用，请重新授权此会话")
 		}
 		ready := false

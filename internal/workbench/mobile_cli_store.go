@@ -24,25 +24,27 @@ const (
 )
 
 type mobileSummary struct {
-	AccountID     string    `json:"account_id,omitempty"`
-	AccountLabel  string    `json:"account_label,omitempty"`
-	Generation    string    `json:"generation"`
-	ID            string    `json:"id"`
-	Provider      string    `json:"provider,omitempty"` // "codex"; empty for Claude Code.
-	Workspace     string    `json:"workspace"`
-	Title         string    `json:"title"`
-	CustomTitle   string    `json:"custom_title,omitempty"`
-	Pinned        bool      `json:"pinned"`
-	Active        bool      `json:"active"`
-	Running       bool      `json:"running"`
-	ClaudeDesktop bool      `json:"claude_desktop,omitempty"`
-	MetadataSet   bool      `json:"metadata_set"`
-	Deleted       bool      `json:"deleted,omitempty"`
-	Archived      bool      `json:"archived,omitempty"`
-	Purged        bool      `json:"purged,omitempty"`
-	Deleting      bool      `json:"deleting,omitempty"`
-	Revision      uint64    `json:"revision"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	Discussion        bool      `json:"discussion,omitempty"`
+	DiscussionVisible bool      `json:"discussion_visible,omitempty"`
+	AccountID         string    `json:"account_id,omitempty"`
+	AccountLabel      string    `json:"account_label,omitempty"`
+	Generation        string    `json:"generation"`
+	ID                string    `json:"id"`
+	Provider          string    `json:"provider,omitempty"` // "codex"; empty for Claude Code.
+	Workspace         string    `json:"workspace"`
+	Title             string    `json:"title"`
+	CustomTitle       string    `json:"custom_title,omitempty"`
+	Pinned            bool      `json:"pinned"`
+	Active            bool      `json:"active"`
+	Running           bool      `json:"running"`
+	ClaudeDesktop     bool      `json:"claude_desktop,omitempty"`
+	MetadataSet       bool      `json:"metadata_set"`
+	Deleted           bool      `json:"deleted,omitempty"`
+	Archived          bool      `json:"archived,omitempty"`
+	Purged            bool      `json:"purged,omitempty"`
+	Deleting          bool      `json:"deleting,omitempty"`
+	Revision          uint64    `json:"revision"`
+	UpdatedAt         time.Time `json:"updated_at"`
 	// RunningTasks counts the subagents and background tasks of a terminal
 	// conversation whose CLI is live (from discovery); absent when none run.
 	RunningTasks int `json:"running_tasks,omitempty"`

@@ -688,12 +688,13 @@ func validDiscussionClaudeSettings(model, effort string) bool {
 
 func (s *Server) mobileNewSession(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		ID        string `json:"id"`
-		Workspace string `json:"workspace"`
-		Shared    bool   `json:"shared"` // Accepted for old clients; the host always creates a common session.
-		Provider  string `json:"provider"`
-		Model     string `json:"model"`
-		Effort    string `json:"effort"`
+		ID         string `json:"id"`
+		Workspace  string `json:"workspace"`
+		Shared     bool   `json:"shared"` // Accepted for old clients; the host always creates a common session.
+		Provider   string `json:"provider"`
+		Model      string `json:"model"`
+		Effort     string `json:"effort"`
+		Discussion bool   `json:"discussion"`
 	}
 	if !readJSON(w, r, &input) {
 		return
@@ -712,6 +713,10 @@ func (s *Server) mobileNewSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	grant, bridge := bridgeScope(r.Context())
+	if input.Discussion && !bridge {
+		http.Error(w, "讨论专用会话需要指挥中心授权", http.StatusForbidden)
+		return
+	}
 	if bridge && (workspace != grant.Project || input.Provider == codexProvider) {
 		http.Error(w, "桥接只能在授权项目中创建 Claude 会话", http.StatusForbidden)
 		return
@@ -754,6 +759,7 @@ func (s *Server) mobileNewSession(w http.ResponseWriter, r *http.Request) {
 	if bridge {
 		view, err = s.mobileCLI.createWithGrant(s.profile, workspace, input.ID, "", func(record *mobileRecord) {
 			record.DiscussionModel, record.DiscussionEffort = input.Model, input.Effort
+			record.Discussion = input.Discussion
 		}, &grant)
 	} else if input.Model != "" || input.Effort != "" {
 		err = errBridgeSession

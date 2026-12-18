@@ -973,6 +973,7 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 		session.sharedID = conversation.ID
 		session.connectionID = conversation.Connection
 		session.bridgeDispatch = bridgeDispatch
+		session.discussionHidden = conversation.Discussion && !conversation.DiscussionVisible
 		session.mu.Unlock()
 		s.mobileCLI.mu.Lock()
 		conversation.TerminalID = session.id

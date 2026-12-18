@@ -85,9 +85,15 @@ export const canStopFromPane = (session) => {
 
 // Rows for one project with both providers, in the shared order. Codex rows
 // stay clickable while another device owns the thread: they open read-only.
+export function hiddenDiscussion(session) {
+  return session?.discussion === true && !session.discussion_visible && !session.pinned;
+}
+
 export function mixedSessionRows(tabs, sessions, saved, manualOrder, baseline) {
   const byId = new Map(sessions.map((session) => [session.id, session]));
-  return projectSessionRows(tabs, sessions, saved, manualOrder, baseline).map((row) => {
+  const visibleTabs = tabs.filter(tab => !hiddenDiscussion(byId.get(tab.cli_session_id) ?? tab));
+  const visibleSessions = sessions.filter(session => !hiddenDiscussion(session));
+  return projectSessionRows(visibleTabs, visibleSessions, saved, manualOrder, baseline).map((row) => {
     const session = byId.get(row.cli_session_id);
     const codex = isCodexSession(session) || isCodexTab(row);
     if (!codex) return { ...row, sessionProvider: "claude" };

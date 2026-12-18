@@ -17,6 +17,16 @@ test("default workspace supersedes local recency and a removed project falls bac
   assert.equal(recentWorkspace(projects, "", "", history), projects[1]);
 });
 
+test("discussion terminals stay out of recents until explicitly shown", () => {
+  const session = { ...history[1], discussion: true };
+  const tabs = [{ id: "terminal:y", cli_session_id: "y", workspace: "/a", kind: "terminal", discussion: true }];
+  const rows = sessions => recentRows(projects[0], tabs, sessions, {}).map(row => row.id);
+  assert.deepEqual(rows([]), []);
+  assert.deepEqual(rows([session, history[0]]), ["session:x"]);
+  assert.deepEqual(rows([{ ...session, discussion_visible: true }]), ["terminal:y"]);
+  assert.deepEqual(rows([{ ...session, pinned: true }]), ["terminal:y"]);
+});
+
 test("recent rows order by activity, deduplicate live sessions, and exclude private terminals", () => {
   const tabs = [
     { id: "terminal:y", cli_session_id: "y", workspace: "/a", kind: "terminal" },

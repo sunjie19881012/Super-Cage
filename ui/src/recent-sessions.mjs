@@ -1,4 +1,4 @@
-import { mixedSessionRows } from "./session-provider.mjs";
+import { hiddenDiscussion, mixedSessionRows } from "./session-provider.mjs";
 
 export const RECENT_LIMIT = 10;
 
@@ -12,7 +12,7 @@ export function recentWorkspace(groups, preferred, lastUsed, sessions) {
   const chosen = find(preferred) || find(lastUsed);
   if (chosen) return chosen;
   const recent = [...sessions].sort((a, b) => activityMillis(b.updated_at) - activityMillis(a.updated_at))
-    .find(session => find(session.workspace));
+    .find(session => !hiddenDiscussion(session) && find(session.workspace));
   return find(recent?.workspace) || groups[0];
 }
 

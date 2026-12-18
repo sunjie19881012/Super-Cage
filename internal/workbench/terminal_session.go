@@ -26,6 +26,7 @@ type terminalSession struct {
 	sharedID              string
 	connectionID          string
 	bridgeDispatch        bool
+	discussionHidden      bool
 	conversationEnded     bool
 	workspace             string
 	kind, claudeAccountID string
@@ -152,6 +153,9 @@ func (t *terminalSession) summary() map[string]any {
 		"cli_starting": t.cliStartupPendingLocked()}
 	if t.bridgeDispatch {
 		summary["bridge_dispatch"] = true
+	}
+	if t.discussionHidden {
+		summary["discussion"] = true
 	}
 	// Clients that know Codex sessions open a bound Codex terminal without the
 	// Claude startup veil and account header.

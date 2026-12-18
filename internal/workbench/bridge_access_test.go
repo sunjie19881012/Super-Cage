@@ -353,6 +353,43 @@ func TestBridgeLaunchMCPLoadsEachRegisteredProjectManifest(t *testing.T) {
 	}
 }
 
+func TestShowDiscussionRequiresMarkedOwnedSession(t *testing.T) {
+	s, _, project := metadataFixture(t)
+	grant := bridgeGrant{ID: uuid.NewString(), Project: project}
+	show := func(id string, actor bridgeGrant) int {
+		r := httptest.NewRequest("POST", "/", nil)
+		r.SetPathValue("id", id)
+		w := httptest.NewRecorder()
+		s.showDiscussion(w, r.WithContext(context.WithValue(r.Context(), bridgeContextKey{}, actor)))
+		return w.Code
+	}
+	for _, marked := range []bool{false, true} {
+		id := uuid.NewString()
+		view, err := s.mobileCLI.createWithGrant(s.profile, project, id, "", func(record *mobileRecord) {
+			record.Discussion = marked
+		}, &grant)
+		if err != nil || view.Discussion != marked || view.DiscussionVisible {
+			t.Fatal("incorrect default visibility", err)
+		}
+		if show(id, bridgeGrant{ID: uuid.NewString(), Project: project}) != 403 {
+			t.Fatal("different owner changed visibility")
+		}
+		if !marked {
+			if show(id, grant) != 403 {
+				t.Fatal("unmarked session accepted")
+			}
+			continue
+		}
+		if show(id, grant) != 200 || show(id, grant) != 200 {
+			t.Fatal("show failed")
+		}
+		record, err := s.mobileCLI.record(s.profile, id)
+		if err != nil || !record.summary().DiscussionVisible || !record.Discussion {
+			t.Fatal("lost session identity or visibility", err)
+		}
+	}
+}
+
 func TestBridgeCreateReceiptUsesTheSameOwner(t *testing.T) {
 	s, _, project := metadataFixture(t)
 	id := uuid.NewString()

@@ -84,9 +84,9 @@ case = os.environ["BRIDGE_TEST_CASE"]
 exited = Path.home() / "first-exit"
 if mode == "launch":
     expected = None if case == "project-personal" else (
-        "auto" if case.startswith("dispatch-") or case in ("project-new", "project-reopen", "project-recover") else "manual")
+        "auto" if case.startswith(("dispatch-", "discussion-")) or case in ("project-new", "project-reopen", "project-recover") else "manual")
     assert data.get("permission_mode") == expected
-    assert data.get("bridge_allow_auto", False) == case.startswith("discussion-")
+    assert not data.get("bridge_allow_auto", False)
     if case == "create":
         assert data.get("discussion_model") == "sonnet"
         assert data.get("discussion_effort") == "high"
@@ -141,6 +141,7 @@ elif mode == "rpc":
 				}
 				if _, err := s.mobileCLI.createWithGrant(s.profile, project, id, "", func(record *mobileRecord) {
 					record.Terminal, record.Resume = true, true
+					record.Discussion = discussion
 					record.TerminalClosed = !recovery
 					record.TerminalRunning = recovery
 					if action == "project-manual" {
@@ -182,7 +183,7 @@ elif mode == "rpc":
 			}
 			switch action {
 			case "create", "discussion-new":
-				if w := bridgeRequest("POST", entry, map[string]string{"id": id, "workspace": project, "provider": "claude", "model": "sonnet", "effort": "high"}); w.Code != 200 || !strings.Contains(w.Body.String(), `"launch_effort":"high"`) {
+				if w := bridgeRequest("POST", entry, map[string]any{"id": id, "workspace": project, "provider": "claude", "model": "sonnet", "effort": "high", "discussion": discussion}); w.Code != 200 || !strings.Contains(w.Body.String(), `"launch_effort":"high"`) {
 					t.Fatalf("create: %d %s", w.Code, w.Body.String())
 				}
 			case "reopen", "discussion-reopen":
@@ -273,7 +274,7 @@ elif mode == "rpc":
 			var mode any = "manual"
 			if personal {
 				mode = nil
-			} else if dispatch || projectDefault && action != "project-manual" {
+			} else if dispatch || discussion || projectDefault && action != "project-manual" {
 				mode = "auto"
 			}
 			if launch["permission_mode"] != mode || (!fresh && launch["resume"] == nil) {

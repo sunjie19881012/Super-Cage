@@ -451,6 +451,7 @@ func (s *Server) bridgeHandler() http.Handler {
 	mux.HandleFunc("POST /api/mobile/cli/sessions/{id}/messages", s.mobileMessage)
 	mux.HandleFunc("POST /api/mobile/cli/sessions/{id}/stop", s.mobileStop)
 	mux.HandleFunc("POST /api/mobile/cli/sessions/{id}/open", s.mobileOpenTerminal)
+	mux.HandleFunc("POST /api/mobile/cli/sessions/{id}/show-discussion", s.showDiscussion)
 	mux.HandleFunc("POST /api/cli/sessions/{id}/open", s.mobileOpenTerminal)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -497,6 +498,32 @@ func (s *Server) bridgeHandler() http.Handler {
 		ctx = context.WithValue(ctx, bridgeContextKey{}, grant)
 		mux.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+func (s *Server) showDiscussion(w http.ResponseWriter, r *http.Request) {
+	grant, ok := bridgeScope(r.Context())
+	m := &s.mobileCLI
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	record, err := m.record(s.profile, r.PathValue("id"))
+	if !ok || err != nil || !bridgeOwns(record, grant) || !record.BridgeManaged || !record.Discussion || r.Context().Err() != nil {
+		http.Error(w, "仅可显示本项目已授权的讨论专用会话", http.StatusForbidden)
+		return
+	}
+	if !record.DiscussionVisible {
+		next := *record
+		next.DiscussionVisible = true
+		next.changed()
+		if err := writePrivate(mobileRecordPath(s.profile, next.ID), &next); err != nil {
+			requestError(w, err)
+			return
+		}
+		*record = next
+		if m.catalog != nil {
+			m.catalog[next.ID] = record.summary()
+		}
+	}
+	jsonReply(w, record.summary())
 }
 
 func (s *Server) bridgeSessions(w http.ResponseWriter, r *http.Request) {
