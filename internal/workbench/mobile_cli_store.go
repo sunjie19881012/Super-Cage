@@ -66,6 +66,7 @@ type mobileSummary struct {
 	bridgeOwner                  string
 }
 type mobileTurn struct {
+	Tokens      int64                          `json:"tokens,omitempty"`
 	Tools       []cliconversation.ToolActivity `json:"tools,omitempty"`
 	ID          string                         `json:"id"`
 	Prompt      string                         `json:"prompt"`

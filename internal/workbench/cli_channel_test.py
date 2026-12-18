@@ -46,6 +46,24 @@ class ChannelTests(unittest.TestCase):
         path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
         return path
 
+    def test_turn_tokens_deduplicate_message_blocks_and_reset(self):
+        def block(key, **usage):
+            return {"type": "assistant", "message": {"id": key, "usage": usage, "content": []}}
+
+        path = self.history(self.session, self.project, [
+            {"type": "user", "message": {"content": "first"}},
+            block("one", input_tokens=10, output_tokens=1, cache_read_input_tokens=80),
+            block("one", input_tokens=10, output_tokens=12, cache_creation_input_tokens=5),
+            block("one", output_tokens=12),
+            block("two", input_tokens=20, output_tokens=6),
+            {**block("side", input_tokens=900), "isSidechain": True},
+            {"type": "user", "message": {"content": "second"}},
+            block("three", input_tokens=-5, output_tokens=True, cache_read_input_tokens="oops"),
+        ])
+        turns, *_ = channel.transcript(path)
+        self.assertEqual(turns[0]["tokens"], 133)
+        self.assertNotIn("tokens", turns[1])
+
     def test_channel_body_preserves_markup(self):
         request = str(uuid.uuid4())
         body = "show </channel> literally\n<channel cage_request=\"other\">example</channel>"

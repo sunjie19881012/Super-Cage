@@ -184,6 +184,7 @@ def update_tools(turn, role, content):
 
 def transcript(path):
     turns, seen, workspace, title = [], set(), "", ""
+    usage_by_message = {}
     if not path or not path.is_file() or path.is_symlink():
         return turns, workspace, title, seen
     with path.open() as stream:
@@ -206,6 +207,18 @@ def transcript(path):
             message = row.get("message") or {}
             if turns:
                 update_tools(turns[-1], row.get("type"), message.get("content"))
+                # Claude may write several content blocks for one API response.
+                # Count its cumulative usage once, including tool-only responses.
+                usage = message.get("usage")
+                message_id = message.get("id") or row.get("requestId")
+                if (row.get("type") == "assistant" and message.get("model") != "<synthetic>"
+                        and isinstance(usage, dict) and isinstance(message_id, str) and message_id):
+                    prior = usage_by_message.setdefault(message_id, {})
+                    for field in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
+                        count = usage.get(field)
+                        if type(count) is int and prior.get(field, 0) < count <= 10**9:
+                            turns[-1]["tokens"] = turns[-1].get("tokens", 0) + count - prior.get(field, 0)
+                            prior[field] = count
             text = text_content(message)
             if not text:
                 continue
@@ -219,6 +232,7 @@ def transcript(path):
                 elif row.get("isCompactSummary") or (row.get("isMeta") and not text.lstrip().startswith("<task-notification>")):
                     continue
                 turns.append({"id": key, "prompt": clip_text(text, PROMPT_LIMIT), "prompt_truncated": len(text.encode()) > PROMPT_LIMIT, "text": "", "status": "completed"})
+                usage_by_message.clear()
                 turns = turns[-256:]
             elif row.get("type") == "assistant" and turns:
                 turn = turns[-1]
