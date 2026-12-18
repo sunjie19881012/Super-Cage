@@ -183,7 +183,13 @@ elif mode == "rpc":
 			}
 			switch action {
 			case "create", "discussion-new":
-				if w := bridgeRequest("POST", entry, map[string]any{"id": id, "workspace": project, "provider": "claude", "model": "sonnet", "effort": "high", "discussion": discussion}); w.Code != 200 || !strings.Contains(w.Body.String(), `"launch_effort":"high"`) {
+				input := map[string]any{"id": id, "workspace": project, "provider": "claude", "model": "sonnet", "effort": "high", "discussion": discussion}
+				if discussion {
+					input["discussion_title"] = "评审"
+				}
+				w := bridgeRequest("POST", entry, input)
+				if w.Code != 200 || !strings.Contains(w.Body.String(), `"launch_effort":"high"`) ||
+					strings.Contains(w.Body.String(), `"discussion_title":"评审"`) != discussion {
 					t.Fatalf("create: %d %s", w.Code, w.Body.String())
 				}
 			case "reopen", "discussion-reopen":

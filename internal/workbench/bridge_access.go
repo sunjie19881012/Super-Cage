@@ -452,6 +452,7 @@ func (s *Server) bridgeHandler() http.Handler {
 	mux.HandleFunc("POST /api/mobile/cli/sessions/{id}/stop", s.mobileStop)
 	mux.HandleFunc("POST /api/mobile/cli/sessions/{id}/open", s.mobileOpenTerminal)
 	mux.HandleFunc("POST /api/mobile/cli/sessions/{id}/show-discussion", s.showDiscussion)
+	mux.HandleFunc("POST /api/mobile/cli/sessions/{id}/archive-discussion", s.archiveDiscussion)
 	mux.HandleFunc("POST /api/cli/sessions/{id}/open", s.mobileOpenTerminal)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -501,18 +502,47 @@ func (s *Server) bridgeHandler() http.Handler {
 }
 
 func (s *Server) showDiscussion(w http.ResponseWriter, r *http.Request) {
+	s.updateDiscussionVisibility(w, r, "")
+}
+
+// 收起专用会话只移除分组标题，不关闭终端或改动会话记录。
+func (s *Server) archiveDiscussion(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		TurnID string `json:"turn_id"`
+	}
+	if !readJSON(w, r, &input, 1024) {
+		return
+	}
+	if input.TurnID == "" {
+		http.Error(w, "缺少最后一轮编号", http.StatusBadRequest)
+		return
+	}
+	s.updateDiscussionVisibility(w, r, input.TurnID)
+}
+
+func (s *Server) updateDiscussionVisibility(w http.ResponseWriter, r *http.Request, turnID string) {
 	grant, ok := bridgeScope(r.Context())
 	m := &s.mobileCLI
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	record, err := m.record(s.profile, r.PathValue("id"))
 	if !ok || err != nil || !bridgeOwns(record, grant) || !record.BridgeManaged || !record.Discussion || r.Context().Err() != nil {
-		http.Error(w, "仅可显示本项目已授权的讨论专用会话", http.StatusForbidden)
+		http.Error(w, "仅可调整本项目已授权的讨论专用会话", http.StatusForbidden)
 		return
 	}
-	if !record.DiscussionVisible {
+	if turnID != "" {
+		n := len(record.Turns)
+		if record.DiscussionVisible || record.Pinned || record.CustomTitle != "" || record.Active ||
+			record.Deleted || record.Deleting || record.Archived || n == 0 || record.Turns[n-1].ID != turnID ||
+			record.Turns[n-1].Status != "completed" || record.Turns[n-1].Approval != nil {
+			http.Error(w, "会话已变更或仍在使用，保留原位置", http.StatusConflict)
+			return
+		}
+	}
+	if !record.DiscussionVisible && (turnID == "" || record.DiscussionTitle != "") {
 		next := *record
-		next.DiscussionVisible = true
+		next.DiscussionVisible = turnID == ""
+		next.DiscussionTitle = ""
 		next.changed()
 		if err := writePrivate(mobileRecordPath(s.profile, next.ID), &next); err != nil {
 			requestError(w, err)

@@ -89,6 +89,18 @@ export function hiddenDiscussion(session) {
   return session?.discussion === true && !session.discussion_visible && !session.pinned;
 }
 
+// Only a current catalog entry can place a tab in the discussion group.
+export function discussionRows(folders, tabs, sessions, saved) {
+  const grouped = sessions.filter(session => hiddenDiscussion(session) && session.discussion_title &&
+    !session.archived && !session.deleted && !session.deleting && folders.includes(session.workspace));
+  const byId = new Map(grouped.map(session => [session.id, session]));
+  const live = tabs.filter(tab => tab.kind === "terminal" && !tab.pending && !tab.incognito &&
+    byId.has(tab.cli_session_id) && byId.get(tab.cli_session_id).workspace === tab.workspace);
+  return projectSessionRows(live, grouped, saved, undefined, new Map()).map(row => ({
+    ...row, title: byId.get(row.cli_session_id).custom_title || byId.get(row.cli_session_id).discussion_title,
+  }));
+}
+
 export function mixedSessionRows(tabs, sessions, saved, manualOrder, baseline) {
   const byId = new Map(sessions.map((session) => [session.id, session]));
   const visibleTabs = tabs.filter(tab => !hiddenDiscussion(byId.get(tab.cli_session_id) ?? tab));

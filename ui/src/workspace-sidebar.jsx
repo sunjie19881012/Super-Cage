@@ -29,7 +29,7 @@ import { BrandMark } from "./brand";
 import { projectName } from "./workspace-state.mjs";
 import { WorkspaceTabs } from "./workspace-tabs";
 import { sessionKey } from "./session-order.mjs";
-import { sidebarProjectSessions } from "./session-provider.mjs";
+import { discussionRows, sidebarProjectSessions } from "./session-provider.mjs";
 import { AccountMenu } from "./account";
 import { orphanLoginTerminals } from "./login-terminals.mjs";
 import { useSSHNavigation } from "./remote-hosts";
@@ -465,6 +465,7 @@ export function WorkspaceSidebar({
           const group = projectGroups.find(group => group.workspace === path);
           const folders = group?.folders || [path];
           const project = projectName(path, projectGroups);
+          const discussions = discussionRows(folders, tabs, sessions, saved);
           const rows = sidebarProjectSessions(path, folders, tabs, sessions, saved, sessionBaseline)
             // A Codex session's account, on its history row or its open tab: "Codex · 工作".
             .map(row => {
@@ -549,6 +550,14 @@ export function WorkspaceSidebar({
                 inert={!expanded}
               >
                 <div>
+                  {!!discussions.length && <details className="sidebar-discussions" open>
+                    <summary>讨论室 {discussions.length}</summary>
+                    {discussions.map(row => <button type="button" key={row.id} title={row.title}
+                      disabled={!ready || busy || row.sessionRunningElsewhere} aria-current={row.id === active || undefined}
+                      onClick={() => row.historySession ? onSessionOpen(row.historySession) : onSelect(row.id)}>
+                      {row.title}
+                    </button>)}
+                  </details>}
                   {!!rows.length && (
                     <WorkspaceTabs
                       tabs={visibleRows}

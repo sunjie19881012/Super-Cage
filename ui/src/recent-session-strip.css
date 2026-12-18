@@ -34,6 +34,27 @@
 }
 .recent-session-workspace strong { font: 600 13px var(--font-sans); }
 .recent-session-workspace small { color: var(--muted); font-size: 11px; }
+.recent-discussions, .sidebar-discussions summary, .sidebar-discussions button {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: 500 12px var(--font-sans);
+  cursor: pointer;
+  text-align: left;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.recent-discussions:hover { text-decoration: underline; }
+.sidebar-discussions { margin: 4px 10px; }
+.sidebar-discussions summary { display: list-item; padding: 5px; }
+.sidebar-discussions button { width: 100%; padding: 6px 12px; border-radius: 6px; color: inherit; }
+.sidebar-discussions button:disabled { opacity: .55; cursor: default; }
+.sidebar-discussions button:is(:hover, [aria-current]) { background: var(--line); }
 .recent-session-workspace strong > span { color: var(--accent); }
 .recent-session-grid { flex: 1; min-width: 0; position: relative; display: grid; gap: 5px; }
 .recent-session-row { display: flex; gap: 5px; min-width: 0; height: 28px; }

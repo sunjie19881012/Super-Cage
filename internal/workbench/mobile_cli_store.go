@@ -25,6 +25,7 @@ const (
 
 type mobileSummary struct {
 	Discussion        bool      `json:"discussion,omitempty"`
+	DiscussionTitle   string    `json:"discussion_title,omitempty"`
 	DiscussionVisible bool      `json:"discussion_visible,omitempty"`
 	AccountID         string    `json:"account_id,omitempty"`
 	AccountLabel      string    `json:"account_label,omitempty"`

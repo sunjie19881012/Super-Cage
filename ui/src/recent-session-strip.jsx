@@ -5,7 +5,7 @@ import { api } from "./api";
 import { Modal } from "./modal";
 import { readLocal, tabName } from "./workspace-state.mjs";
 import { relativeTime } from "./workbench-home";
-import { sessionViewPath } from "./session-provider.mjs";
+import { discussionRows, sessionViewPath } from "./session-provider.mjs";
 import { completedReplyIDs, recentRows, recentShortcut, RECENT_LIMIT, unreadReplies, visibleRecentRows } from "./recent-sessions.mjs";
 import "./recent-session-strip.css";
 
@@ -71,6 +71,8 @@ export function RecentSessionStrip({
   const [held, hold] = useState(null);
   const [all, setAll] = useState(false);
   const rows = recentRows(group, tabs, sessions, saved);
+  const discussions = discussionRows(group.folders, tabs, sessions, saved);
+  const listing = all === "discussions" ? discussions : rows;
   const recent = visibleRecentRows(rows, held);
   const unread = useUnreadReplies(sessions, rows.slice(0, RECENT_LIMIT).map(row => row.replySource?.id),
     currentSession, visible, storageKey);
@@ -104,7 +106,7 @@ export function RecentSessionStrip({
     row.activity ? relativeTime(new Date(row.activity).toISOString()) : "",
   ].filter(Boolean).join(" · ");
   const renderRow = (row, index, list = false) => {
-    const title = tabName(row, saved);
+    const title = list && all === "discussions" ? row.title : tabName(row, saved);
     const count = unread(row.cli_session_id);
     const rename = event => {
       if (disabled(row)) return;
@@ -137,7 +139,9 @@ export function RecentSessionStrip({
     aria-label="最近会话" role="region" onMouseEnter={() => hold(recent.map(row => row?.id))} onMouseLeave={() => hold(null)}>
     <div className="recent-session-workspace">
       <strong title={name}><span aria-hidden="true">{isDefault ? "★ " : "☆ "}</span>{name}</strong>
-      <small>{isDefault ? "默认工作空间" : "最近使用的工作空间"}</small>
+      {discussions.length ? <button className="recent-discussions" type="button" aria-haspopup="dialog"
+        onClick={() => setAll("discussions")}>讨论室 {discussions.length}</button>
+        : <small>{isDefault ? "默认工作空间" : "最近使用的工作空间"}</small>}
     </div>
     <div className="recent-session-grid">
       {[0, 5].map(start => <div className="recent-session-row" key={start}>
@@ -153,15 +157,16 @@ export function RecentSessionStrip({
       <button className="icon-button" type="button" aria-label="新建会话" title="新建会话" aria-haspopup="menu"
         data-terminal-location="recent-sessions" disabled={!canCreate} onClick={event => onCreate(group.workspace, event.currentTarget)}><Plus size={16} /></button>
       <button className="icon-button" type="button" aria-label="全部会话" title="全部会话" aria-haspopup="dialog"
-        onClick={() => setAll(true)}><MoreHorizontal size={16} /></button>
+        onClick={() => setAll("sessions")}><MoreHorizontal size={16} /></button>
       {createMenu}
     </div>
   </div>;
   return <>
     {toolbar ? createPortal(strip, toolbar) : strip}
-    {all && <Modal title={name + " · 全部会话"} onClose={() => setAll(false)}>
+    {all && <Modal title={name + (all === "discussions" ? " · 讨论室" : " · 全部会话")} onClose={() => setAll(false)}>
       <div className="recent-session-all">
-        {rows.length ? rows.map((row, index) => renderRow(row, index, true)) : <p>暂无会话</p>}
+        {listing.length ? listing.map((row, index) => renderRow(row, index, true)) :
+          <p>{all === "discussions" ? "讨论已收起，可在指挥中心查看记录" : "暂无会话"}</p>}
       </div>
     </Modal>}
   </>;

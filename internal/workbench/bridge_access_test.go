@@ -353,6 +353,55 @@ func TestBridgeLaunchMCPLoadsEachRegisteredProjectManifest(t *testing.T) {
 	}
 }
 
+func TestArchiveDiscussionOnlyHidesOwnedIdleTurn(t *testing.T) {
+	s, _, project := metadataFixture(t)
+	grant := bridgeGrant{ID: uuid.NewString(), Project: project}
+	id := uuid.NewString()
+	_, err := s.mobileCLI.createWithGrant(s.profile, project, id, "", func(record *mobileRecord) {
+		record.Discussion = true
+		record.DiscussionTitle = "评审"
+		record.Turns = []mobileTurn{{ID: "turn", Status: "completed", Text: "结论"}}
+	}, &grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := func(actor bridgeGrant, turn string) int {
+		r := httptest.NewRequest("POST", "/", strings.NewReader(`{"turn_id":"`+turn+`"}`))
+		r.Header.Set("Content-Type", "application/json")
+		r.SetPathValue("id", id)
+		w := httptest.NewRecorder()
+		s.archiveDiscussion(w, r.WithContext(context.WithValue(r.Context(), bridgeContextKey{}, actor)))
+		return w.Code
+	}
+	if archive(bridgeGrant{ID: uuid.NewString(), Project: project}, "turn") != 403 || archive(grant, "other") != 409 {
+		t.Fatal("lost ownership or turn protection")
+	}
+	record, err := s.mobileCLI.record(s.profile, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, flag := range []*bool{&record.Pinned, &record.Active, &record.DiscussionVisible} {
+		*flag = true
+		if err := writePrivate(mobileRecordPath(s.profile, id), record); err != nil {
+			t.Fatal(err)
+		}
+		if archive(grant, "turn") != 409 {
+			t.Fatal("hid protected discussion")
+		}
+		*flag = false
+	}
+	if err := writePrivate(mobileRecordPath(s.profile, id), record); err != nil {
+		t.Fatal(err)
+	}
+	if archive(grant, "turn") != 200 || archive(grant, "turn") != 200 {
+		t.Fatal("could not hide completed session")
+	}
+	record, err = s.mobileCLI.record(s.profile, id)
+	if err != nil || record.DiscussionTitle != "" || !record.Discussion || record.DiscussionVisible || record.Archived || record.Turns[0].Text != "结论" {
+		t.Fatal("must only remove the group title", err)
+	}
+}
+
 func TestShowDiscussionRequiresMarkedOwnedSession(t *testing.T) {
 	s, _, project := metadataFixture(t)
 	grant := bridgeGrant{ID: uuid.NewString(), Project: project}

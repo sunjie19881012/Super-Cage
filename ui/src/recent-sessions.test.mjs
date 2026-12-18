@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { completedReplyIDs, recentRows, recentShortcut, recentWorkspace, unreadReplies, visibleRecentRows } from "./recent-sessions.mjs";
 
+import { discussionRows } from "./session-provider.mjs";
+
 const projects = [
   { workspace: "/a", folders: ["/a", "/extra"] },
   { workspace: "/b", folders: ["/b"] },
@@ -15,6 +17,18 @@ test("default workspace supersedes local recency and a removed project falls bac
   assert.equal(recentWorkspace(projects, "/a", "/b", history), projects[0]);
   assert.equal(recentWorkspace(projects, "/removed", "/extra", history), projects[0]);
   assert.equal(recentWorkspace(projects, "", "", history), projects[1]);
+});
+
+test("discussion group uses live project membership and leaves regular shortcuts untouched", () => {
+  const session = { ...history[1], discussion: true, discussion_title: "评审" };
+  const tab = { id: "live", cli_session_id: "y", workspace: "/a", kind: "terminal", discussion: true };
+  const group = (patch = {}, tabs = [tab]) => discussionRows(projects[0].folders, tabs, [{ ...session, ...patch }], {});
+  assert.deepEqual(group().map(row => [row.id, row.title]), [["live", "评审"]]);
+  assert.equal(group({}, [])[0].historySession.id, "y");
+  assert.equal(group({ custom_title: "我接手的评审" })[0].title, "我接手的评审");
+  assert.deepEqual(recentRows(projects[0], [tab], [session], {}), []);
+  for (const patch of [{ discussion_title: "" }, { workspace: "/b" }, { pinned: true },
+    { discussion_visible: true }, { deleted: true }, { archived: true }]) assert.deepEqual(group(patch), []);
 });
 
 test("discussion terminals stay out of recents until explicitly shown", () => {

@@ -688,13 +688,14 @@ func validDiscussionClaudeSettings(model, effort string) bool {
 
 func (s *Server) mobileNewSession(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		ID         string `json:"id"`
-		Workspace  string `json:"workspace"`
-		Shared     bool   `json:"shared"` // Accepted for old clients; the host always creates a common session.
-		Provider   string `json:"provider"`
-		Model      string `json:"model"`
-		Effort     string `json:"effort"`
-		Discussion bool   `json:"discussion"`
+		ID              string `json:"id"`
+		Workspace       string `json:"workspace"`
+		Shared          bool   `json:"shared"` // Accepted for old clients; the host always creates a common session.
+		Provider        string `json:"provider"`
+		Model           string `json:"model"`
+		Effort          string `json:"effort"`
+		Discussion      bool   `json:"discussion"`
+		DiscussionTitle string `json:"discussion_title"`
 	}
 	if !readJSON(w, r, &input) {
 		return
@@ -713,6 +714,11 @@ func (s *Server) mobileNewSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	grant, bridge := bridgeScope(r.Context())
+	input.DiscussionTitle = strings.TrimSpace(input.DiscussionTitle)
+	if input.DiscussionTitle != "" && (!input.Discussion || len([]rune(input.DiscussionTitle)) > 120) {
+		http.Error(w, "讨论标题无效", http.StatusBadRequest)
+		return
+	}
 	if input.Discussion && !bridge {
 		http.Error(w, "讨论专用会话需要指挥中心授权", http.StatusForbidden)
 		return
@@ -760,6 +766,7 @@ func (s *Server) mobileNewSession(w http.ResponseWriter, r *http.Request) {
 		view, err = s.mobileCLI.createWithGrant(s.profile, workspace, input.ID, "", func(record *mobileRecord) {
 			record.DiscussionModel, record.DiscussionEffort = input.Model, input.Effort
 			record.Discussion = input.Discussion
+			record.DiscussionTitle = input.DiscussionTitle
 		}, &grant)
 	} else if input.Model != "" || input.Effort != "" {
 		err = errBridgeSession
