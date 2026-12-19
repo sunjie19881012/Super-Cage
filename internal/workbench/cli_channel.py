@@ -185,6 +185,7 @@ def update_tools(turn, role, content):
 def transcript(path):
     turns, seen, workspace, title = [], set(), "", ""
     usage_by_message = {}
+    requests = set()
     if not path or not path.is_file() or path.is_symlink():
         return turns, workspace, title, seen
     with path.open() as stream:
@@ -197,6 +198,14 @@ def transcript(path):
                 continue
             if row.get("isSidechain"):
                 continue
+            # Main-thread request records have an id but no message uuid.
+            if row.get("type") == "api-request":
+                request_id = row.get("id")
+                if (turns and row.get("querySource") == "repl_main_thread" and row.get("sessionId") == path.stem
+                        and isinstance(request_id, str) and request_id and request_id not in requests):
+                    requests.add(request_id)
+                    turns[-1]["pending_request"] = len(requests)
+                continue
             workspace = row.get("cwd") or workspace
             if row.get("type") == "custom-title":
                 title = row.get("customTitle") or title
@@ -207,12 +216,18 @@ def transcript(path):
             message = row.get("message") or {}
             if turns:
                 update_tools(turns[-1], row.get("type"), message.get("content"))
+                assistant = row.get("type") == "assistant" and message.get("model") != "<synthetic>"
+                if assistant:
+                    turns[-1].pop("pending_request", None)
+                    for effort in (row.get("perTurnEffort"), row.get("effort")):
+                        if effort in ("low", "medium", "high", "xhigh", "max"):
+                            turns[-1]["effort"] = effort
+                            break
                 # Claude may write several content blocks for one API response.
                 # Count its cumulative usage once, including tool-only responses.
                 usage = message.get("usage")
                 message_id = message.get("id") or row.get("requestId")
-                if (row.get("type") == "assistant" and message.get("model") != "<synthetic>"
-                        and isinstance(usage, dict) and isinstance(message_id, str) and message_id):
+                if assistant and isinstance(usage, dict) and isinstance(message_id, str) and message_id:
                     prior = usage_by_message.setdefault(message_id, {})
                     for field in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
                         count = usage.get(field)
@@ -233,6 +248,7 @@ def transcript(path):
                     continue
                 turns.append({"id": key, "prompt": clip_text(text, PROMPT_LIMIT), "prompt_truncated": len(text.encode()) > PROMPT_LIMIT, "text": "", "status": "completed"})
                 usage_by_message.clear()
+                requests.clear()
                 turns = turns[-256:]
             elif row.get("type") == "assistant" and turns:
                 turn = turns[-1]

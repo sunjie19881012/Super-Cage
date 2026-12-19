@@ -66,16 +66,18 @@ type mobileSummary struct {
 	bridgeOwner                  string
 }
 type mobileTurn struct {
-	Tokens      int64                          `json:"tokens,omitempty"`
-	Tools       []cliconversation.ToolActivity `json:"tools,omitempty"`
-	ID          string                         `json:"id"`
-	Prompt      string                         `json:"prompt"`
-	Text        string                         `json:"text"`
-	Status      string                         `json:"status"`
-	Error       string                         `json:"error,omitempty"`
-	DeniedTools []string                       `json:"denied_tools,omitempty"`
-	Truncated   bool                           `json:"truncated,omitempty"`
-	Approval    *mobileApproval                `json:"approval,omitempty"`
+	PendingRequest int                            `json:"pending_request,omitempty"`
+	Effort         string                         `json:"effort,omitempty"`
+	Tokens         int64                          `json:"tokens,omitempty"`
+	Tools          []cliconversation.ToolActivity `json:"tools,omitempty"`
+	ID             string                         `json:"id"`
+	Prompt         string                         `json:"prompt"`
+	Text           string                         `json:"text"`
+	Status         string                         `json:"status"`
+	Error          string                         `json:"error,omitempty"`
+	DeniedTools    []string                       `json:"denied_tools,omitempty"`
+	Truncated      bool                           `json:"truncated,omitempty"`
+	Approval       *mobileApproval                `json:"approval,omitempty"`
 }
 type mobileApproval struct {
 	ID      string          `json:"id"`

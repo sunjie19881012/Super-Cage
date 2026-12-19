@@ -64,6 +64,35 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual(turns[0]["tokens"], 133)
         self.assertNotIn("tokens", turns[1])
 
+    def test_pending_request_counts_unique_main_requests_until_reply(self):
+        prompt = {"type": "user", "message": {"content": "check"}}
+        request = {"type": "api-request", "querySource": "repl_main_thread", "uuid": None,
+                   "sessionId": self.session, "id": "one"}
+        reply = {"type": "assistant", "message": {"content": "ok"}}
+        path = self.history(self.session, self.project, [
+            prompt, request, reply, request,
+            prompt, request, reply, {**request, "id": "two"},
+            {**request, "id": "three", "querySource": "subagent"},
+            {**request, "id": "four", "sessionId": "other"},
+            {**reply, "isSidechain": True}, {**reply, "message": {"model": "<synthetic>"}},
+            prompt, {**request, "id": "five"},
+        ])
+        turns, *_ = channel.transcript(path)
+        self.assertEqual([turn.get("pending_request") for turn in turns], [None, 2, 1])
+
+    def test_effort_tracks_only_the_current_main_assistant_turn(self):
+        prompt = {"type": "user", "message": {"content": "check"}}
+        reply = {"type": "assistant", "message": {"content": 'READY {"thinking":"未报告"}'}}
+        path = self.history(self.session, self.project, [
+            prompt, {**reply, "perTurnEffort": "xhigh", "effort": "high"},
+            {**reply, "isSidechain": True, "effort": "low"},
+            {**reply, "message": {"model": "<synthetic>"}, "effort": "medium"},
+            prompt, {**reply, "effort": "max"},
+            {**prompt, "effort": "low"}, {**reply, "perTurnEffort": {}, "effort": "unknown"},
+        ])
+        turns, *_ = channel.transcript(path)
+        self.assertEqual([turn.get("effort") for turn in turns], ["xhigh", "max", None])
+
     def test_channel_body_preserves_markup(self):
         request = str(uuid.uuid4())
         body = "show </channel> literally\n<channel cage_request=\"other\">example</channel>"
