@@ -84,14 +84,16 @@ class ChannelTests(unittest.TestCase):
         prompt = {"type": "user", "message": {"content": "check"}}
         reply = {"type": "assistant", "message": {"content": 'READY {"thinking":"未报告"}'}}
         path = self.history(self.session, self.project, [
-            prompt, {**reply, "perTurnEffort": "xhigh", "effort": "high"},
-            {**reply, "isSidechain": True, "effort": "low"},
+            prompt, {**reply, "message": {**reply["message"], "model": "claude-sonnet-5-6"},
+                     "perTurnEffort": "xhigh", "effort": "high"},
+            {**reply, "message": {"model": "claude-opus-5-6"}, "isSidechain": True, "effort": "low"},
             {**reply, "message": {"model": "<synthetic>"}, "effort": "medium"},
             prompt, {**reply, "effort": "max"},
             {**prompt, "effort": "low"}, {**reply, "perTurnEffort": {}, "effort": "unknown"},
         ])
         turns, *_ = channel.transcript(path)
         self.assertEqual([turn.get("effort") for turn in turns], ["xhigh", "max", None])
+        self.assertEqual([turn.get("model") for turn in turns], ["claude-sonnet-5-6", None, None])
 
     def test_channel_body_preserves_markup(self):
         request = str(uuid.uuid4())
@@ -622,6 +624,24 @@ class ChannelTests(unittest.TestCase):
                 self.assertNotIn("bridge_launch_cli_id", state)
                 self.assertEqual(state["cli_id"], self.session)
                 self.assertTrue(state["bridge_started"])
+
+    @unittest.skipIf(os.name == "nt", "POSIX guest launcher")
+    def test_model_and_effort_reach_direct_and_bound_claude_only(self):
+        channel.client_runtime()
+        helper = "/usr/local/bin/cage-claude-account"
+        bound = ["env", "CAGE_CLAUDE_SUBJECT=" + "a" * 64, helper, "run", "default"]
+        for prefix in (["claude"], bound, ["ccs", "work"]):
+            for model, effort in (("claude-sonnet-5-6", "medium"), ("sonnet", ""), ("", "xhigh"), ("", "")):
+                with self.subTest(prefix=prefix, model=model, effort=effort), \
+                        patch.object(channel, "migrate_cage_policy"), patch.object(channel.os, "execvpe") as execute, \
+                        patch.object(channel.runpy, "run_path", return_value={"profile": str, "has_status_line": lambda _: True}):
+                    channel.launch({"id": str(uuid.uuid4()), "prefix": prefix,
+                                    "discussion_model": model, "discussion_effort": effort})
+                    args = execute.call_args.args[1]
+                    self.assertEqual(args[:len(prefix)], prefix)
+                    for flag, value in (("--model", model), ("--effort", effort)):
+                        self.assertEqual([args[i + 1] for i, arg in enumerate(args) if arg == flag],
+                                         [value] if value and prefix[0] != "ccs" else [])
 
     @unittest.skipIf(os.name == "nt", "POSIX guest launcher")
     def test_bound_default_launch_uses_the_claude_login_shell_config(self):

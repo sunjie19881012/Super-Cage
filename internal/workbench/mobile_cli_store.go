@@ -67,6 +67,7 @@ type mobileSummary struct {
 }
 type mobileTurn struct {
 	PendingRequest int                            `json:"pending_request,omitempty"`
+	Model          string                         `json:"model,omitempty"`
 	Effort         string                         `json:"effort,omitempty"`
 	Tokens         int64                          `json:"tokens,omitempty"`
 	Tools          []cliconversation.ToolActivity `json:"tools,omitempty"`

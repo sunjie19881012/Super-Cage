@@ -219,6 +219,9 @@ def transcript(path):
                 assistant = row.get("type") == "assistant" and message.get("model") != "<synthetic>"
                 if assistant:
                     turns[-1].pop("pending_request", None)
+                    model = message.get("model")
+                    if isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}", model):
+                        turns[-1]["model"] = model
                     for effort in (row.get("perTurnEffort"), row.get("effort")):
                         if effort in ("low", "medium", "high", "xhigh", "max"):
                             turns[-1]["effort"] = effort
@@ -839,7 +842,7 @@ def launch(request):
         state["policy_unavailable"] = policy_available is False
     args = [*request["prefix"], "--settings", _runtime["path"](folder / "settings.json"), "--mcp-config", _runtime["path"](folder / "mcp.json"),
             "--dangerously-load-development-channels", "server:" + connection]
-    if prefix == ["claude"]:
+    if prefix == ["claude"] or account_helper:
         for flag, key in (("--model", "discussion_model"), ("--effort", "discussion_effort")):
             if request.get(key):
                 args += [flag, request[key]]
