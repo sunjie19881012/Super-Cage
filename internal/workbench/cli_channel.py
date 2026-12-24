@@ -281,6 +281,16 @@ def bridge_ready(state):
     return bool(check and check(state, live))
 
 
+def bridge_status(state):
+    if not state.get("bridge_manual"):
+        return {"bridge_ready": False}
+    check = client_runtime().get("bridge_runtime_issue")
+    if not check:
+        return {"bridge_ready": bridge_ready(state)}
+    issue = check(state, live)
+    return {"bridge_ready": not issue, "bridge_issue": issue}
+
+
 def view(config, session_id, path=None):
     connection, state = connection_for(session_id, config)
     path = path or next((config / "projects").glob("*/" + session_id + ".jsonl"), None)
@@ -335,7 +345,7 @@ def view(config, session_id, path=None):
             "updated_at": modified, "turns": turns, "running": bool(running), "active": bool(running and (state.get("busy") or state.get("approvals"))), "channel_ready": bool(channel), "can_send": bool(channel and not state.get("resume_task")), "has_history": has_history, "history_truncated": shortened,
             "connection_notice": "" if channel else notice, "account_failure": state.get("account_failure", ""),
             "resume_pending": bool(state.get("resume_task")), "native_history": native_history,
-            "bridge_ready": bridge_ready(state)}
+            **bridge_status(state)}
 
 
 def history_summary(path):
@@ -419,7 +429,7 @@ def discover(request):
                     "claude_desktop": process["claude_desktop"],
                     "active": bool(live(state.get("pid")) and not state.get("closed") and (state.get("busy") or state.get("approvals")))}
             found.add(session_id)
-            sessions.append(item | transition(state))
+            sessions.append(item | transition(state) | bridge_status(state))
         for state_path in ROOT.glob("*/state.json"):
             state = read_json(state_path, {})
             session_id = state.get("cli_id")

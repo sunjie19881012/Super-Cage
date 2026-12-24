@@ -48,7 +48,8 @@ type mobileSummary struct {
 	UpdatedAt         time.Time `json:"updated_at"`
 	// RunningTasks counts the subagents and background tasks of a terminal
 	// conversation whose CLI is live (from discovery); absent when none run.
-	RunningTasks int `json:"running_tasks,omitempty"`
+	RunningTasks int    `json:"running_tasks,omitempty"`
+	BridgeIssue  string `json:"bridge_issue,omitempty"`
 	// EarlierParts counts what /clear left behind in this entry's terminal
 	// (清除前的对话); absent when nothing was cleared.
 	EarlierParts int `json:"earlier_parts,omitempty"`

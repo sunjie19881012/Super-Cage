@@ -197,7 +197,7 @@ def proc_identity(pid, proc=Path("/proc")):
 
 def bridge_launch_record(connection):
     identity = proc_identity(os.getpid())
-    return dict(bridge_connection=connection, bridge_start=identity[1] if identity else None,
+    return dict(bridge_connection=connection, bridge_start=identity[1] if identity else None, bridge_executable=None,
                 bridge_launch_cli_id=None, bridge_cleared=False, bridge_started=False, bridge_external_auto=True)
 
 
@@ -236,6 +236,39 @@ def bridge_follow_session(state, payload, session):
     return True
 
 
+def bridge_executable_identity(state, process, argv0):
+    binary = argv0 if os.path.isabs(argv0) else shutil.which(argv0, path=f"{Path.home() / '.local/bin'}:/usr/local/bin:/usr/bin")
+    if not binary:
+        return None
+    image = (process / "exe").stat()
+    # Linux keeps the original executable alive across an atomic package update.
+    # Only bind it while it still matches the launch path. Never trust a deleted
+    # filename or a matching PID alone as evidence for an unverified old process.
+    identity = [state["pid"], state["bridge_start"], binary, image.st_dev, image.st_ino]
+    pinned = state.get("bridge_executable")
+    if pinned is not None:
+        return identity if identity == pinned else None
+    if image.st_nlink and os.path.samestat(image, os.stat(binary)):
+        return identity
+    return None
+
+
+def pin_bridge_executable(state, proc=Path("/proc")):
+    if sys.platform != "linux" or state.get("bridge_executable") is not None:
+        return
+    pid = state.get("pid")
+    identity = proc_identity(pid, proc)
+    if not identity or identity[1] != state.get("bridge_start"):
+        return
+    process = proc / str(pid)
+    try:
+        argv0 = os.fsdecode((process / "cmdline").read_bytes().split(b"\0", 1)[0])
+        if argv0 and (image := bridge_executable_identity(state, process, argv0)):
+            state["bridge_executable"] = image
+    except (OSError, ValueError):
+        pass  # Keep requiring a live path match when the initial proof was unavailable.
+
+
 def bridge_process_ready(state, proc=Path("/proc")):
     pid = state["pid"]
     cli = proc_identity(pid, proc)
@@ -251,9 +284,8 @@ def bridge_process_ready(state, proc=Path("/proc")):
         if not raw.endswith(b"\0"):
             return False
         args = [os.fsdecode(arg) for arg in raw[:-1].split(b"\0")]
-        binary = args[0] if os.path.isabs(args[0]) else shutil.which(args[0], path=f"{Path.home() / '.local/bin'}:/usr/local/bin:/usr/bin")
         auto = state.get("bridge_auto") is True
-        if not binary or not (process / "exe").samefile(binary) or not controlled_bridge_arguments(args[1:], auto):
+        if not bridge_executable_identity(state, process, args[0]) or not controlled_bridge_arguments(args[1:], auto):
             return False
         launch_session = state.get("bridge_launch_cli_id") or state["bridge_cli_id"]
         connection = state["bridge_connection"]
@@ -281,21 +313,38 @@ def bridge_process_ready(state, proc=Path("/proc")):
         return False
 
 
-def bridge_runtime_ready(state, live):
-    if (state.get("bridge_manual") is not True or not state.get("cli_id")
-            or state["cli_id"] != state.get("bridge_cli_id") or not live(state.get("pid"))
-            or not live(state.get("channel_pid")) or any(state.get(key) for key in
-                ("closed", "blocked", "policy_unavailable", "native_ccs_unverified", "resume_task"))):
-        return False
+def bridge_runtime_issue(state, live):
+    if state.get("closed") or not live(state.get("pid")):
+        return "terminal_closed"
+    if state.get("bridge_manual") is not True or any(state.get(key) for key in
+            ("blocked", "policy_unavailable", "native_ccs_unverified")):
+        return "permission"
+    if not live(state.get("channel_pid")):
+        return "channel_offline"
+    if not state.get("cli_id") or state["cli_id"] != state.get("bridge_cli_id") or state.get("resume_task"):
+        return "session_pending"
     mode = state.get("permission_mode")
     if sys.platform != "linux":
-        return bridge_mode_allowed(state, mode)
+        return "" if bridge_mode_allowed(state, mode) else "permission"
     # SessionStart may omit the mode. For a fresh Auto launch, the process
     # proof below verifies --permission-mode auto until a hook reports a mode.
     mode_pending = mode == "" and (not state.get("bridge_auto") or not state.get("bridge_launch_cli_id"))
-    return (state.get("bridge_started") is True
-            and (bridge_mode_allowed(state, mode) or mode_pending)
-            and claude_manual_policy() and bridge_process_ready(state))
+    if state.get("bridge_started") is not True:
+        return "session_pending"
+    if not (bridge_mode_allowed(state, mode) or mode_pending) or not claude_manual_policy():
+        return "permission"
+    if bridge_process_ready(state):
+        return ""
+    try:
+        if not state.get("bridge_executable") and (Path("/proc") / str(state["pid"]) / "exe").stat().st_nlink == 0:
+            return "program_changed"
+    except OSError:
+        pass
+    return "identity"
+
+
+def bridge_runtime_ready(state, live):
+    return not bridge_runtime_issue(state, live)
 
 
 def bridge_transition(state):
@@ -329,6 +378,7 @@ def bridge_permission_decision(state, payload, event):
     if event == "SessionStart":
         matches = matches or bridge_follow_session(state, payload, session)
         if matches:
+            pin_bridge_executable(state)
             state["bridge_started"] = True
     if not matches or event in ("UserPromptSubmit", "PreToolUse") and not mode:
         mode = "unverified"

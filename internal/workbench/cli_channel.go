@@ -87,6 +87,7 @@ type terminalConversation struct {
 	CanSend             bool         `json:"can_send"`
 	ChannelReady        bool         `json:"channel_ready"`
 	BridgeReady         bool         `json:"bridge_ready"`
+	BridgeIssue         string       `json:"bridge_issue"`
 	BridgeLaunchID      string       `json:"bridge_launch_id"`
 	BridgeCleared       bool         `json:"bridge_cleared"`
 	HasHistory          bool         `json:"has_history"`
@@ -356,6 +357,9 @@ func (s *Server) discoverTerminalConversations(ctx context.Context, paths []stri
 		}
 		record.Workspace = workspace
 		record.Active = item.Active
+		if record.BridgeOwner != "" {
+			record.BridgeIssue = item.BridgeIssue
+		}
 		record.RunningTasks = item.RunningTasks
 		record.Resume = record.Resume || item.HasHistory
 		title := clearedConversationTitle(item.Title)
@@ -686,6 +690,7 @@ func (s *Server) terminalConversationView(ctx context.Context, id string) (mobil
 	record.CanSend, record.HistoryTruncated = &current.CanSend, current.HistoryTruncated
 	if record.BridgeOwner != "" {
 		record.BridgeReady = &current.BridgeReady
+		record.BridgeIssue = current.BridgeIssue
 	}
 	record.GuestConfig, record.Connection = current.Config, current.Connection
 	record.GuestWorkspace = current.Workspace
@@ -962,6 +967,7 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 		}
 		ready := false
 		record.BridgeReady = &ready
+		record.BridgeIssue = "session_pending"
 	}
 	if len(directories) > 0 {
 		payload["additional_directories"] = directories

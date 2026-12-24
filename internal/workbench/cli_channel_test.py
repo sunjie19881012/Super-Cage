@@ -6,6 +6,7 @@ import re
 import os
 from pathlib import Path
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -563,6 +564,7 @@ class ChannelTests(unittest.TestCase):
         for launch_mode, mode in (("auto", "auto"), ("manual", "default")):
             with self.subTest(launch_mode=launch_mode), patch.object(channel.os, "execvpe"), patch.dict(bridge, {
                     "proc_identity": lambda process: {pid: (1, launcher_start), 40: (pid, 110), 41: (40, 111)}.get(process),
+                    "pin_bridge_executable": lambda state: None,
                     "claude_manual_policy": lambda: True, "bridge_process_ready": lambda _: True}):
                 connection = str(uuid.uuid4())
                 other = str(uuid.uuid4())
@@ -714,6 +716,38 @@ class ChannelTests(unittest.TestCase):
                     self.assertFalse(channel.bridge_ready(channel.read_json(self.root / connection / "state.json")))
 
     @unittest.skipUnless(sys.platform == "linux", "Linux process attestation")
+    def test_bridge_session_start_pins_the_running_image_before_upgrade(self):
+        runtime = channel.client_runtime()
+        binary = self.home / "claude"
+        shutil.copy(sys.executable, binary)
+        with subprocess.Popen([str(binary), "-I", "-S", "-c", "import time; print('ready', flush=True); time.sleep(30)"],
+                              stdout=subprocess.PIPE) as child:
+            try:
+                self.assertEqual(child.stdout.readline(), b"ready\n")
+                process = Path("/proc") / str(child.pid)
+                state = {"pid": child.pid, "bridge_start": runtime["proc_identity"](child.pid)[1],
+                         "channel_pid": os.getpid(), "bridge_manual": True, "cli_id": self.session,
+                         "bridge_cli_id": self.session}
+                payload = {"session_id": self.session, "permission_mode": "default"}
+                runtime["bridge_permission_decision"](state, payload, "SessionStart")
+                pinned = state["bridge_executable"]
+                replacement = self.home / "replacement"
+                shutil.copy("/bin/true", replacement)
+                replacement.replace(binary)
+                self.assertEqual((process / "exe").stat().st_nlink, 0)
+                identity = runtime["bridge_executable_identity"]
+                self.assertEqual(identity(json.loads(json.dumps(state)), process, str(binary)), pinned)
+                legacy = {**state, "bridge_executable": None}
+                runtime["pin_bridge_executable"](legacy)
+                self.assertIsNone(legacy["bridge_executable"])
+                self.assertIsNone(identity(legacy, process, str(binary)))
+                with patch.dict(runtime["bridge_runtime_issue"].__globals__, {"claude_manual_policy": lambda: True}):
+                    self.assertEqual(channel.bridge_status(legacy), {"bridge_ready": False, "bridge_issue": "program_changed"})
+                self.assertIsNone(runtime["bridge_launch_record"]("next")["bridge_executable"])
+            finally:
+                child.terminate()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux process attestation")
     def test_bridge_process_proof_checks_launch_and_handshake_generation(self):
         runtime = channel.client_runtime()
         proc = self.home / "proc"
@@ -788,6 +822,11 @@ class ChannelTests(unittest.TestCase):
                 "bridge_process_ready": lambda candidate: runtime["bridge_process_ready"](candidate, proc)}):
             live = lambda process: process in (pid, channel_pid)
             self.assertTrue(check(fresh, live), "Auto can receive the first message before a hook reports the mode")
+            issue = runtime["bridge_runtime_issue"]
+            self.assertEqual(issue({**fresh, "permission_mode": "unverified"}, live), "permission")
+            self.assertEqual(issue({**fresh, "channel_pid": None}, live), "channel_offline")
+            self.assertEqual(issue({**fresh, "bridge_started": False}, live), "session_pending")
+            self.assertEqual(issue({**fresh, "closed": True}, live), "terminal_closed")
             self.assertFalse(check({**fresh, "permission_mode": "unverified"}, live))
             self.assertFalse(check({**fresh, "bridge_started": False}, live))
             self.assertFalse(check({**fresh, "channel_pid": None}, live))
@@ -796,6 +835,24 @@ class ChannelTests(unittest.TestCase):
             cmdline.write_bytes(os.fsencode("\0".join([*auto_args, "--strict-mcp-config", "--permission-mode=manual"]) + "\0"))
             self.assertFalse(check(fresh, live))
             cmdline.write_bytes(os.fsencode("\0".join([*auto_args, "--strict-mcp-config"]) + "\0"))
+            installed = self.home / "installed"
+            installed.hardlink_to(binary)
+            original = cmdline.read_bytes()
+            cmdline.write_bytes(os.fsencode(installed) + original[len(os.fsencode(binary)):])
+            pinned = fresh.copy()
+            runtime["pin_bridge_executable"](pinned, proc)
+            replacement = self.home / "new-image"
+            replacement.touch()
+            replacement.replace(installed)
+            self.assertTrue(check(pinned, live))
+            self.assertFalse(check(fresh, live))
+            self.assertFalse(check({**pinned, "bridge_channel_start": 101}, live))
+            self.assertFalse(check({**pinned, "bridge_start": 99}, live))
+            changed = {**pinned, "bridge_executable": [*pinned["bridge_executable"][:-1], -1]}
+            runtime["pin_bridge_executable"](changed, proc)
+            self.assertEqual(issue(changed, live), "identity")
+            cmdline.write_bytes(original)
+            self.assertFalse(check(pinned, live))
         settings["permissions"].pop("ask")
         channel.save(folder / "settings.json", settings)
         self.assertFalse(runtime["bridge_process_ready"](auto_state, proc))
