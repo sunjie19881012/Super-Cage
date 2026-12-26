@@ -289,6 +289,7 @@ func (f *herdrFakePTY) Close() error {
 // Viewers of other clients' hc terminals have their own cap: they never
 // block new Cage terminals, and Cage terminals never block them.
 func TestHerdrImportedViewersHaveTheirOwnCap(t *testing.T) {
+	t.Setenv("CAGE_TERMINAL_LIMIT", "")
 	s := testServer(t)
 	t.Cleanup(s.terminals.close)
 	start := func(imported bool) error {
@@ -304,7 +305,7 @@ func TestHerdrImportedViewersHaveTheirOwnCap(t *testing.T) {
 	if err := start(true); !errors.Is(err, errHerdrTerminalLimit) {
 		t.Fatalf("imported viewer past the cap: %v", err)
 	}
-	for i := range 12 {
+	for i := range 24 {
 		if err := start(false); err != nil {
 			t.Fatalf("Cage terminal %d beside 12 imported viewers: %v", i+1, err)
 		}

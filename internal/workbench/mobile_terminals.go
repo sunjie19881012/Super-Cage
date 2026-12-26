@@ -14,7 +14,6 @@ import (
 const (
 	mobileTerminalChunk = 1 << 20
 	mobileTerminalInput = 32 << 10
-	mobileTerminalLimit = 12
 )
 
 // A phone read holds for less than the device link's response timeout.
@@ -89,7 +88,7 @@ func (s *Server) mobileTerminals(w http.ResponseWriter, r *http.Request) {
 	for _, item := range list {
 		terminals = append(terminals, item.view)
 	}
-	jsonReply(w, map[string]any{"terminals": terminals, "kinds": s.mobileTerminalKinds(), "limit": mobileTerminalLimit})
+	jsonReply(w, map[string]any{"terminals": terminals, "kinds": s.mobileTerminalKinds(), "limit": terminalLimit()})
 }
 
 func (s *Server) mobileNewTerminal(w http.ResponseWriter, r *http.Request) {

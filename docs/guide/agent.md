@@ -288,6 +288,8 @@ request 返回的是实际业务响应；Agent 仍需检查错误字段、任务
 
 WebSocket 用 `cage agent socket /api/terminals/终端ID/stream`。输入输出为 NDJSON，输入每行是 `{"type":"text","data":"原协议JSON字符串"}` 或 `{"type":"binary","data":"base64"}`。输出先发送 `{"protocol":1,"status":"connected"}`，随后为相同的帧对象，结束时输出标准命令结果。握手使用同一账户、Origin 和连接代次，可承载终端输入、尺寸调整和画面等已有消息。Ctrl+C 结束本地查看，断开不停止原终端；会话凭据由 CLI 持有。
 
+桌面、手机、SSH 和指挥中心共用 Cage 的终端名额，默认最多同时保留 24 个。可在启动后端前将环境变量 `CAGE_TERMINAL_LIMIT` 设为正整数，留空或填入无效值时使用默认值。讨论收尾后，指挥中心会请求释放已完成且无人接管的专用终端，保留会话历史。
+
 ### 原生窗口与客户端偏好
 
 先从 client.context 取得实际连接代次，提交同一窗口的原生 action：

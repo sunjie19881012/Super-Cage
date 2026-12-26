@@ -353,13 +353,17 @@ func TestBridgeLaunchMCPLoadsEachRegisteredProjectManifest(t *testing.T) {
 	}
 }
 
-func TestArchiveDiscussionOnlyHidesOwnedIdleTurn(t *testing.T) {
+func TestArchiveDiscussionReleasesOnlyOwnedIdleTerminal(t *testing.T) {
 	s, _, project := metadataFixture(t)
 	grant := bridgeGrant{ID: uuid.NewString(), Project: project}
 	id := uuid.NewString()
+	const terminalID = "abcdef1234567890"
+	terminal := &terminalSession{id: terminalID, sharedID: id}
+	s.terminals.sessions[terminalID] = terminal
 	_, err := s.mobileCLI.createWithGrant(s.profile, project, id, "", func(record *mobileRecord) {
 		record.Discussion = true
 		record.DiscussionTitle = "评审"
+		record.Terminal, record.TerminalRunning, record.TerminalID = true, true, terminalID
 		record.Turns = []mobileTurn{{ID: "turn", Status: "completed", Text: "结论"}}
 	}, &grant)
 	if err != nil {
@@ -390,15 +394,31 @@ func TestArchiveDiscussionOnlyHidesOwnedIdleTurn(t *testing.T) {
 		}
 		*flag = false
 	}
+	record.RunningTasks = 1
 	if err := writePrivate(mobileRecordPath(s.profile, id), record); err != nil {
 		t.Fatal(err)
 	}
+	if archive(grant, "turn") != 409 {
+		t.Fatal("released discussion with background tasks")
+	}
+	record.RunningTasks = 0
+	if err := writePrivate(mobileRecordPath(s.profile, id), record); err != nil {
+		t.Fatal(err)
+	}
+	terminal.sharedID = "other"
+	if archive(grant, "turn") != 409 || terminal.closed || s.terminals.get(terminalID) != terminal {
+		t.Fatal("released a protected or rebound terminal")
+	}
+	terminal.sharedID = id
 	if archive(grant, "turn") != 200 || archive(grant, "turn") != 200 {
 		t.Fatal("could not hide completed session")
 	}
 	record, err = s.mobileCLI.record(s.profile, id)
 	if err != nil || record.DiscussionTitle != "" || !record.Discussion || record.DiscussionVisible || record.Archived || record.Turns[0].Text != "结论" {
-		t.Fatal("must only remove the group title", err)
+		t.Fatal("discussion history must remain available", err)
+	}
+	if !terminal.closed || s.terminals.get(terminalID) != nil || !record.TerminalClosed || record.TerminalRunning || record.canRecoverTerminal(terminalID) {
+		t.Fatal("discussion terminal still occupies a slot or can auto-recover")
 	}
 }
 
@@ -436,6 +456,41 @@ func TestShowDiscussionRequiresMarkedOwnedSession(t *testing.T) {
 		if err != nil || !record.summary().DiscussionVisible || !record.Discussion {
 			t.Fatal("lost session identity or visibility", err)
 		}
+	}
+}
+
+func TestBridgeDiscussionFullSkipsNewRecordButAllowsReplay(t *testing.T) {
+	s, _, project := metadataFixture(t)
+	t.Setenv("CAGE_TERMINAL_LIMIT", "1")
+	grant := bridgeGrant{ID: uuid.NewString(), Project: project}
+	id := uuid.NewString()
+	create := func() *httptest.ResponseRecorder {
+		body, err := json.Marshal(map[string]any{"id": id, "workspace": project, "discussion": true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest("POST", "/api/mobile/cli/sessions", strings.NewReader(string(body)))
+		r.Header.Set("Content-Type", "application/json")
+		ctx := context.WithValue(r.Context(), accountEpochKey{}, s.account.epoch)
+		w := httptest.NewRecorder()
+		s.mobileNewSession(w, r.WithContext(context.WithValue(ctx, bridgeContextKey{}, grant)))
+		return w
+	}
+	if w := create(); w.Code != 409 || !strings.Contains(w.Body.String(), "1/1") {
+		t.Fatalf("want explicit limit, got %d %s", w.Code, w.Body.String())
+	}
+	if _, err := s.mobileCLI.record(s.profile, id); !os.IsNotExist(err) {
+		t.Fatalf("capacity refusal left a record: %v", err)
+	}
+	_, err := s.mobileCLI.createWithGrant(s.profile, project, id, "", func(record *mobileRecord) {
+		record.Discussion = true
+		record.Turns = []mobileTurn{{ID: "turn", Status: "completed"}}
+	}, &grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := create(); w.Code != 200 || !strings.Contains(w.Body.String(), id) {
+		t.Fatalf("lost existing receipt at capacity: %d %s", w.Code, w.Body.String())
 	}
 }
 

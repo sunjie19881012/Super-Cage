@@ -271,13 +271,14 @@ func TestEntryTerminalsStartTogether(t *testing.T) {
 }
 
 func TestEntryTerminalLimit(t *testing.T) {
+	t.Setenv("CAGE_TERMINAL_LIMIT", "3")
 	f := newEntryFixture(t, true)
 	f.on()
 	f.s.terminals.mu.Lock()
 	if f.s.terminals.sessions == nil {
 		f.s.terminals.sessions = map[string]*terminalSession{}
 	}
-	for i := 0; i < 12; i++ {
+	for i := 0; i < 3; i++ {
 		f.s.terminals.sessions[string(rune('a'+i))] = &terminalSession{id: string(rune('a' + i)), done: make(chan struct{})}
 	}
 	f.s.terminals.mu.Unlock()
@@ -295,7 +296,7 @@ func TestEntryTerminalLimit(t *testing.T) {
 	entryAwait(t, 5*time.Second, "the limit message", func() bool {
 		shell.mu.Lock()
 		defer shell.mu.Unlock()
-		return strings.Contains(shell.output.String(), entryTerminalLimitText)
+		return strings.Contains(shell.output.String(), "Cage 终端已达上限（3/3）")
 	})
 }
 

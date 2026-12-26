@@ -38,7 +38,7 @@ import (
 //   - publickey for the enrolled device key only; no other method.
 //   - session channels (at most entryMaxChannels per connection):
 //       pty + shell/exec  -> a Cage terminal (listed, on the phone, the
-//                            same launcher, the 12-terminal limit), its
+//                            same launcher, the shared terminal limit), its
 //                            output through cage attach's escape filter;
 //       exec, shell        -> the guest's run script over Cage's own hop;
 //       subsystem sftp     -> the guest's sftp-server over the same hop;
@@ -71,11 +71,10 @@ const (
 	entryCutGrace = 2 * time.Second
 	// entryOperationWait bounds how long a new terminal waits for another
 	// terminal's creation or a monitor round to release the operation lock.
-	entryOperationWait     = 10 * time.Second
-	entryServerVersion     = "SSH-2.0-SuperCage"
-	entryHerdrRefusal      = "Super Cage 暂不支持通过 Herdr 连接"
-	entryLockedNotice      = "Super Cage 已锁定：这个终端仍在运行。在应用中解锁后，用 ssh -t 重新接入，或在 Super Cage 里打开它。"
-	entryTerminalLimitText = "已有 12 个终端：先关闭一个"
+	entryOperationWait = 10 * time.Second
+	entryServerVersion = "SSH-2.0-SuperCage"
+	entryHerdrRefusal  = "Super Cage 暂不支持通过 Herdr 连接"
+	entryLockedNotice  = "Super Cage 已锁定：这个终端仍在运行。在应用中解锁后，用 ssh -t 重新接入，或在 Super Cage 里打开它。"
 )
 
 // entryService is the Server's local SSH entry.
@@ -1168,11 +1167,7 @@ func (s *Server) entryTerminal(ctx context.Context, conn *entryConn, channel ssh
 		pty.Cols, pty.Rows = view.size()
 		created, err := s.createEntryTerminal(conn, pty, command)
 		if err != nil {
-			message := err.Error()
-			if errors.Is(err, errTerminalLimit) {
-				message = entryTerminalLimitText
-			}
-			_, _ = io.WriteString(channel, "Super Cage："+message+"\r\n")
+			_, _ = io.WriteString(channel, "Super Cage："+err.Error()+"\r\n")
 			entryExitStatus(channel, 1)
 			_ = channel.Close()
 			return

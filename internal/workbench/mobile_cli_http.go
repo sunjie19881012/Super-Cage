@@ -755,6 +755,19 @@ func (s *Server) mobileNewSession(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "当前启动命令无法连接手机，请在主机使用 claude 或 ccs 配置名", 409)
 		return
 	}
+	// 已满时不为新讨论写空记录。重试仍由 createWithGrant 核对原编号和权限；
+	// 真正启动时终端管理器会在锁内再次检查并发占用。
+	if input.Discussion {
+		if limitErr := s.terminals.canStart(); errors.Is(limitErr, errTerminalLimit) {
+			s.mobileCLI.mu.Lock()
+			_, lookupErr := s.mobileCLI.record(s.profile, input.ID)
+			s.mobileCLI.mu.Unlock()
+			if errors.Is(lookupErr, os.ErrNotExist) {
+				http.Error(w, limitErr.Error(), http.StatusConflict)
+				return
+			}
+		}
+	}
 	s.account.mu.Lock()
 	if !s.mobileAuthorized(r.Context()) {
 		s.account.mu.Unlock()

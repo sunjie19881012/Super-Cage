@@ -100,7 +100,7 @@ func TestMobileTerminalReadWriteAndClose(t *testing.T) {
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &list) != nil {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	if len(list.Terminals) != 1 || list.Terminals[0]["id"] != session.id || list.Terminals[0]["kind"] != "shell" || list.Terminals[0]["exit_code"] != nil || list.Limit != 12 {
+	if len(list.Terminals) != 1 || list.Terminals[0]["id"] != session.id || list.Terminals[0]["kind"] != "shell" || list.Terminals[0]["exit_code"] != nil || list.Limit != terminalLimit() {
 		t.Fatalf("terminal list: %s", w.Body.String())
 	}
 	if strings.Join(list.Kinds, ",") != "shell,claude,codex" {

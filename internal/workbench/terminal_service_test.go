@@ -216,6 +216,15 @@ func TestTerminalManagerStopAllowsLaterTerminals(t *testing.T) {
 	}
 }
 
+func TestTerminalLimitConfiguration(t *testing.T) {
+	for value, want := range map[string]int{"": 24, "0": 24, "-1": 24, "invalid": 24, " 32 ": 32} {
+		t.Setenv("CAGE_TERMINAL_LIMIT", value)
+		if got := terminalLimit(); got != want {
+			t.Fatalf("limit for %q = %d, want %d", value, got, want)
+		}
+	}
+}
+
 type controlledTerminal struct {
 	reader      *io.PipeReader
 	writer      *io.PipeWriter

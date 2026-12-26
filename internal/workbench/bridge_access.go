@@ -505,7 +505,7 @@ func (s *Server) showDiscussion(w http.ResponseWriter, r *http.Request) {
 	s.updateDiscussionVisibility(w, r, "")
 }
 
-// 收起专用会话只移除分组标题，不关闭终端或改动会话记录。
+// 收起讨论时释放专用终端，保留历史和转到日常会话的入口。
 func (s *Server) archiveDiscussion(w http.ResponseWriter, r *http.Request) {
 	var input struct {
 		TurnID string `json:"turn_id"`
@@ -517,14 +517,25 @@ func (s *Server) archiveDiscussion(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "缺少最后一轮编号", http.StatusBadRequest)
 		return
 	}
+	s.op.Lock()
+	defer s.op.Unlock()
+	s.conversationMu.Lock()
+	defer s.conversationMu.Unlock()
 	s.updateDiscussionVisibility(w, r, input.TurnID)
 }
 
 func (s *Server) updateDiscussionVisibility(w http.ResponseWriter, r *http.Request, turnID string) {
 	grant, ok := bridgeScope(r.Context())
 	m := &s.mobileCLI
+	var release string
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	defer func() {
+		m.mu.Unlock()
+		// 等待终端退出时，最后一次状态同步仍可能需要会话锁。
+		if release != "" {
+			s.terminals.remove(release)
+		}
+	}()
 	record, err := m.record(s.profile, r.PathValue("id"))
 	if !ok || err != nil || !bridgeOwns(record, grant) || !record.BridgeManaged || !record.Discussion || r.Context().Err() != nil {
 		http.Error(w, "仅可调整本项目已授权的讨论专用会话", http.StatusForbidden)
@@ -533,16 +544,32 @@ func (s *Server) updateDiscussionVisibility(w http.ResponseWriter, r *http.Reque
 	if turnID != "" {
 		n := len(record.Turns)
 		if record.DiscussionVisible || record.Pinned || record.CustomTitle != "" || record.Active ||
+			m.active[record.ID] != nil || record.runningTasks() != 0 ||
+			(record.Switch != nil && record.Switch.Phase != "completed") ||
+			(record.TerminalApplication != "" && record.TerminalApplication != "cage") ||
 			record.Deleted || record.Deleting || record.Archived || n == 0 || record.Turns[n-1].ID != turnID ||
 			record.Turns[n-1].Status != "completed" || record.Turns[n-1].Approval != nil {
 			http.Error(w, "会话已变更或仍在使用，保留原位置", http.StatusConflict)
 			return
 		}
+		if terminal := s.terminals.get(record.TerminalID); terminal != nil {
+			terminal.mu.Lock()
+			owned := terminal.sharedID == record.ID
+			terminal.mu.Unlock()
+			if !owned {
+				http.Error(w, "终端已切换会话，保留原位置", http.StatusConflict)
+				return
+			}
+		}
 	}
-	if !record.DiscussionVisible && (turnID == "" || record.DiscussionTitle != "") {
+	if !record.DiscussionVisible && (turnID == "" || record.DiscussionTitle != "" || !record.TerminalClosed || record.TerminalRunning) {
 		next := *record
 		next.DiscussionVisible = turnID == ""
 		next.DiscussionTitle = ""
+		if turnID != "" {
+			next.TerminalClosed = true
+			next.TerminalRunning = false
+		}
 		next.changed()
 		if err := writePrivate(mobileRecordPath(s.profile, next.ID), &next); err != nil {
 			requestError(w, err)
@@ -552,6 +579,9 @@ func (s *Server) updateDiscussionVisibility(w http.ResponseWriter, r *http.Reque
 		if m.catalog != nil {
 			m.catalog[next.ID] = record.summary()
 		}
+	}
+	if turnID != "" {
+		release = record.TerminalID
 	}
 	jsonReply(w, record.summary())
 }

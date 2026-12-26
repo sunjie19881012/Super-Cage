@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,7 +22,7 @@ var (
 	errTerminalsClosed  = errors.New("后台正在退出，请重新打开 Super Cage。")
 	errTerminalBusy     = errors.New("环境正在执行其他操作")
 	errTerminalNotReady = errors.New("环境尚未就绪或正在重启")
-	errTerminalLimit    = errors.New("最多保留 12 个终端，请先关闭不用的会话")
+	errTerminalLimit    = errors.New("Cage 终端已达上限")
 	errTerminalStart    = errors.New("无法创建终端连接")
 )
 
@@ -198,12 +200,23 @@ func (m *terminalManager) startSessionAdmitted(imported bool, cmd *exec.Cmd, wor
 	return session, nil
 }
 
+const defaultTerminalLimit = 24
+
+func terminalLimit() int {
+	limit, err := strconv.Atoi(strings.TrimSpace(os.Getenv("CAGE_TERMINAL_LIMIT")))
+	if err != nil || limit <= 0 {
+		return defaultTerminalLimit
+	}
+	return limit
+}
+
 func (m *terminalManager) admissionErrorLocked() error {
 	if m.closed {
 		return errTerminalsClosed
 	}
-	if len(m.sessions)-len(m.kept)-len(m.imported) >= 12 {
-		return errTerminalLimit
+	used := len(m.sessions) - len(m.kept) - len(m.imported)
+	if limit := terminalLimit(); used >= limit {
+		return fmt.Errorf("%w（%d/%d），请先关闭不用的会话", errTerminalLimit, used, limit)
 	}
 	return nil
 }
